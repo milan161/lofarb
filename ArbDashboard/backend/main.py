@@ -1288,6 +1288,24 @@ try:
         except Exception:
             out["fund_list_count"] = None
             out["fund_list_sig"] = None
+        # [2026-11-22] ETF arb 采集表新鲜度（ARM 侧，与 _build_freshness_report 逐字同步）。
+        def _etf_max_date(expr):
+            try:
+                cur.execute(expr); r = cur.fetchone(); v = r[0] if r else None
+                if not v: return None
+                s = str(v)
+                if len(s) == 8 and s.isdigit(): return "%s-%s-%s" % (s[:4], s[4:6], s[6:])
+                return s[:10]
+            except Exception:
+                return None
+        out["etf_pcf_snapshot"] = _etf_max_date("SELECT MAX(trade_date) FROM pcf_snapshot")
+        out["etf_pcf_component"] = _etf_max_date("SELECT MAX(trade_date) FROM pcf_component")
+        out["etf_iopv_point"] = _etf_max_date("SELECT MAX(trade_date) FROM iopv_point")
+        out["etf_iopv_close"] = _etf_max_date("SELECT MAX(trade_date) FROM iopv_close")
+        out["etf_iopv_verify"] = _etf_max_date("SELECT MAX(trade_date) FROM iopv_verify")
+        out["etf_fx_rate"] = _etf_max_date("SELECT MAX(rate_date) FROM fx_rate")
+        out["etf_lcu_nav"] = _etf_max_date("SELECT MAX(date) FROM lcu_nav_history")
+        out["etf_holding_checks"] = _etf_max_date("SELECT MAX(verified_at) FROM etf_holding_checks")
         con.close()
 except Exception as e:
     out["_error"] = str(e)
@@ -1391,6 +1409,24 @@ def _build_freshness_report(db_path: str) -> dict:
         except Exception:
             out["fund_list_count"] = None
             out["fund_list_sig"] = None
+        # [2026-11-22 东哥拍板] ETF arb 采集表新鲜度（本机侧，与 _REMOTE_FRESHNESS_SCRIPT 逐字同步）。
+        def _etf_max_date(expr):
+            try:
+                cur.execute(expr); r = cur.fetchone(); v = r[0] if r else None
+                if not v: return None
+                s = str(v)
+                if len(s) == 8 and s.isdigit(): return "%s-%s-%s" % (s[:4], s[4:6], s[6:])
+                return s[:10]
+            except Exception:
+                return None
+        out["etf_pcf_snapshot"] = _etf_max_date("SELECT MAX(trade_date) FROM pcf_snapshot")
+        out["etf_pcf_component"] = _etf_max_date("SELECT MAX(trade_date) FROM pcf_component")
+        out["etf_iopv_point"] = _etf_max_date("SELECT MAX(trade_date) FROM iopv_point")
+        out["etf_iopv_close"] = _etf_max_date("SELECT MAX(trade_date) FROM iopv_close")
+        out["etf_iopv_verify"] = _etf_max_date("SELECT MAX(trade_date) FROM iopv_verify")
+        out["etf_fx_rate"] = _etf_max_date("SELECT MAX(rate_date) FROM fx_rate")
+        out["etf_lcu_nav"] = _etf_max_date("SELECT MAX(date) FROM lcu_nav_history")
+        out["etf_holding_checks"] = _etf_max_date("SELECT MAX(verified_at) FROM etf_holding_checks")
         con.close()
     except Exception as e:
         out["_error"] = str(e)
@@ -3045,6 +3081,60 @@ def calc_realtime_valuation(
         }
     except Exception as e:
         logger.error(f"[{code}] /api/funds/realtime_calc 异常: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+# [AI-2026-11-24 东哥定·原油三只口径纠错] 盘口判据分母专用端点（hrv/CL 三档）
+# 根因：160723/161129/501018 实盘对冲全用 MCL；分时曲线走 _sample_oil 的 hrv(CL)，
+#       而 SmartTrade 盘口此前调 /api/funds/realtime_calc 走 USO 篮子 ⇒ 分母差 0.76~0.87%，
+#       曲线与盘口差十倍。此处与 _sample_oil 同公式、同源三档（last/bid/ask），一次返回 safe/peg。
+# 🔴 只服务盘口判据；不动通用 realtime_calc、不动 DynamicValuationCalculator、不动曲线。
+# 同步 def：get_realtime_valuation 内部同步 urlopen 抓 CL，FastAPI 丢线程池避免焊死事件循环。
+@app.get("/api/funds/oil_rt_val")
+def calc_oil_rt_val(code: str = Query(..., description="原油基金代码（160723/161129/501018）")):
+    if code not in OIL_RT_FUNDS:
+        return JSONResponse(status_code=422, content={
+            "status": "error", "message": "仅原油三只基金走 hrv(CL/MCL) 口径"})
+    try:
+        def _fetch_with(level):
+            def _f(contract):
+                q = holding_service.fetch_cl_quote_levels(contract)
+                return (q[level], q[3])
+            return _f
+
+        results = {}
+        selected = None
+        for level in (0, 1, 2):  # last / bid / ask
+            r = holding_service.get_realtime_valuation(code, cl_fetcher=_fetch_with(level))
+            if not r or r.get("status") not in ("ok", "partial"):
+                return JSONResponse(status_code=422, content={
+                    "status": "error",
+                    "message": f"{code} hrv[{level}] 基准不可用: {(r or {}).get('message')}"})
+            if selected is None:
+                selected = r.get("selected_contract")
+            c = (r.get("contracts") or {}).get(selected) or {}
+            if c.get("status") != "ok" or not c.get("hrv") or c["hrv"] <= 0:
+                return JSONResponse(status_code=422, content={
+                    "status": "error",
+                    "message": f"{code} hrv[{level}] 失败: {c.get('message')}"})
+            results[level] = c["hrv"]
+
+        q = holding_service.fetch_cl_quote_levels(selected) if selected else None
+        return {
+            "status": "ok",
+            "code": code,
+            "selected_contract": selected,
+            # safe = CL 买一档 hrv（开仓侧）；peg = CL 卖一档 hrv（平仓侧）；last = 现价档
+            "safe": results[1],
+            "peg": results[2],
+            "last": results[0],
+            "cl_bid": q[1] if q else None,
+            "cl_ask": q[2] if q else None,
+            "cl_time": q[3] if q else None,
+            "source": "hrv(CL/MCL) 三档，与分时曲线同口径",
+        }
+    except Exception as e:
+        logger.error(f"[{code}] /api/funds/oil_rt_val 异常: {e}")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 # [AI-2026-08-05] 生产封装入口：期货估值（期货校准 / 纯期货）。包 analyze_realtime_futures /
