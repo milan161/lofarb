@@ -36,36 +36,24 @@
       </div>
 
       <div class="sidebar-footer">
+      <!-- [2026-11-24 东哥定] 只保留 IB / 富途 两个真行情源按键。
+           通达信/银河QMT/国金QMT 三个按钮已删：
+             - 银河QMT：连老 8888 Socket（早断）、不供行情，纯废按钮，点必报错；
+             - 国金QMT/通达信：本地启动不实例化、优先级排腾讯/新浪之后从不供主看板行情；
+               下单侧早已交 8001（自己的 channel_status + 上下两排按键/指示）。
+           8001 的通达信自愈不再等这里的绿灯（见 LOFTrader channel_router.py）。 -->
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 4px;">
-          <n-tag :type="hasTdx ? 'success' : 'warning'" size="small" round
-            :style="{ fontWeight: 'bold', cursor: hasTdx ? 'default' : 'pointer', width: '100%', justifyContent: 'center' }"
-            @click="reconnectWithGuard(hasTdx, '通达信', reconnectTdx)">
-            <template #icon><n-icon><Zap /></n-icon></template>
-            通达信
-          </n-tag>
           <n-tag :type="hasIb ? 'success' : 'warning'" size="small" round
             :style="{ fontWeight: 'bold', cursor: 'pointer', width: '100%', justifyContent: 'center' }"
             @click="reconnectIB()">
             <template #icon><n-icon><Zap /></n-icon></template>
             IB
           </n-tag>
-          <n-tag :type="hasGalaxy ? 'success' : 'warning'" size="small" round
-            :style="{ fontWeight: 'bold', cursor: hasGalaxy ? 'default' : 'pointer', width: '100%', justifyContent: 'center' }"
-            @click="reconnectWithGuard(hasGalaxy, '银河QMT', reconnectGalaxy)">
-            <template #icon><n-icon><Zap /></n-icon></template>
-            银河QMT
-          </n-tag>
            <n-tag :type="hasFutu ? 'success' : 'warning'" size="small" round
               :style="{ fontWeight: 'bold', cursor: 'pointer', width: '100%', justifyContent: 'center' }"
               @click="reconnectFutu()">
               <template #icon><n-icon><Zap /></n-icon></template>
               富途
-           </n-tag>
-           <n-tag :type="hasGuojin ? 'success' : 'warning'" size="small" round
-             :style="{ fontWeight: 'bold', cursor: hasGuojin ? 'default' : 'pointer', width: '100%', justifyContent: 'center' }"
-             @click="reconnectWithGuard(hasGuojin, '国金QMT', reconnectGuojin)">
-             <template #icon><n-icon><Zap /></n-icon></template>
-             国金QMT
            </n-tag>
          </div>
          <!-- [AI-2026-10-06 二轮·东哥定调] 系统里程碑日志从主看板顶部移到侧栏按钮下方（券商"待连接"提示文字删除） -->
@@ -134,7 +122,8 @@ const message = useMessage()
 const appStore = useAppStore()
 const marketStore = useMarketStore()
 
-const { hasTdx, hasIb, hasGalaxy, hasGuojin, hasFutu, hasFutuNoData } = storeToRefs(marketStore)
+// [2026-11-24] 通达信/银河QMT/国金QMT 三个按钮已删，对应 hasTdx/hasGalaxy/hasGuojin 不再解构。
+const { hasIb, hasFutu, hasFutuNoData } = storeToRefs(marketStore)
 
 
 
@@ -176,14 +165,7 @@ const reconnectEngine = async (sourceLabel: string, reconnectFn: () => Promise<a
   }
 }
 
-const reconnectWithGuard = (isConnected: boolean, label: string, fn: () => void) => {
-  if (isConnected) return
-  fn()
-}
-
-const reconnectTdx = () => reconnectEngine('通达信', () => marketStore.reconnectTdx())
-const reconnectGalaxy = () => reconnectEngine('银河QMT', () => marketStore.reconnectGalaxy())
-const reconnectGuojin = () => reconnectEngine('国金QMT', () => marketStore.reconnectGuojin())
+// [2026-11-24] 只留富途：通达信/银河QMT/国金QMT 重连函数随按钮一并删除。
 const reconnectFutu = () => reconnectEngine('富途', () => marketStore.reconnectFutu())
 
 // [AI-2026-10-06 二轮] 侧栏系统日志：读 appStore.milestones（本组件 onMounted 自行轮询，不依赖 Dashboard 页）。
