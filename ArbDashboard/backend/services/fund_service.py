@@ -65,6 +65,88 @@ _YAML_TRADE_FUTURE: Dict[str, str] = {}
 # [AI-2026-07-20] YAML 中的 valuation_portfolio（数据库 unified_fund_list 没有此列）
 _YAML_VALUATION_PORTFOLIO: Dict[str, list] = {}
 
+# ============================================================================
+# [2026-11-26 东哥定] trade_etf / trade_future 迁入数据库（unified_fund_list），
+#   **DB 权威、YAML 仅退化兜底**，杜绝「同一字段两个真实数据源」。
+#   背景：这两列 DB 里一直没有（旧注释「数据库无这些列」即来源），代码被迫读
+#   lof_config.yaml，于是 YAML 与 DB 各存一份真相，改一处另一处不动。
+#   做法：不改 db_manager.py 建表 DDL（共享内核红线），沿用 _ensure_open_premium
+#   的运行时 ALTER 先例；启动时幂等补列 + 把 YAML 值灌进**空列**，此后一律读 DB。
+# ============================================================================
+_DB_TRADE_ETF: Dict[str, str] = {}
+_DB_TRADE_FUTURE: Dict[str, str] = {}
+_TRADE_COLS_READY = False
+
+
+def _ensure_trade_columns(db):
+    """幂等：unified_fund_list 补 trade_etf/trade_future 两列，并把 YAML 值灌进空列。
+
+    - 只 ALTER ADD COLUMN，绝不改 db_manager.py 的 CREATE DDL。
+    - 灌值仅在列为空/NULL 时写入，**绝不覆盖 DB 已有非空值** ⇒ 可反复执行。
+    - 成功后把全量读进模块级缓存，_trade_etf_of/_trade_future_of 后续走内存。
+    - 异常只告警不抛：配置读失败不该让行情/估值服务起不来（自动降级回读 YAML）。
+    """
+    global _TRADE_COLS_READY
+    if _TRADE_COLS_READY:
+        return
+    try:
+        conn = db._get_conn()
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(unified_fund_list)")}
+        added = False
+        for col in ("trade_etf", "trade_future"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE unified_fund_list ADD COLUMN {col} TEXT DEFAULT ''")
+                added = True
+        if added:
+            conn.commit()
+            logger.info("[trade_cols] unified_fund_list 已补列 trade_etf/trade_future")
+
+        # 首次灌值：YAML → DB 空列（不覆盖既有非空值，故可重跑）
+        seeded = 0
+        for code, val in list(_YAML_TRADE_ETF.items()):
+            cur = conn.execute(
+                "UPDATE unified_fund_list SET trade_etf=? "
+                "WHERE fund_code=? AND (trade_etf IS NULL OR TRIM(trade_etf)='')",
+                (val, str(code)))
+            seeded += cur.rowcount or 0
+        for code, val in list(_YAML_TRADE_FUTURE.items()):
+            cur = conn.execute(
+                "UPDATE unified_fund_list SET trade_future=? "
+                "WHERE fund_code=? AND (trade_future IS NULL OR TRIM(trade_future)='')",
+                (val, str(code)))
+            seeded += cur.rowcount or 0
+        if seeded:
+            conn.commit()
+            logger.info(f"[trade_cols] 首次从 YAML 灌入 {seeded} 个 trade 字段（只填空列）")
+
+        _DB_TRADE_ETF.clear()
+        _DB_TRADE_FUTURE.clear()
+        for code, te, tf in conn.execute(
+                "SELECT fund_code, COALESCE(trade_etf,''), COALESCE(trade_future,'') "
+                "FROM unified_fund_list"):
+            c = str(code or '')
+            if te and str(te).strip():
+                _DB_TRADE_ETF[c] = str(te).strip()
+            if tf and str(tf).strip():
+                _DB_TRADE_FUTURE[c] = str(tf).strip()
+        _TRADE_COLS_READY = True
+        logger.info(f"[trade_cols] DB 权威缓存就绪: trade_etf={len(_DB_TRADE_ETF)} "
+                    f"trade_future={len(_DB_TRADE_FUTURE)}")
+    except Exception as e:
+        logger.warning(f"[trade_cols] 补列/灌值失败（降级为读 YAML）: {e}")
+
+
+def _trade_etf_of(code) -> str:
+    """对冲 ETF 标的：**DB 优先，YAML 兜底**（DB 未补列/该行为空时仍可工作）。"""
+    c = str(code or '')
+    return _DB_TRADE_ETF.get(c, '') or _YAML_TRADE_ETF.get(c, '')
+
+
+def _trade_future_of(code) -> str:
+    """对冲期货标的：**DB 优先，YAML 兜底**。"""
+    c = str(code or '')
+    return _DB_TRADE_FUTURE.get(c, '') or _YAML_TRADE_FUTURE.get(c, '')
+
 
 def _sanitize_json_floats(obj):
     """[AI-2026-08-17] 递归把 NaN/Inf 洗成 None，避免 FastAPI 序列化
@@ -176,7 +258,7 @@ def _fund_requires_futu(code: str, basket_symbols_by_fund: Dict[str, set], fund:
     if fund is not None:
         # [AI-2026-08-17] 补齐非 fund_basket_weights 路径的依赖 symbol
         #   （161126→RSPH、159561→DAX 等走 trade_etf；501300 等走 valuation_portfolio）
-        te = _YAML_TRADE_ETF.get(code)
+        te = _trade_etf_of(code)  # [2026-11-26] DB 权威，YAML 兜底
         if te:
             syms.add(te)
         ri_raw = fund.get('related_index', '') if hasattr(fund, 'get') else ''
@@ -1413,6 +1495,9 @@ class FundService:
         # [AI-2026-10-11 方案A·东哥拍板] 进程内「当日收盘价已补齐」记忆：拉齐后当天不再查 DB。
         #   本方法由**每次看板刷新**调用，原实现每次刷新都查一次 DB；跨天自动失效（比对日期字符串）。
         self._ensure_close_done_date = None
+        # [2026-11-26 东哥定] trade_etf/trade_future DB 权威化：启动时幂等补列 + YAML 灌空列。
+        #   一次性开销（模块级 flag 守），失败自动降级为读 YAML，不阻塞服务。
+        _ensure_trade_columns(db)
     
     def _get_calculator(self):
         """懒加载估值计算器"""
@@ -1505,7 +1590,7 @@ class FundService:
             base_date = None
             basket_categories = {'黄金原油', 'QDII欧美', '白银', '混合跨境'}  # [AI-2026-08-17] QDII日本不走此篮子分支：详情页应复用主看板 NK 期货路径(get_unified_dashboard_data L1628)，而非 NKY ETF 篮子(usa_etf_daily_prices 无 NKY 数据)
             if category in basket_categories:
-                yaml_trade_etf = _YAML_TRADE_ETF.get(code, '')
+                yaml_trade_etf = _trade_etf_of(code)  # [2026-11-26] DB 权威，YAML 兜底
                 resolved_trade_etf = yaml_trade_etf or _normalize_empty_symbol(fund.get('related_index', ''))
                 fund_cfg = {
                     "code": code,
@@ -2460,7 +2545,7 @@ class FundService:
                             metrics['index_close'] = 0.0
                     # 3.2 【普通国内LOF/QDII亚洲极速估值】 - 仅对无权重篮子且无trade_etf的基金使用简化指数估值
                     # [AI-2026-09-11] rt_val 计算与 index_close 解耦：此处仅在 rt_val 尚未算出且指数源可用时补算。
-                    if not metrics.get('rt_val') and code not in funds_with_basket and not is_us_etf and not _YAML_TRADE_ETF.get(code, '') and rel_idx and rel_idx != '-' and trading_day:
+                    if not metrics.get('rt_val') and code not in funds_with_basket and not is_us_etf and not _trade_etf_of(code) and rel_idx and rel_idx != '-' and trading_day:
                         nav_home = float(metrics.get('nav', 0))
                         if nav_home > 0:
                             idx_data = index_changes_map.get(rel_idx)
@@ -2479,7 +2564,7 @@ class FundService:
                     if calculator:
                         # 获取基金配置(动态从数据库构建，彻底废弃 yaml)
                         # [AI-2026-07-20] trade_etf 优先从 YAML 取（SPY/QQQ），YAML 无值时降级用 related_index（.INX）
-                        yaml_trade_etf = _YAML_TRADE_ETF.get(code, '')
+                        yaml_trade_etf = _trade_etf_of(code)  # [2026-11-26] DB 权威，YAML 兜底
                         resolved_trade_etf = yaml_trade_etf or _normalize_empty_symbol(fund.get('related_index', ''))
                         fund_cfg = {
                             "code": code,
@@ -3222,7 +3307,7 @@ DailyUpdater()._step4_fetch_prices()
             # [AI-2026-07-21] 获取该基金跟踪的ETF历史价格
             # 单主ETF基金（如162411→XOP）显示净值（netvalue），列名"XOP净值"
             # 多篮子基金（如161116→GLD+^GLD-EU）显示价格（price），列名"GLD价格/^GLD-EU价格"
-            yaml_trade_etf = _YAML_TRADE_ETF.get(fund_code, '')
+            yaml_trade_etf = _trade_etf_of(fund_code)  # [2026-11-26] DB 权威，YAML 兜底
             etf_price_map = {}  # {symbol: {date: {price, chg}}}
             is_single_etf = False  # 异常保护，避免 UnboundLocalError
             col_name = 'price'
@@ -3558,7 +3643,7 @@ DailyUpdater()._step4_fetch_prices()
             # [AI-2026-07-20] trade_future 优先从 YAML 读取（NK/MNQ/MES/MGC 等），
             # 名字推断仅作补充（原油→CL / 金→GC / 白银→AG0）。
             # 修复：QDII日本/纳指等原硬编码推断全落到空串，导致纯期货/期货校准功能失效。
-            trade_future = _YAML_TRADE_FUTURE.get(code, '')
+            trade_future = _trade_future_of(code)  # [2026-11-26] DB 权威，YAML 兜底
             if not trade_future:
                 if "原油" in str(f_row[0]) or "USO" in str(f_row[1]):
                     trade_future = "CL"
@@ -3575,7 +3660,7 @@ DailyUpdater()._step4_fetch_prices()
             _method = _raw_method if _raw_method else resolve_method('', f_row[3] if len(f_row) > 3 else '')
             fund_cfg = {
                 "code": code,
-                "trade_etf": _YAML_TRADE_ETF.get(code) or _normalize_empty_symbol(f_row[1]),
+                "trade_etf": _trade_etf_of(code) or _normalize_empty_symbol(f_row[1]),  # [2026-11-26] DB 权威
                 "position": float(f_row[2] or 0.95) * 100,
                 "trade_future": trade_future,
                 "valuation_method": _method,
