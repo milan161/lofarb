@@ -98,9 +98,11 @@ class IntradaySamplerService:
         self.lof_prices = {}   # [2026-08-21] LOF买卖一价缓存
         self.etf_prices = {}   # [2026-08-21] ETF买卖一价缓存
         # [AI-2026-11-27 汇率护栏] 保存最近一次通过校验的美元中间价。
-        # 事故：09:32:55 daily_updater 重写 exchange_rate 表的中间态，采样 SQL 读到
-        # EUR 列错列的 7.338（真值 6.7096），五只 ETF 基金 rt_val 齐涨 ~9%，
-        # 分时图出现 -8%~-9% 假溢价尖峰。此缓存作为跨轮次交叉校验基准。
+        # 事故：09:32:55 采样读到 7.338（EUR 列量级），真值 6.7096，五只 ETF 基金
+        # rt_val 齐涨 ~9%，分时图出现 -8%~-9% 假溢价尖峰。根因未能从代码层复现
+        # （usd_cny_mid 列读取 + INSERT OR REPLACE 并发受控实验均正常），
+        # 但读数确实异常 ⇒ 护栏以"值合理性 + 跨轮次偏差"兜底，不依赖根因结论。
+        # 此缓存作为跨轮次交叉校验基准。
         self._last_good_fx = None
 
     @staticmethod
@@ -313,10 +315,12 @@ class IntradaySamplerService:
             
             # [AI-2026-08-18] 改用美元中间价汇率（从 DB 读，不新增网络请求）
             # 东哥要求：LOF 基金只使用美元中间价，不需要新浪在岸价
-            # [AI-2026-11-27 汇率护栏] 防 09:32 事故重演：daily_updater 清晨刷新重写
-            # exchange_rate 表时，ORDER BY date DESC LIMIT 1 曾读到错列值 7.338（EUR 列，
+            # [AI-2026-11-27 汇率护栏] 防 09:32 事故重演：采样曾读到 7.338（EUR 量级，
             # 真值 6.7096），ETF 篮子估值 rt_val 齐涨 ~9%，分时图 -8% 假尖峰。
-            # 护栏三层：①绝对区间 6.0~7.5（7.338 越界）②与上一轮有效值偏差 ≤2%
+            # 根因未能从代码层复现（usd_cny_mid 读取路径 + INSERT OR REPLACE 并发实验均正常），
+            # 护栏不依赖根因，用"值合理性 + 跨轮次偏差"兜底：
+            # ①绝对区间 6.5~7.2（2025 年以来实测 6.7075~7.023，留余量；7.338 越界直接拒）
+            # ②与上一轮有效值偏差 >2% 判污染（正常日间波动 <0.5%）
             # ③异常时 fail-closed 用上一有效值，绝不把污染值喂给估值。
             current_fx = None
             try:
@@ -332,16 +336,17 @@ class IntradaySamplerService:
                     fx_read = float(row[0])
                     last_good = self._last_good_fx
                     rejected = None
-                    # ①绝对区间护栏：USD/CNY 中间价正常 6.x，7.338 这类错列值直接拒绝。
-                    if not (6.0 <= fx_read <= 7.5):
-                        rejected = f"越界(6.0~7.5)"
+                    # ①绝对区间护栏：2025 年以来 USD/CNY 中间价实测 6.7075~7.023，
+                    #   收紧到 6.5~7.2（留余量）。7.338 这类异常值第一层直接拒。
+                    if not (6.5 <= fx_read <= 7.2):
+                        rejected = f"越界(6.5~7.2)"
                     # ②相对偏差护栏：与上一有效值偏差 >2% 判污染（正常日间波动 <0.5%）。
                     elif last_good is not None and abs(fx_read / last_good - 1) > 0.02:
                         rejected = f"相对上轮偏差 {abs(fx_read / last_good - 1) * 100:.2f}% >2%"
                     if rejected:
                         logger.warning(
                             f"⚠️ [采样守卫] 汇率读数 {fx_read} 被拒({rejected})，"
-                            f"沿用上一有效值 {last_good}（防错列/半写入污染）"
+                            f"沿用上一有效值 {last_good}（防污染/半写入）"
                         )
                         # 无上一有效值则 fail-closed：本轮置 None → 下方 FX 缺失守卫拦截，0 行写入。
                         current_fx = last_good
