@@ -496,8 +496,12 @@ class DashboardCache:
         self._cache.clear()
 
 _dashboard_cache = DashboardCache()
-# [AI-2026-07-16] valuation_meta 缓存（5秒 TTL），避免首次冷启动超时
-_valuation_meta_cache = DashboardCache(ttl=5.0)
+# valuation_meta 缓存（TTL 秒），避免首次冷启动超时
+# [2026-11-27 东哥定] 5s → 3s：A 股 Level-1 快照是**每 3 秒一个 tick**，缓存 5s 会让
+#   前端/采集器读到「至多 5 秒前」的估值，跨过 1~2 个 tick。改 3s 正好对齐一个 tick 周期。
+#   收益：8000 前端与 8001 采集器共用同一份缓存（口径天然一致）+ 数据滞后从 5s 收敛到 3s。
+#   代价：缓存命中率下降 ⇒ 计算量约 +60%（单只 0.8~1.6s，6 只并行 1.6s），午休时段改、开盘观察 CPU。
+_valuation_meta_cache = DashboardCache(ttl=3.0)
 
 # [V10.1] 日内不变数据 — 启动时加载一次，当天不再查库
 _daily_snapshot = {
