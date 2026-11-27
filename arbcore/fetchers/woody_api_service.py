@@ -259,14 +259,22 @@ class WoodyAPIService:
             # [AI-2026-07-21] 保存 Woody 提供的估值日汇率 (CNYest) 到汇率表
             # 修复：写入正确的汇率列——JPY基金→jpy_cny_mid, HKD基金→hkd_cny_mid, 其余→usd_cny_mid
             # 旧bug：所有CNYest都写入usd_cny_mid，JPY基金的日元汇率覆盖了美元汇率
+            # 🔴 [2026-11-27 根因修复] 欧洲基金(category='QDII欧美', 513030/159561/513080)的
+            #   CNYest 是欧元中间价(~7.33)，旧逻辑只判 'QDII日本'/'QDII亚洲'，欧美落 else
+            #   被写进 usd_cny_mid ⇒ 11-26 美元汇率被欧元值 7.338 覆盖(真值 6.7096)。
+            #   与 arbcore.analysis.common.EUR_FUND_CODES 同源判据，按"基金代码"路由，
+            #   不依赖 category 文案（category 改字不会再漏）。
             if e_date and f_data.get('CNYest'):
                 try:
+                    from arbcore.analysis.common import EUR_FUND_CODES
                     cny_est = float(f_data['CNYest'])
                     fc = _fund_cats.get(fund_code, '')
                     if fc == 'QDII日本':
                         db.upsert_exchange_rate(e_date, jpy_cny_mid=cny_est)
                     elif fc == 'QDII亚洲':
                         db.upsert_exchange_rate(e_date, hkd_cny_mid=cny_est)
+                    elif fund_code in EUR_FUND_CODES:
+                        db.upsert_exchange_rate(e_date, eur_cny_mid=cny_est)
                     else:
                         db.upsert_exchange_rate(e_date, usd_cny_mid=cny_est)
                 except Exception:
