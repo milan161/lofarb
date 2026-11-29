@@ -1617,7 +1617,8 @@ async def reconcile_static_val(code: str, days: int = 10):
 @app.get("/api/fund/{code}/intraday")
 def get_fund_intraday(code: str, date: str = None, days: int = 1):
     """获取基金的分时数据（曲线图用，支持多日）
-    - days: 向前回溯天数（1/3/5），默认1天
+    - days: 向前回溯的【交易日】个数（1/5/10/20），默认1；与套利雷达 5/10/20 同口径。
+      取库里最近 N 个有采样日期，缺采样日留空、不占窗口（2026-11-29 东哥定）。
     """
     # [2026-11-13] 改为**同步等待**同步：原 fire-and-forget 会先返回旧数据，用户点开看不到最新分钟。
     # 本端点是同步 def（FastAPI 放线程池执行），不阻塞事件循环（符合"async 端点禁同步阻塞"铁律）。

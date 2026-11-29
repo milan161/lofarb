@@ -3581,21 +3581,31 @@ DailyUpdater()._step4_fetch_prices()
 
     def get_fund_intraday(self, fund_code: str, date: str = None, days: int = 1) -> List[Dict[str, Any]]:
         """获取基金分时数据（支持多日）
-        - date: 基准日期（默认今天），days: 向前回溯天数
+        - date: 基准日期（默认今天），days: 向前回溯**交易日个数**
+        - 🔴 [2026-11-29 东哥定] 这里说的 5/10/20 日全部是**交易日**，不是自然日。
+          原实现用 `pd.Timedelta(days=days-1)` 算自然日起点，导致"20日"只回溯约 14 个交易日，
+          与套利雷达 `_stats` 的「最近 N 个有数据日期」口径不一致。现改为按库里实际有数据的
+          日期倒序取 N 个；缺采样日直接不出现在结果里（前端显示空白），不再把空档算进窗口。
         - 返回按时间排序的多日数据，X轴使用连续时间戳
         - 包含 open_premium/close_premium（真实盘口计算）
         """
-        if not date: date = pd.Timestamp.now().strftime('%Y-%m-%d')
+        days = max(1, min(int(days or 1), 120))
+        anchor = date or '9999-12-31'  # 不传日期=取库里最新的 N 个交易日
         conn = self.db._get_conn()
         try:
-            # 计算起始日期
-            start_date = (pd.Timestamp(date) - pd.Timedelta(days=days-1)).strftime('%Y-%m-%d')
-            query = """SELECT date, time, price, rt_val, premium, open_premium, close_premium,
-                              lof_bid1, lof_ask1, etf_bid1, etf_ask1
-                       FROM fund_intraday_quotes
-                       WHERE fund_code = ? AND date >= ?
-                       ORDER BY date ASC, time ASC"""
-            df = pd.read_sql(query, conn, params=(fund_code, start_date))
+            dates = [r[0] for r in conn.execute(
+                """SELECT DISTINCT date FROM fund_intraday_quotes
+                   WHERE fund_code = ? AND date <= ? ORDER BY date DESC LIMIT ?""",
+                (fund_code, anchor, days)).fetchall()]
+            if not dates:
+                return []
+            placeholders = ','.join('?' for _ in dates)
+            query = f"""SELECT date, time, price, rt_val, premium, open_premium, close_premium,
+                               lof_bid1, lof_ask1, etf_bid1, etf_ask1
+                        FROM fund_intraday_quotes
+                        WHERE fund_code = ? AND date IN ({placeholders})
+                        ORDER BY date ASC, time ASC"""
+            df = pd.read_sql(query, conn, params=[fund_code, *dates])
             if df.empty:
                 return []
             # 转换为时间戳X轴格式：MM-DD HH:MM
