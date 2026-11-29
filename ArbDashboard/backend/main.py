@@ -3198,23 +3198,39 @@ def calc_oil_rt_val(code: str = Query(..., description="原油基金代码（160
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
-# [AI-2026-11-29 东哥定] 商品期货基金（白银 161226）曲线/盘口专用端点。
-#   估值主链复用 get_unified_dashboard_data(['161226']) 的现算结果——与主看板「商品」TAB 完全同源：
-#     rt_val      = 参考估值 = NAV(T-1) × AG0实时价/昨结算（曲线「参考估值」线 + 估值线）
-#     static_val  = 官方估值 = NAV(T-1) × VWAP/昨结算（曲线「官方估值(VWAP)」线，套利差异空间）
-#   另补 AG0 新浪 bid/ask 两档，按同公式（分子换成 bid/ask）算 safe/peg 供开/平侧折价率：
-#     safe = NAV × ag0_bid / 昨结算；peg = NAV × ag0_ask / 昨结算。
+# [AI-2026-11-29 东哥定] 商品期货基金（白银 161226 / 豆粕 159985）曲线/盘口专用端点。
+#   两只估值办法完全相同、都在主看板「商品」TAB，处理逻辑必须统一：
+#     rt_val      = 参考估值 = NAV(T-1) × 期货实时价/昨结算
+#     static_val  = 官方估值 = NAV(T-1) × VWAP/昨结算
+#     safe/peg    = NAV × 期货 bid/ask / 昨结算（开/平侧折价率分母）
+#   唯一差异只是驱动期货：161226←AG0(上期所银，新浪 nf_AG0)、159985←M0(大商所豆粕，新浪 nf_M0)。
+#   估值主链复用 get_unified_dashboard_data([code]) 现算结果（与主看板商品 TAB 同源），
+#   不另算估值；bid/ask 取对应期货 quote 函数。
 #   🔴 商品估值 ≠ 季报持仓估值（原油/印度），不碰 holding-realtime 的 oil/india 分支；
-#      trade_etf/holding_kind 保持原样，不改 DB 字段、不进 ARM 分时白名单。
-#   宁缺毋假：主看板估值缺失、AG0 买卖档缺一、分母非正 → 422，不兜底。
-AG0_RT_FUND = '161226'
+#      trade_etf/holding_kind 保持原样，不改 DB 字段。
+#   宁缺毋假：主看板估值缺失、买卖档缺一、分母非正 → 422，不兜底。
+COMMODITY_RT_FUNDS = {
+    '161226': {
+        'symbol': 'AG0', 'name': '沪银',
+        'settle_key': 'ag0_settlement', 'price_key': 'ag0_price', 'vwap_key': 'ag0_vwap',
+        'quote_fn': '_get_ag0_future_quote', 'quote_sym': 'nf_AG0',
+    },
+    '159985': {
+        'symbol': 'M0', 'name': '豆粕',
+        'settle_key': 'm0_settlement', 'price_key': 'm0_price', 'vwap_key': 'm0_vwap',
+        'quote_fn': '_get_m0_future_quote', 'quote_sym': 'nf_M0',
+    },
+}
+AG0_RT_FUND = '161226'  # 兼容旧引用
 
 
-@app.get("/api/funds/ag0_rt_val")
-def calc_ag0_rt_val(code: str = Query(..., description="商品期货基金代码（仅 161226）")):
-    if code != AG0_RT_FUND:
+def _calc_commodity_rt_val(code: str):
+    """商品期货基金曲线/盘口取价共用实现（白银 AG0 / 豆粕 M0 同口径，仅期货源不同）。"""
+    meta = COMMODITY_RT_FUNDS.get(code)
+    if not meta:
         return JSONResponse(status_code=422, content={
-            "status": "error", "message": "仅 161226（白银期货）走 AG0 商品估值口径"})
+            "status": "error",
+            "message": f"仅商品基金 {list(COMMODITY_RT_FUNDS)} 走商品估值口径，{code} 不支持"})
     try:
         rows = fund_service.get_unified_dashboard_data([code])
         row = next((r for r in (rows or []) if r.get('fund_code') == code), None)
@@ -3223,45 +3239,62 @@ def calc_ag0_rt_val(code: str = Query(..., description="商品期货基金代码
                 "status": "error", "message": f"{code} 主看板估值不可用"})
 
         nav = float(row.get('nav') or 0)
-        settle = float(row.get('ag0_settlement') or 0)
+        settle = float(row.get(meta['settle_key']) or 0)
         ref_val = row.get('rt_val')       # 参考估值（主看板口径）
         off_val = row.get('static_val')   # 官方估值 VWAP（主看板口径）
         if not (nav > 0 and settle > 0) or not ref_val or float(ref_val) <= 0:
             return JSONResponse(status_code=422, content={
                 "status": "error", "message": f"{code} NAV/昨结算/参考估值缺失（休市或源未连）"})
 
-        # AG0 新浪 bid/ask 两档（与 _get_ag0_future_quote 同源；东财 SSE 只有单档价）
-        quote = fund_service._get_ag0_future_quote() or {}
-        ag0_bid = float(quote.get('bid') or 0)
-        ag0_ask = float(quote.get('ask') or 0)
-        ag0_price = float(row.get('ag0_price') or quote.get('price') or 0)
-        # 休市时 SSE/新浪返回陈旧价：主看板 rt_val 会走盘后官方收盘口径，
+        # 对应期货 bid/ask 两档（新浪 quote；东财 SSE 暂只解析单档价，周末再验证盘口）
+        quote_fn = getattr(fund_service, meta['quote_fn'])
+        quote = quote_fn() or {}
+        fut_bid = float(quote.get('bid') or 0)
+        fut_ask = float(quote.get('ask') or 0)
+        fut_price = float(row.get(meta['price_key']) or quote.get('price') or 0)
+        # 休市时返回陈旧价：主看板 rt_val 会走盘后官方收盘口径，
         # 此时 bid/ask 是隔夜档位，不能当"现档"算折价——缺一档或现价非正即不画。
-        if not (ag0_bid > 0 and ag0_ask > 0 and ag0_price > 0):
+        if not (fut_bid > 0 and fut_ask > 0 and fut_price > 0):
             return JSONResponse(status_code=422, content={
-                "status": "error", "message": f"{code} AG0 bid/ask 缺档（非交易时段或源未连）"})
+                "status": "error", "message": f"{code} {meta['symbol']} bid/ask 缺档（非交易时段或源未连）"})
 
-        safe = round(nav * (ag0_bid / settle), 4)
-        peg = round(nav * (ag0_ask / settle), 4)
+        safe = round(nav * (fut_bid / settle), 4)
+        peg = round(nav * (fut_ask / settle), 4)
         return {
             "status": "ok",
             "code": code,
-            # 曲线分母 / 盘口标题行
-            "safe": safe,                       # 开仓侧：AG0 买一档估值
-            "peg": peg,                         # 平仓侧：AG0 卖一档估值
+            "symbol": meta['symbol'],
+            # 曲线分母 / 盘口标题行（统一字段名，前端不再区分 AG0/M0）
+            "safe": safe,                       # 开仓侧：期货买一档估值
+            "peg": peg,                         # 平仓侧：期货卖一档估值
             "ref_val": round(float(ref_val), 4),  # 参考估值线（主看板 rt_val）
             "off_val": round(float(off_val), 4) if off_val else None,  # 官方估值 VWAP 线
-            "ag0_bid": ag0_bid,
-            "ag0_ask": ag0_ask,
-            "ag0_price": ag0_price,
-            "ag0_vwap": row.get('ag0_vwap'),
-            "ag0_settlement": settle,
+            "fut_bid": fut_bid,
+            "fut_ask": fut_ask,
+            "fut_price": fut_price,
+            "fut_vwap": row.get(meta['vwap_key']),
+            "fut_settlement": settle,
             "nav": nav,
-            "source": "AG0 商品估值：主看板 rt_val/static_val + 新浪 nf_AG0 bid/ask 两档",
+            "source": f"{meta['symbol']} 商品估值：主看板 rt_val/static_val + {meta['quote_sym']} bid/ask 两档",
+            # 旧字段名兼容：旧 ag0_rt_val 消费者仍读 ag0_*（白银时同值；豆粕时同值不同名）
+            "ag0_bid": fut_bid, "ag0_ask": fut_ask, "ag0_price": fut_price,
+            "ag0_vwap": row.get(meta['vwap_key']), "ag0_settlement": settle,
         }
     except Exception as e:
-        logger.error(f"[{code}] /api/funds/ag0_rt_val 异常: {e}")
+        logger.error(f"[{code}] /api/funds/commodity_rt_val 异常: {e}")
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@app.get("/api/funds/commodity_rt_val")
+def calc_commodity_rt_val(code: str = Query(..., description="商品期货基金代码：161226白银 / 159985豆粕")):
+    """[2026-11-29 东哥定] 白银/豆粕统一商品通道：同估值办法、同返回字段，仅期货源不同。"""
+    return _calc_commodity_rt_val(code)
+
+
+@app.get("/api/funds/ag0_rt_val")
+def calc_ag0_rt_val(code: str = Query(..., description="兼容旧前端：商品期货基金代码")):
+    """兼容别名：旧前端仍请求此路径；新前端走 /api/funds/commodity_rt_val。"""
+    return _calc_commodity_rt_val(code)
 
 # [AI-2026-08-05] 生产封装入口：期货估值（期货校准 / 纯期货）。包 analyze_realtime_futures /
 # analyze_realtime_pure_futures，消除前端沙盘手算分叉。基准价缺失返回 422（不兜底）。
