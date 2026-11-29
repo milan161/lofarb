@@ -44,16 +44,16 @@ ARM_REMOTE_DB = '/home/ubuntu/arbtest/database/arb_master.db'
 # 🔴 [AI-2026-11-29 东哥定] 164824 不加入：无真正 Nifty 分钟源，禁用 INDA ETF 代理口径兜底
 #   （宁可缺失不可兜底）；当日 tick 走 GIFT Nifty HRV，5/10/20 日历史保持空白。与 sampler 一致（9 只）。
 ARM_SYNC_FUNDS = ['162411', '164701', '161116', '513350', '159518', '161127',
-                  '160723', '161129', '501018']
+                  '160723', '161129', '501018', '161226', '159985']  # [2026-11-29] +商品白银/豆粕
 
 # 与 fund_intraday_quotes 表列顺序严格一致（SELECT 与本地 INSERT 共用）
 _INTRADAY_COLS = [
     'fund_code', 'date', 'time', 'price', 'rt_val', 'premium',
     'open_premium', 'close_premium', 'lof_bid1', 'lof_ask1',
-    'etf_bid1', 'etf_ask1',
+    'etf_bid1', 'etf_ask1', 'off_val',  # [2026-11-29] 商品官方估值线
 ]
 # 数值列索引（CSV 文本化后需转回 float，None/空串 → None）
-_NUMERIC_IDX = {3, 4, 5, 6, 7, 8, 9, 10, 11}
+_NUMERIC_IDX = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12}  # +off_val
 # ssh 取数超时：仅拉当日5只几十 KB，秒回，留足余量（远小于原 SCP 仍会失败的量级）
 _SSH_TIMEOUT = 25
 
@@ -134,8 +134,8 @@ def sync_arm_intraday_to_local(fund_codes=None, date=None):
             cur.execute('''
                 INSERT INTO fund_intraday_quotes
                 (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
-                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (*row, now))
         updated = len(rows)
         conn.commit()
