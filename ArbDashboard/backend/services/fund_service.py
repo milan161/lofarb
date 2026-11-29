@@ -2273,6 +2273,7 @@ class FundService:
                                     #   最近一个已收盘交易日的官方收盘/结算（futures_daily 最新一行 ≤ 今日），
                                     #   使"收盘后"的参考估值 / 实时成交价照常展示（分子用实盘价）。
                                     #   仅当今日非期货交易日时启用，避开交易日上午/傍晚入库前窗口误取旧值。
+                                    _rd_fallback = False
                                     if not _rd:
                                         from arbcore.utils.market_calendar import is_trading_day as _cal_td
                                         if not _cal_td('A_SHARE', datetime.now().date()):
@@ -2283,8 +2284,15 @@ class FundService:
                                             ).fetchone()
                                             if _rd and _futures_row_stale(_rd[2]):
                                                 _rd = None  # [AI-2026-11-21] >3交易日旧行拒绝顶替
+                                            if _rd:
+                                                _rd_fallback = True
                                     # 盘后官方收盘口径：rt_val 分子=官方收盘、static_val 分子=官方结算
                                     if _rd:
+                                        # [AI-2026-11-29] 止血：回退行(非当日)把数据截止日透传给前端，
+                                        # 前端商品 TAB 估值列标注「截至 MM-DD」，杜绝静默拿旧行当今日算
+                                        # （11-27 事故：AG0 缺当日行，11-26 旧行被当今日 → 估值荒谬）。
+                                        if _rd_fallback:
+                                            metrics['ag0_asof'] = str(_rd[2])[:10]
                                         _close, _settle = float(_rd[0]), float(_rd[1])
                                         # [AI-2026-11-21] 分母校正：新浪「昨结算」在休市日会滚动到
                                         # 回退行同日 settle（周六 parts[10]=周五 settle），与分子同日
@@ -2479,6 +2487,7 @@ class FundService:
                                     ).fetchone()
                                     # [AI-2026-10-11 东哥口径] 与 161226 对称：今日无官方收盘行（周末/节假日）
                                     #   → 回退最近一个已收盘交易日的官方收盘/结算（最新一行 ≤ 今日）。
+                                    _rdm_fallback = False
                                     if not _rdm:
                                         from arbcore.utils.market_calendar import is_trading_day as _cal_td
                                         if not _cal_td('A_SHARE', datetime.now().date()):
@@ -2489,8 +2498,13 @@ class FundService:
                                             ).fetchone()
                                             if _rdm and _futures_row_stale(_rdm[2]):
                                                 _rdm = None  # [AI-2026-11-21] >3交易日旧行拒绝顶替
+                                            if _rdm:
+                                                _rdm_fallback = True
                                     # 盘后官方收盘口径：rt_val 分子=官方收盘、static_val 分子=官方结算
                                     if _rdm:
+                                        # [AI-2026-11-29] 与 AG0 对称：回退行透传数据截止日给前端标注
+                                        if _rdm_fallback:
+                                            metrics['m0_asof'] = str(_rdm[2])[:10]
                                         _m_close, _m_settle = float(_rdm[0]), float(_rdm[1])
                                         # [AI-2026-11-21] 与 AG0 对称：分母用回退行上一交易日结算价
                                         _denom_m = m_settlement

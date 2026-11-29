@@ -124,9 +124,11 @@ class DashboardSnapshotService:
             # 盘后/盘前/周末/节假日跳过重算、保留缓存、长休眠，避免空载实时估值轮询空烧 CPU。
             # [AI-2026-09-11] 但 NAV 库若已落库比快照更新的净值(step4/定时净值更新)，立即重建一次，
             # 否则看板净值日期会停在陈旧值（本次 Bug 根因：盘后 step4 更新了库，快照却不再重算）。
+            # [AI-2026-11-29] 扩展：AG0/M0 期货官方收盘结算(futures_daily)比快照更新时也重建——
+            # 周末补了期货数据但 NAV 没变，旧探针只认 NAV ⇒ 看板停在错位估值(161226 11-27 事故)。
             if not is_a_share_session():
                 try:
-                    if self._db_nav_newer_than_snapshot(key):
+                    if self._db_core_newer_than_snapshot(key):
                         await self.refresh_once(key, None, category, use_db_watchlist=use_db_watchlist)
                 except Exception as exc:
                     logger.warning("[SNAPSHOT] 盘后快照重建失败 %s: %s", key, exc)
@@ -179,16 +181,53 @@ class DashboardSnapshotService:
             logger.warning("[SNAPSHOT] NAV 日期探针失败: %s", exc)
             return None
 
-    def _db_nav_newer_than_snapshot(self, key: str) -> bool:
-        """DB 最新净值日期是否比当前快照反映的更新（盘后/周末重建判定）。"""
-        snap = self._snapshots.get(key)
-        snap_nav_date = snap.get("max_nav_date") if snap else None
+    def _latest_db_futures_dates(self) -> Dict[str, str]:
+        """返回 AG0/M0 在 futures_daily 中的最新有结算价日期，分品种；失败返回空 dict。
+
+        [AI-2026-11-29] 161226 周末估值错位事故：补了 AG0 11-27 官方数据后，NAV 没变 ⇒
+        旧探针(_db_nav_newer_than_snapshot)判定无需重建，看板停在陈旧快照。
+        必须**分品种**比较：全局 MAX(date) 会被已到 11-27 的 CL/ES 等外盘掩盖 AG0/M0 的落后。
+        """
+        try:
+            dbm = getattr(self.fund_service, "db", None)
+            path = getattr(dbm, "db_path", None) if dbm else None
+            if not path:
+                return {}
+            conn = sqlite3.connect(path, timeout=5.0)
+            try:
+                out = {}
+                for sym in ("AG0", "M0"):
+                    row = conn.execute(
+                        "SELECT MAX(date) FROM futures_daily WHERE symbol=? AND settle_price>0",
+                        (sym,)
+                    ).fetchone()
+                    if row and row[0]:
+                        out[sym] = str(row[0])
+                return out
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.warning("[SNAPSHOT] 期货日期探针失败: %s", exc)
+            return {}
+
+    def _db_core_newer_than_snapshot(self, key: str) -> bool:
+        """DB 核心数据(NAV 或 AG0/M0 期货结算)是否比当前快照更新（盘后/周末重建判定）。
+
+        [AI-2026-11-29] 原 _db_nav_newer_than_snapshot 只认 NAV：周末仅补 futures_daily 时
+        快照不重建，161226 主看板停在错位估值。扩展为 NAV + 期货双探针，任一更新即重建。
+        """
+        snap = self._snapshots.get(key) or {}
+        snap_nav_date = snap.get("max_nav_date")
         db_nav_date = self._latest_db_nav_date()
-        if not db_nav_date:
-            return False
-        if not snap_nav_date:
+        if db_nav_date and (not snap_nav_date or str(db_nav_date) > str(snap_nav_date)):
             return True
-        return str(db_nav_date) > str(snap_nav_date)
+        db_fut_dates = self._latest_db_futures_dates()
+        snap_fut_dates = snap.get("max_futures_dates") or {}
+        for sym, db_date in db_fut_dates.items():
+            snap_date = snap_fut_dates.get(sym)
+            if db_date and (not snap_date or str(db_date) > str(snap_date)):
+                return True
+        return False
 
     async def refresh_once(
         self,
@@ -214,6 +253,8 @@ class DashboardSnapshotService:
             # [AI-2026-09-11] 记录本快照反映的最新净值日期，用于盘后/周末检测 NAV 库是否比快照更新。
             nav_dates = [str(r.get("nav_date")) for r in (data or []) if r.get("nav_date")]
             max_nav_date = max(nav_dates) if nav_dates else None
+            # [AI-2026-11-29] 同理记录 AG0/M0 期货结算日期，盘后/周末补期货数据时能触发重建。
+            max_futures_dates = self._latest_db_futures_dates()
             snapshot = {
                 "data": data,
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -223,6 +264,7 @@ class DashboardSnapshotService:
                 "error": None,
                 "key": key,
                 "max_nav_date": max_nav_date,
+                "max_futures_dates": max_futures_dates,
             }
             with self._lock:
                 self._snapshots[key] = snapshot
@@ -278,6 +320,7 @@ class DashboardSnapshotService:
                                 "error": None,
                                 "key": category,
                                 "max_nav_date": None,
+                                "max_futures_dates": None,
                             }
                             self._snapshots[category] = snapshot
                             logger.info("[SNAPSHOT] 按需构建分类快照 key=%s 基金数=%d", category, len(data))
@@ -397,6 +440,7 @@ class DashboardSnapshotService:
                     "compute_ms": snap.get("compute_ms", 0),
                     "rows": len(snap.get("data") or []),
                     "max_nav_date": snap.get("max_nav_date"),
+                    "max_futures_dates": snap.get("max_futures_dates"),
                     "error": snap.get("error"),
                 }
             return {
