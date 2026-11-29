@@ -3614,8 +3614,9 @@ DailyUpdater()._step4_fetch_prices()
             if not dates:
                 return []
             placeholders = ','.join('?' for _ in dates)
+            # [2026-11-29] off_val=商品官方估值线（161226/159985 由 ARM 采样落库），普通基金恒 NULL
             query = f"""SELECT date, time, price, rt_val, premium, open_premium, close_premium,
-                               lof_bid1, lof_ask1, etf_bid1, etf_ask1
+                               lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val
                         FROM fund_intraday_quotes
                         WHERE fund_code = ? AND date IN ({placeholders})
                         ORDER BY date ASC, time ASC"""
@@ -3630,7 +3631,7 @@ DailyUpdater()._step4_fetch_prices()
             #   → 该端点对所有基金 500。此处 NULL/NaN → None（前端显示为空档），从前端曲线恢复。
             import math as _math
             records = df[['display_time', 'price', 'rt_val', 'premium', 'open_premium', 'close_premium',
-                          'lof_bid1', 'lof_ask1', 'etf_bid1', 'etf_ask1']].to_dict(orient='records')
+                          'lof_bid1', 'lof_ask1', 'etf_bid1', 'etf_ask1', 'off_val']].to_dict(orient='records')
             return [
                 {k: (None if isinstance(v, float) and not _math.isfinite(v) else v) for k, v in row.items()}
                 for row in records
