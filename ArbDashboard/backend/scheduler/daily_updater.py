@@ -233,6 +233,15 @@ class DailyUpdater(BaseApp):
             # 2. 筛选对应类型的文件 (如 woody_2026-05-31.json)
             target_files = [f for f in files if f.startswith(f"{data_type}_") and f.endswith(".json")]
             
+            # [2026-11-22 东哥 v1 规则] 历史永不自动爬：VPS_SYNC_MAX_AGE_DAYS>0 时，
+            # 只同步「最近 N 天」的 VPS 文件，更老的一律跳过（缺口只报警、手动补）。
+            # 默认 0 = 不限制（保持旧行为），由 env 显式开启。
+            try:
+                _max_age = int(os.environ.get("VPS_SYNC_MAX_AGE_DAYS", "0") or 0)
+            except Exception:
+                _max_age = 0
+            _min_date = (datetime.now() - timedelta(days=_max_age)).strftime('%Y-%m-%d') if _max_age > 0 else None
+
             for remote_file in sorted(target_files):
                 # 从文件名提取日期 (woody_2026-05-31.json -> 2026-05-31)
                 # [AI-2026-07-20] 修复：不能用 split('_')[1]（etf_nav_*.json 前缀有下划线会解析为'nav'）
@@ -244,6 +253,9 @@ class DailyUpdater(BaseApp):
                     self.logger.warning(f"[VPS] 无法从文件名提取日期，跳过: {remote_file}")
                     continue
                 file_date = _m.group(1)
+                if _min_date and file_date < _min_date:
+                    self.logger.info(f"[VPS] {data_type} 跳过历史文件 {remote_file}（{file_date} < {_min_date}，v1 规则不自动补采）")
+                    continue
                 # 同步标记键：保留完整文件名 stem（含符号），避免同日多指数文件互相覆盖标记
                 #   index_CAC_2026-10-08.json → "CAC_2026-10-08"（与旧标记键一致，无迁移问题）
                 #   woody_2026-05-31.json → "2026-05-31"（与旧行为一致）
@@ -458,6 +470,75 @@ class DailyUpdater(BaseApp):
                 _send_alert(f"东京 VPS 今日无数据 · {msg}", level="error", key=f"vps_miss_{data_type}")
             except Exception as e:
                 self.logger.error(f"🚨 [VPS-MISS] 告警发送异常: {e}")
+
+    def check_data_freshness(self):
+        """[2026-11-22 东哥要求] 陈旧告警（只读，绝不触发任何抓取）。
+
+        每个 A 股交易日 19:00 后检查核心表 max(date) 是否落后于「最近应产交易日」；
+        落后 → 发一条汇总电报（key=data_stale，6h 去重）。非交易日 / 未到点只记 info。
+        本方法只 SELECT，不发任何网络请求 —— 与「不再爬历史」铁律一致；缺口只报警，
+        由东哥手动让 AI 补爬 + 手动导入。
+        """
+        now = datetime.now()
+        if now.weekday() >= 5:
+            self.logger.info("[FRESH] 周末跳过陈旧检查")
+            return
+        if now.hour < 19:
+            self.logger.info("[FRESH] 未到 19:00，跳过陈旧检查")
+            return
+        try:
+            today = now.date()
+            # 最近 A 股应产交易日（含今天）
+            exp_cn = None
+            for back in range(0, 15):
+                d = today - timedelta(days=back)
+                if is_trading_day('A_SHARE', d):
+                    exp_cn = d.strftime('%Y-%m-%d')
+                    break
+            # 最近美股应产交易日（不含今天：美股北京时间次日凌晨才收盘）
+            exp_us = None
+            for back in range(1, 15):
+                d = today - timedelta(days=back)
+                if self._vps_session_day('usa_prices', d):
+                    exp_us = d.strftime('%Y-%m-%d')
+                    break
+            checks = [
+                ('exchange_rate', "SELECT MAX(date) FROM exchange_rate", exp_cn, '人民币中间价'),
+                ('unified_fund_history', "SELECT MAX(date) FROM unified_fund_history WHERE price IS NOT NULL", exp_cn, 'LOF收盘价'),
+                ('fund_daily_factors', "SELECT MAX(date) FROM fund_daily_factors", exp_cn, 'Woody因子'),
+                ('usa_etf_daily_prices', "SELECT MAX(date) FROM usa_etf_daily_prices", exp_us, '美股ETF日线'),
+                ('futures_daily', "SELECT MAX(date) FROM futures_daily WHERE symbol IN ('AG0','M0')", exp_cn, 'AG0/M0结算价'),
+            ]
+            stale = []
+            conn = self.db._get_conn()
+            try:
+                for name, sql, exp, desc in checks:
+                    if not exp:
+                        continue
+                    try:
+                        row = conn.execute(sql).fetchone()
+                        mx = row[0] if row else None
+                    except Exception as e:
+                        self.logger.warning(f"[FRESH] {name} 查询失败: {e}")
+                        continue
+                    if not mx:
+                        stale.append(f"{desc}({name}) 无数据，应到 {exp}")
+                    elif str(mx) < exp:
+                        stale.append(f"{desc}({name}) 最新={mx} < 应到 {exp}")
+            finally:
+                conn.close()
+            if not stale:
+                self.logger.info("[FRESH] 核心表数据均新鲜 ✓")
+                return
+            msg = "数据陈旧：\n" + "\n".join(f"· {s}" for s in stale)
+            self.logger.warning(f"🚨 [FRESH] {msg}")
+            if _send_alert is not None:
+                try:
+                    _send_alert(msg, level="warn", key="data_stale")
+                except Exception as e:
+                    self.logger.error(f"[FRESH] 告警发送异常: {e}")
+        except Exception as e:
+            self.logger.warning(f"[FRESH] 陈旧检查异常: {e}")
 
     def _try_fetch_from_vps(self, data_type='woody'):
         """保持兼容性的包装方法，仅返回当天的内容"""
@@ -2867,6 +2948,11 @@ class DailyUpdater(BaseApp):
             self.logger.warning(f"[交易日门控] A股日历不可用({_e_td})，退回周末判断")
             _is_cn_td = now.weekday() < 5
         if not _is_cn_td and os.environ.get('ARB_WEEKEND_PIPELINE', '0') != '1':
+            # [2026-11-22 统一规则·宁可错杀] 非交易日**只允许周六**补拉一次（周五数据），
+            #   周日与工作日假日一律不跑，避免频繁取数。周六 05:30 后 VPS 已产周五文件。
+            if now.weekday() != 5:
+                self.logger.info(f"📅 [{now.strftime('%Y-%m-%d')}] 非交易日且非周六 → 停跑（不取数）。")
+                return
             # [AI-2026-10-12 东哥拍板] 非交易日不再"直接停跑"，改为轻量补拉后停跑：
             #   东哥定"周末也需要爬数据"—— VPS crontab 每天跑（docs/002_1:46 `* * *`），
             #   周五美股数据必须周六清晨收（etf_nav due：昨日=周五美交易日）。
@@ -2932,6 +3018,8 @@ class DailyUpdater(BaseApp):
         if nav_only:
             self.logger.info("🚀 [NAV模式] 仅执行净值更新 (step4)...")
             self.step4_fetch_lof_market()
+            # [2026-11-22] 19:30/21:00 的 nav-only 是当日最后窗口 → 顺带做陈旧检查
+            self.check_data_freshness()
             self.logger.info("🎉 [NAV模式] 净值更新完毕！")
             return
 
@@ -2975,12 +3063,16 @@ class DailyUpdater(BaseApp):
         self.step5c_sync_vps_etf_nav()
         self.step7_fetch_extra_calibrations()
         self.step8_fetch_sina_futures_from_vps()
-        self.step9_fetch_jsl_shares_from_vps()
+        # [2026-11-22 统一规则] 场内份额对套利无影响，暂停直采（216 只 @3s 撞深交所）。
+        #   代码保留：未来迁移到腾讯云 VPS 后再启用。
+        # self.step9_fetch_jsl_shares_from_vps()
         self._step10_calculate_static_valuation()
         self.step11_simple_static_valuation(recent_days=5)
         self.step12_futures_static_valuation(recent_days=5)
         self.step13_oil_data_sync()
         self.logger.info("🎉 流水线执行完毕，数据大盘一切就绪！")
+        # [2026-11-22] 收尾：核心表陈旧检查（<19:00 自动跳过，见 check_data_freshness）
+        self.check_data_freshness()
 
     def _weekend_vps_pull_only(self):
         """[AI-2026-10-12 东哥拍板 / 2026-11-21 根修] 非交易日轻量补拉 step5+5b+5c+静态重算。
@@ -3046,19 +3138,24 @@ class DailyUpdater(BaseApp):
             self.logger.warning(f"⚠️ [step13] 原油数据同步失败(不中断流水线): {e}")
 
     def _step_oil_recalc(self):
-        """[AI-2026-09-24] ARM 端原油三基金持仓静态估值自算（get_recalc_history 落 ARM 库）。
+        """[AI-2026-09-24] ARM 端持仓穿透基金静态估值自算（get_recalc_history 落 ARM 库）。
 
         触发点：**清晨刷新**（refresh_morning 分支；ARM 上 08:00）。
         美股 04:00(北京) 收盘 → step5 抓到 T-1 收盘价 → 立即重算，供白天 A 股时段实时估值使用。
         ARM 数据全齐(季报持仓/美股ETF价/LOF净值/汇率)即可算，无需本机推送。
         仅 ARM 运行时调用；本机只靠 step13_oil_data_sync 从 ARM 拉回。
-        历史：2026-09-23 曾在 daily_close(15:00 盘后) 分支触发，因对白天实时估值无意义已移至清晨。
+        🔴 [2026-11-28 东哥定] 名单 = DB 权威 unified_fund_list.holding_kind 动态取，
+           原油/印度/未来新基金同一套引擎，只改 DB 一行即可。不再写死三原油。
         """
         try:
             sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
             from services.holding_service import HoldingService
             svc = HoldingService(self.db)
-            for code in ("160723", "161129", "501018"):
+            codes = svc.holding_fund_codes()
+            if not codes:
+                self.logger.warning("⚠️ [oil_recalc] holding_kind 清单为空，跳过（DB 未补列？）")
+                return
+            for code in codes:
                 r = svc.get_recalc_history(code, start="2026-01-01")
                 if isinstance(r, dict) and r.get("error") is None:
                     self.logger.info(f"✅ [oil_recalc] {code}: {r.get('count', 0)} 行")

@@ -151,6 +151,9 @@ export function getFundPenetration(code: string, period: string) {
   return client.get(`/api/penetration/${code}/${period}`)
 }
 
+// [2026-11-28 东哥定] 自研 india 估值 API 已废弃：164824 走统一 getFundHoldingRealtime
+// （后端按 holding_kind 分支），季报持仓走通用 getFundHoldings，不再有独立 india 端点。
+
 /**
  * [AI-2026-08-05] 单基金实时估值封装入口（ETF/篮子），包后端 analyze_realtime。
  * 供沙盘估值计算器 / LazyMode 统一走 canonical 引擎。

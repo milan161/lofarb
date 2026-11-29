@@ -86,9 +86,10 @@ def _ensure_trade_columns(db):
     - 成功后把全量读进模块级缓存，_trade_etf_of/_trade_future_of 后续走内存。
     - 异常只告警不抛：配置读失败不该让行情/估值服务起不来（自动降级回读 YAML）。
     """
-    global _TRADE_COLS_READY
+    global _TRADE_COLS_READY, _HOLDING_KIND_READY
     if _TRADE_COLS_READY:
         return
+    conn = None
     try:
         conn = db._get_conn()
         cols = {r[1] for r in conn.execute("PRAGMA table_info(unified_fund_list)")}
@@ -132,8 +133,64 @@ def _ensure_trade_columns(db):
         _TRADE_COLS_READY = True
         logger.info(f"[trade_cols] DB 权威缓存就绪: trade_etf={len(_DB_TRADE_ETF)} "
                     f"trade_future={len(_DB_TRADE_FUTURE)}")
+
+        # [2026-11-28 东哥定] holding_kind 补列并入同一连接/事务：
+        #   原先两个函数各开一次连接相邻执行，前一个未 close ⇒ 后一个 ALTER 撞 database is locked
+        #   ⇒ holding_kind 缓存没填、dashboard 带不出字段。合并不再加 retry，消除根因。
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(unified_fund_list)")}
+        if "holding_kind" not in cols:
+            conn.execute("ALTER TABLE unified_fund_list ADD COLUMN holding_kind TEXT DEFAULT ''")
+            conn.commit()
+            logger.info("[holding_kind] unified_fund_list 已补列")
+        for code, kind in _HOLDING_KIND_SEED.items():
+            conn.execute(
+                "UPDATE unified_fund_list SET holding_kind=? "
+                "WHERE fund_code=? AND (holding_kind IS NULL OR TRIM(holding_kind)='')",
+                (kind, code))
+        conn.commit()
+        _DB_HOLDING_KIND.clear()
+        for code, kind in conn.execute(
+                "SELECT fund_code, COALESCE(holding_kind,'') FROM unified_fund_list"):
+            if kind and str(kind).strip():
+                _DB_HOLDING_KIND[str(code)] = str(kind).strip()
+        _HOLDING_KIND_READY = True
+        logger.info(f"[holding_kind] DB 权威缓存就绪: {len(_DB_HOLDING_KIND)} 只（共用 trade_cols 连接）")
     except Exception as e:
-        logger.warning(f"[trade_cols] 补列/灌值失败（降级为读 YAML）: {e}")
+        logger.warning(f"[trade_cols/holding_kind] 补列/灌值失败（降级）: {e}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+# ============================================================================
+# [2026-11-28 东哥定] holding_kind = 基金「持仓穿透」种类（oil / india / …），DB 权威。
+#   用途：持仓穿透统一入口表按基金种类路由详情页、展示「基金种类」列。
+#   做法沿用 _ensure_trade_columns：启动时幂等补列 + 只填空列（不覆盖 DB 已有值），
+#   读进模块级缓存；dashboard 行以 item['holding_kind'] 带出，不进 SQL 列表
+#   （万一 ARM 旧库还没列也不会 SELECT 失败，自动降级为空串）。
+# ============================================================================
+_DB_HOLDING_KIND: Dict[str, str] = {}
+_HOLDING_KIND_READY = False
+_HOLDING_KIND_SEED = {
+    "501018": "oil", "160723": "oil", "161129": "oil",  # 三原油
+    "164824": "india",                                   # 工银印度
+}
+
+
+def _ensure_holding_kind_column(db):
+    """兼容入口：holding_kind 已在 _ensure_trade_columns 同一连接内补列/灌值/读缓存。
+
+    保留此函数仅为不破坏既有调用点；真正的补列已并入 _ensure_trade_columns（共用连接，
+    根治两个函数各开连接相邻执行导致的 database is locked）。此处只触发合并函数。
+    """
+    _ensure_trade_columns(db)
+
+
+def _holding_kind_of(code) -> str:
+    return _DB_HOLDING_KIND.get(str(code or ''), '')
 
 
 def _trade_etf_of(code) -> str:
@@ -1502,7 +1559,9 @@ class FundService:
         # [2026-11-26 东哥定] trade_etf/trade_future DB 权威化：启动时幂等补列 + YAML 灌空列。
         #   一次性开销（模块级 flag 守），失败自动降级为读 YAML，不阻塞服务。
         _ensure_trade_columns(db)
-    
+        # [2026-11-28 东哥定] holding_kind 持仓穿透种类：幂等补列 + 灌值 + 缓存。
+        _ensure_holding_kind_column(db)
+
     def _get_calculator(self):
         """懒加载估值计算器"""
         if self._calculator is None:
@@ -3464,6 +3523,8 @@ DailyUpdater()._step4_fetch_prices()
                 item['valuation_portfolio'] = vp_list
                 item['related_index'] = rel_idx_str
                 item['fx_currency'] = fx_ccy
+                # [2026-11-28 东哥定] 持仓穿透种类：oil/india，供持仓穿透入口表按种类路由详情页
+                item['holding_kind'] = _holding_kind_of(code)
 
                 # [AI-2026-06-28] 静态溢价已由入库时用 T-1 净值算好，直接使用 h.premium
                 # 不再覆盖计算，避免 AI 瞎改

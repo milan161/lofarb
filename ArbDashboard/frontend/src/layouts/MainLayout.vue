@@ -221,11 +221,10 @@ const menuOptions = [
   //   两者均为交易台能力（规则引擎 / 套利账本），按目标架构已归属 LOFTrader(:5174)，
   //   不应出现在 LOFarb(数据/估值/看板)。路由与页面保留未删（后端端点仍供 LOFTrader 透传调用），
   //   仅移除 LOFarb 侧边栏暴露的入口，求稳可逆。
-  // [AI-2026-10-10] 「原油穿透」菜单项上移到「ETF轮动」之前，顺序 = 套利看板 / 原油穿透 / ETF轮动
-  // [AI-2026-10-12 重做] 删除「系统配置」侧边栏入口：Settings.vue 已随 10-11 UI 改造归档
-  //   （views/_deprecated/），/settings 路由一并移除（10-11 23:46 dist 实测菜单仅 3 项、系统配置=0）。
+  // [AI-2026-11-28 东哥拍板] 「原油穿透」改名「持仓穿透」，并入 164824 印度：
+  //   一张表 + 基金种类列（oil/india），点行按种类路由详情页。不再单列「印度持仓」菜单。
   {
-    label: () => h(RouterLink, { to: '/penetration' }, { default: () => '原油穿透' }),
+    label: () => h(RouterLink, { to: '/penetration' }, { default: () => '持仓穿透' }),
     key: 'penetration'
   },
   {

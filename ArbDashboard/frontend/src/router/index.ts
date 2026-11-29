@@ -81,6 +81,8 @@ const router = createRouter({
           component: () => import('../views/Developing.vue')
         },
         {
+          // [AI-2026-11-28 东哥定] 唯一「季报持仓分析」页：三原油 + 164824 共用同一组件 HoldingAnalysis.vue，
+          //   靠 query.code 区分；HRV/HSV 实现差异后续再接。不再为印度单独建页面。
           path: 'holding-analysis',
           name: 'HoldingAnalysis',
           component: () => import('../views/HoldingAnalysis.vue')
@@ -88,6 +90,7 @@ const router = createRouter({
         {
           // [AI-2026-10-10] /penetration 改为「原油穿透」三基金持仓口径页（OilPenetration），
           //   菜单「原油穿透」仍指此页；旧单基金底层资产穿透页挪到 /penetration-detail（query 传递保留）
+          // [AI-2026-11-28] 扩建为「持仓穿透」统一入口：三原油(oil) + 164824 印度(india)，按 holding_kind 路由
           path: 'penetration',
           name: 'OilPenetration',
           component: () => import('../views/OilPenetration.vue')

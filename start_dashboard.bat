@@ -84,6 +84,41 @@ if not exist "%HEALTH_PY%" (
 )
 echo.
 
+:: [AI-2026-11-24 21:30] Config sync + exposure check AFTER the data pull, BEFORE the backend.
+::   Why this step exists: etf_contract_exposure is NOT in pull_arm_data.py's table list
+::   (that script pulls time-series by date and never touches static tables), so the local
+::   mirror of the oil-hedge expiry config had NO automatic update path at all.
+::   ops_daily.py does four things:
+::     [1] pull the exposure table from ARM (true source = ARM since 2026-11-24)
+::     [2] holdings freshness check (dead leg / missing leg / inner ratio != 1 / unverified)
+::     [3] verify the local mirror has no expired leg (expired leg = ARM roll did not run)
+::     [4] official-site holdings check for USO/BNO/03175, only when >7 days stale
+::   Never blocks startup: exit 2 = high severity (sync failed / site mismatch),
+::   exit 3 = advisory only.
+echo [1.5/3] Config sync from ARM exposure table + holdings check...
+set "OPS_PY=%SCRIPT_DIR%\..\deploy\ops_daily.py"
+if not exist "%OPS_PY%" (
+  echo   [WARN] not found: %OPS_PY%  [skipped]
+) else (
+  "%PY%" "%OPS_PY%" --quiet
+  :: errorlevel is "greater or equal", so test in DESCENDING order: 3 -> 2 -> 1.
+  :: ops_daily exits 0 all good / 3 advisory / 2 high severity / 1 script error.
+  if errorlevel 3 (
+    echo   [WARN] advisory only - see logs\ops_daily.log
+  ) else (
+    if errorlevel 2 (
+      echo   [WARN] high severity: sync failed or site mismatch - see logs\ops_daily.log
+    ) else (
+      if errorlevel 1 (
+        echo   [WARN] ops_daily error - see logs\ops_daily.log
+      ) else (
+        echo   [OK] exposure mirror up to date, no expired leg.
+      )
+    )
+  )
+)
+echo.
+
 :: Start Backend. STRICTLY the project venv -- never fall back to a system / WorkBuddy python,
 :: because missing ibapi / apscheduler / freeze schedulers fail silently.
 echo [2/3] Starting Backend (port 8000)...

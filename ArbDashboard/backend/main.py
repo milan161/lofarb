@@ -421,6 +421,11 @@ signal_detector = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting ArbTest Backend lifespan...")
+    # [2026-11-28 东哥定] 刷新统一持仓穿透实时估值清单（DB holding_kind 分组）
+    try:
+        _refresh_holding_rt_funds()
+    except Exception as e:
+        logger.warning(f"[holding_rt] 启动刷新失败(忽略): {e}")
     # [2026-08-27] 启动即后台同步当日分时（本地不采，ARM/AMD 采后回传；关注基金 162411/164701/161116）
     try:
         from services.intraday.arm_sync_service import ensure_synced_today
@@ -890,7 +895,8 @@ app.add_middleware(
 _DASHBOARD_DENY_PREFIXES = (
     "/api/db/", "/api/private/", "/api/ledger/", "/api/rule_engine/", "/api/config/",
     "/api/system/", "/api/sync/", "/api/bond/", "/api/etf-rotation/",
-    "/api/trading/", "/api/penetration/", "/api/oil/",
+    "/api/trading/", "/api/penetration/", "/api/india-holdings/", "/api/oil/",
+    "/api/india-valuation/",   # 🔴 自研 HSV/HRV 估值（11-28 新增），公网+ARM DASHBOARD_MODE 双封
 )
 _DASHBOARD_DENY_EXACT = {
     "/api/tokyo/repush",
@@ -1755,7 +1761,20 @@ def get_fund_holding_realtime(code: str):
     分子现抓 CL(WTI) 实时价。分母缺失返回 error/freeze_incomplete，不兜底。
     """
     try:
-        data = holding_service.get_realtime_valuation(code)
+        # [2026-11-28 东哥定] 按 holding_kind 分支HRV 算法：
+        #   india → GIFT Nifty 快照；其余（oil/未标注）→ 原新浪 CL 期货口径，行为不变。
+        _kind = _holding_kind_of_fund(code)
+        if _kind == "india":
+            data = holding_service.get_realtime_valuation_india(code)
+        else:
+            data = holding_service.get_realtime_valuation(code)
+        # [AI-2026-11-25 东哥需求] 本机 base_date 落后时后台自愈（从 ARM 补拉 hsv）。
+        # 放在估值之后：先出数（哪怕 T-2），再让前端知道这个数是旧的、正在补。
+        # 印度同样适用（都走 ARM 自算 + 本机拉回这条链），故不再限三原油。
+        try:
+            data["staleness"] = holding_service.oil_static_staleness(data.get("base_date"))
+        except Exception as _e_st:  # noqa: BLE001 — 诊断字段绝不拖垮估值
+            logger.warning(f"staleness 附加失败 {code}: {_e_st}")
         return {"status": "ok", "data": data}
     except Exception as e:
         logger.error(f"Error getting holding realtime for {code}: {e}")
@@ -1780,7 +1799,47 @@ async def get_fund_hedge_exposure(code: str):
 # [AI-2026-09-23] H5 原油实时估值独立页（手机被动看板核心 API）
 # ARM 自算（CL/MCL 对冲口径，正确），复用 get_realtime_valuation；页面打开即调此接口现算，
 # 前端 15-30s 自动/手动刷新；无服务器定时任务（不开页面零消耗）。
+# 🔴 此列表**仅原油**（H5 /api/oil_rt 与盘口 oil_rt_val 是 CL 专有口径），绝不塞印度。
 OIL_RT_FUNDS = ["160723", "161129", "501018"]
+
+# [2026-11-28 东哥定] 统一「持仓穿透」实时估值基金清单，按 holding_kind 分组。
+#   详情页 /api/fund/{code}/holding-realtime 用此清单判断走哪套 HRV 算法：
+#     oil   → 新浪 CL 期货实时价（get_realtime_valuation）
+#     india → GIFT Nifty 快照（get_realtime_valuation_india）
+#   以后加基金只改 DB 的 unified_fund_list.holding_kind 一行 + 这里加一个 kind 分支，
+#   不再往 OIL_RT_FUNDS 塞非原油基金。DB 权威，模块级缓存（启动后由 refresh 填充）。
+HOLDING_RT_FUNDS: dict[str, list[str]] = {"oil": [], "india": []}
+
+
+def _refresh_holding_rt_funds():
+    """从 DB holding_kind 刷新分组清单（DB 权威）。列缺/异常时降级为空组，不抛。"""
+    try:
+        codes = holding_service.holding_fund_codes()
+        kinds = {}
+        conn = holding_service._get_conn()
+        try:
+            for c, k in conn.execute(
+                    "SELECT fund_code, holding_kind FROM unified_fund_list "
+                    "WHERE holding_kind IS NOT NULL AND TRIM(holding_kind)<>''"):
+                kinds[str(c)] = str(k).strip()
+        finally:
+            conn.close()
+        grouped = {"oil": [], "india": []}
+        for c in codes:
+            grouped.setdefault(kinds.get(c, ""), []).append(c)
+        HOLDING_RT_FUNDS.clear()
+        HOLDING_RT_FUNDS.update(grouped)
+        logger.info(f"[holding_rt] 分组清单就绪: {HOLDING_RT_FUNDS}")
+    except Exception as e:
+        logger.warning(f"[holding_rt] 分组清单刷新失败（降级空组）: {e}")
+
+
+def _holding_kind_of_fund(code: str) -> str:
+    """该基金的实时估值口径分组（oil/india/' '），未命中返回空串（走原油默认）。"""
+    for kind, codes in HOLDING_RT_FUNDS.items():
+        if str(code) in codes:
+            return kind
+    return ""
 
 # ---------------------------------------------------------------------------
 # [AI-2026-11-12 东哥拍板 A] H5 /oil 提速：CL 现价「按合约一次抓、三基金复用 + 10s TTL」
@@ -3702,20 +3761,21 @@ async def get_penetration(fund_code: str, period: str):
 
 @app.get("/api/penetration/funds")
 async def list_penetration_funds():
-    """获取支持穿透分析的基金列表"""
-    from services.penetration_service import load_penetration_rules
-    rules = load_penetration_rules()
+    """支持穿透分析的基金列表。
 
-    funds = []
-    for symbol in rules.keys():
-        funds.append({
-            'symbol': symbol,
-            'name': symbol,  # 可从其他表获取名称
-            'has_rules': True
-        })
+    [AI-2026-11-24] 原实现读 yaml `penetration_rules`（2026-09-05 手写快照，已废）。
+    改为「有季报持仓的基金」——穿透只对季报持仓 + DB 合约腿有意义。
+    """
+    from services.penetration_service import list_penetration_funds as _funds
+    return {'funds': _funds()}
 
-    return {'funds': funds}
 
+# ==============================================================
+# [2026-11-28 东哥定] 自研印度 API 已废弃（/api/india-holdings、/api/india-valuation/*）。
+#   164824 已并入统一持仓穿透链路：HSV 走 ARM 通用引擎 get_recalc_history，
+#   HRV 走 /api/fund/{code}/holding-realtime（按 holding_kind 分支 GIFT Nifty），
+#   季报持仓走通用 /api/fund/{code}/holdings。DENY 前缀保留封禁旧书签，防公网泄露。
+# ==============================================================
 
 if __name__ == "__main__":
     # [AI-2026-08-24] 无条件清理端口：无论从哪里启动（start_dashboard.bat/runback.bat/手动），
