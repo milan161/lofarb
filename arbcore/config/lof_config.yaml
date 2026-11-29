@@ -1472,7 +1472,7 @@ funds:
     - IB
     - FUTU
 - code: '164824'
-  name: 交银印度
+  name: 工银印度
   category: QDII欧美
   valuation_method: basket
   trade_etf: INDA
@@ -2530,11 +2530,29 @@ ib_core_symbols:
 - XLE
 - XLY
 - KWEB
+# [AI-2026-11-29 东哥定] A股实时行情优先级：腾讯 → 新浪 → 通达信（国金退出实时链）。
+# 本机 8000 必开腾讯池（3s 稳定），新浪为纯 API 备用，通达信留作最后兜底（云端自动挂载）。
+# 与 data_source_config 种子（db_manager.py）及 RealtimeMarketManager fallback 三处必须一致。
 realtime_source_priority:
-- tdx
-- guojin
-- sina
 - tencent
+- sina
+- tdx
+# =============================================================================
+# [AI-2026-11-24] 本段自 2026-11-24 起作废，仅作考古。代码已无调用方（全仓 grep 确认），
+#    保留原文是为了留下一份「错在哪」的反面教材，请勿再读、勿再手改。
+#
+#   穿透唯一真源 = DB 表 etf_contract_exposure：
+#     · 腿（contract_month / variety / inner_ratio）由换月程序维护（ARM arb-roll.timer）
+#     · futures_ratio 由官网持仓权重每日自动同步（fetch_etf_holdings.py --sync-weights，ARM 09:25）
+#     · 只认 in_book = 1 的腿；in_book = 0 是已弃用/换掉的旧腿，不参与穿透
+#
+#   🔴 下面 USO 的 `期货占比: 0.4386` 就是那个错值：它是「期货名义金额 ÷ 总资产」，
+#      错误在于把同样一笔合同金额又当成资产加进了分母，敞口被自己稀释掉一半。
+#      真实口径：futures_ratio = (期货 + 互换) 名义金额 ÷ 净资产 = 1.05（USO 官网 11-24 实测 104.60%）。
+#      `名义敞口倍数: 1.05` 这个字段当年写对了，但它躺在死配置里没人读。
+#
+#   口径与公式 → docs/013_2_b §8；穿透页「当期读 DB、历史期只到 ETF 层」的决策见同节。
+# =============================================================================
 penetration_rules:
   USO:
     类型: ETF (USCF)

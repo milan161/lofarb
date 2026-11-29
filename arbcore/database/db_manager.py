@@ -228,11 +228,12 @@ class DatabaseManager:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM data_source_config WHERE module = 'realtime_market'")
             if cursor.fetchone()[0] == 0:
+                # [AI-2026-11-29 东哥定] A股实时行情优先级：腾讯 → 新浪 → 通达信。
+                # 国金 QMT 退出实时行情链（下单通道不受影响）；与 lof_config.yaml / manager.py 三处同源。
                 initial_sources = [
-                    ('realtime_market', 'tdx', 1, 1, '{"desc": "通达信内存直连"}'),
-                    ('realtime_market', 'guojin', 2, 1, '{"desc": "国金QMT (xtquant)"}'),
-                    ('realtime_market', 'tencent', 3, 1, '{"desc": "腾讯财经"}'),
-                    ('realtime_market', 'sina', 4, 1, '{"desc": "新浪财经轮询"}')
+                    ('realtime_market', 'tencent', 1, 1, '{"desc": "腾讯财经"}'),
+                    ('realtime_market', 'sina', 2, 1, '{"desc": "新浪财经轮询"}'),
+                    ('realtime_market', 'tdx', 3, 1, '{"desc": "通达信内存直连"}')
                 ]
                 conn.executemany('''
                     INSERT INTO data_source_config (module, source_name, priority, is_active, config_json)

@@ -74,10 +74,10 @@ class RealtimeMarketManager:
             full_config = self.db_manager.get_data_source_config("realtime_market")
 
         if not full_config:
-            # [AI-2026-09-02] 东哥重新拍板：腾讯优先、新浪降级备用源（推翻 2026-08-04 新浪优先口径）。
-            # 与 data_source_config 表 realtime_market 优先级（tencent=3 < sina=4）保持一致，
-            # 避免 DB 清空/新库时 fallback 回退到新浪优先。
-            priority_names = self.priority_list or _load_realtime_priority() or ["tdx", "guojin", "tencent", "sina"]
+            # [AI-2026-11-29 东哥定] A股实时行情优先级：腾讯 → 新浪 → 通达信，国金退出实时链。
+            # 与 data_source_config 种子（db_manager.py）及 lof_config.yaml 三处同源；
+            # DB 清空/新库时 fallback 也必须是这个顺序，禁止回退到 tdx/guojin 优先。
+            priority_names = self.priority_list or _load_realtime_priority() or ["tencent", "sina", "tdx"]
             full_config = [{"source_name": name, "config_json": "{}"} for name in priority_names]
             self.priority_list = priority_names
         else:
@@ -224,8 +224,8 @@ class RealtimeMarketManager:
 
     def get_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
         """按照优先级从活跃源中获取行情，异常熔断保护"""
-        # [AI-2026-09-02] 东哥重新拍板：腾讯优先、新浪降级备用源（与 start() 默认及 DB 配置一致）
-        for source_name in (self.priority_list or ["tdx", "guojin", "tencent", "sina"]):
+        # [AI-2026-11-29 东哥定] 腾讯 → 新浪 → 通达信（国金退出实时链）；与 start() 默认及 DB 配置一致
+        for source_name in (self.priority_list or ["tencent", "sina", "tdx"]):
             if source_name in self.active_fetchers:
                 try:
                     quote = self.active_fetchers[source_name].get_quote(symbol)
