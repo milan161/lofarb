@@ -93,14 +93,15 @@ class IntradaySamplerService:
         # [AI-2026-11-21 东哥拍板 B] 扩三只原油基金（走 hrv/CL 链路，非 ETF 篮子）：
         # 160723 嘉实原油 / 161129 易方达原油 / 501018 南方原油，用于画实时折溢价曲线。
         # 🔴 11-21 修订：B 方案首次改这里时漏掉 161127（只剩 8 只）⇒ 已补回，必须与
-        # arm_sync_service.ARM_SYNC_FUNDS / 前端 ARM_SYNC_FUNDS 一致（分时链 10 只）。
-        # [AI-2026-11-29 东哥定] 扩 164824 工银印度：分钟历史走 INDA ETF 篮子代理口径
-        # （DB 篮子 INDA + ^INDA-EU/JP/HK 折叠成裸 INDA，calculate() 能算出 rt_val）。
-        # ⚠️ 这是"凑合"口径：不是 GIFT Nifty 季报持仓估值（新浪无 Nifty、IB 只有 last 无 bid/ask）；
-        #    当日 3s tick 仍走 GIFT Nifty HRV 单档，两段分母不同、交接处有台阶属预期。
-        #    雷达 FUNDS 未同步加入：Nifty 期货对冲腿未上线，164824 暂无 trade_etf，不进雷达展示/一键监控。
-        #    历史分钟不回填（东哥定"不折腾"），以后 IB 期货行情到位再换真源。
-        self.target_codes = {'162411', '164701', '161116', '513350', '159518', '161127', '164824'} | OIL_CODES
+        # arm_sync_service.ARM_SYNC_FUNDS / 前端 ARM_SYNC_FUNDS / arb_radar_router.FUNDS 一致（9 只）。
+        # 🔴🔴 [AI-2026-11-29 东哥定] 164824 工银印度**不加入**采样白名单：新浪无 Nifty、IB 免费延迟
+        #    只有 last 无 bid/ask ⇒ 没有真正的 GIFT Nifty 分钟历史。若加入，本采样器会按 DB 篮子
+        #    (INDA + ^INDA-EU/JP/HK 折叠成裸 INDA) 画出 INDA ETF 代理口径的"历史曲线"，
+        #    与当日 GIFT Nifty HRV 季报持仓估值不是一把尺，会误导看盘。
+        #    **宁可缺失、不可兜底**（东哥原则）⇒ 164824 5/10/20 日无历史曲线，保持空白；
+        #    当日 3s tick 仍走 GIFT Nifty HRV 单档。以后 IB 期货行情到位、有真 Nifty 分钟 bid/ask
+        #    再评估接入，禁止用 INDA 代理或其他口径兜底。
+        self.target_codes = {'162411', '164701', '161116', '513350', '159518', '161127'} | OIL_CODES
         self.lof_prices = {}   # [2026-08-21] LOF买卖一价缓存
         self.etf_prices = {}   # [2026-08-21] ETF买卖一价缓存
         # [AI-2026-11-27 汇率护栏] 保存最近一次通过校验的美元中间价。

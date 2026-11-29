@@ -41,10 +41,10 @@ ARM_REMOTE_DB = '/home/ubuntu/arbtest/database/arb_master.db'
 # 关注基金：仅这些做分时同步（与 H5 intradayCodes 一致；2026-11-13 扩 513350/159518 两只 XOP 跟踪 ETF；2026-11-20 扩 161127 XBI 跟踪 LOF）
 # [AI-2026-11-21 东哥拍板 B] 扩三只原油基金（160723/161129/501018），走 hrv/CL 链路，
 # 分时数据由 ARM sampler 落库后同步回本机供折溢价曲线展示。
-# [AI-2026-11-29 东哥定] 扩 164824（工银印度）：分钟历史走 INDA ETF 代理口径，凑合用；
-#   非 GIFT Nifty 季报估值，历史不回填，与 sampler_service.target_codes 一致（10 只）。
+# 🔴 [AI-2026-11-29 东哥定] 164824 不加入：无真正 Nifty 分钟源，禁用 INDA ETF 代理口径兜底
+#   （宁可缺失不可兜底）；当日 tick 走 GIFT Nifty HRV，5/10/20 日历史保持空白。与 sampler 一致（9 只）。
 ARM_SYNC_FUNDS = ['162411', '164701', '161116', '513350', '159518', '161127',
-                  '160723', '161129', '501018', '164824']
+                  '160723', '161129', '501018']
 
 # 与 fund_intraday_quotes 表列顺序严格一致（SELECT 与本地 INSERT 共用）
 _INTRADAY_COLS = [
