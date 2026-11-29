@@ -1004,7 +1004,51 @@ class DataFetcher:
             logger.error(f"获取内盘期货数据失败: {e}")
 
         return futures_data
-    
+
+    def get_cn_futures_daily_kline(self, symbol):
+        """[AI-2026-11-29 东哥拍板 A方案] 从新浪日线 getDailyKLine 取内盘期货
+        (AG0 沪银 / M0 豆粕)最新一日的官方结算价 + 收盘价。
+
+        与实时接口 nf_AG0(parts[9]=盘中VWAP)的区别：日线接口每行带明确归属日期 d，
+        收盘后当日行即产出 [实测 2026-11-27 s=9971/c=10483 与东财官方一致]。
+        用于盘后补齐 futures_daily 当日 AG0/M0 行，根治 VPS 文件日期错位
+        (futures_cn_<采集日>.json 装的是前一交易日结算价，周五结算要等下周一才采)导致的当日行缺失。
+        数据源与现有 data_fetcher 同源新浪，不引入第二真相源。
+
+        返回 {"date": "YYYY-MM-DD", "settle": float, "close": float}；取不到返回 None
+        （绝不拿旧行 / VWAP 冒充当日官方结算价）。
+        """
+        logger.info(f"[日线直采] 新浪 getDailyKLine {symbol} 开始")
+        url = ("https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_t=/"
+               f"InnerFuturesNewService.getDailyKLine?symbol={symbol}")
+        try:
+            _throttle_sina()
+            resp = requests.get(url,
+                                headers={'Referer': 'https://finance.sina.com.cn/',
+                                         'User-Agent': 'Mozilla/5.0'},
+                                timeout=15, verify=False,
+                                proxies={"http": None, "https": None})
+            if resp.status_code != 200:
+                logger.error(f"[日线直采] {symbol} HTTP {resp.status_code}")
+                return None
+            m = re.search(r'=\((.*)\);?', resp.text, re.S)
+            if not m:
+                logger.error(f"[日线直采] {symbol} JSONP 解析失败: {resp.text[:120]}")
+                return None
+            rows = json.loads(m.group(1))
+            if not rows:
+                logger.warning(f"[日线直采] {symbol} 空数据")
+                return None
+            last = rows[-1]
+            settle = float(last['s']) if last.get('s') else None
+            close = float(last['c']) if last.get('c') else None
+            result = {"date": last.get('d'), "settle": settle, "close": close}
+            logger.info(f"[日线直采] {symbol} 最新行: {result}")
+            return result
+        except Exception as e:
+            logger.error(f"[日线直采] {symbol} 异常: {e}")
+            return None
+
     def fetch_sina_us_stock_historical_data(self, symbol, start_date, end_date):
         """[AI-2026-10-11 禁用] 从新浪美股API获取标准ETF和指数历史数据。
 

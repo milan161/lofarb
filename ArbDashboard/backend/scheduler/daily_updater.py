@@ -2066,6 +2066,14 @@ class DailyUpdater(BaseApp):
             self.logger.info("✅ [VPS] 今日期货数据此前已同步(VPS)，无需处理")
         else:
             self._vps_missing_alert('futures')
+
+        # [AI-2026-11-29 东哥拍板 A方案] 盘后直采校验：只补 AG0/M0 当日官方结算价行。
+        # 根因：VPS futures_cn_<采集日>.json 装的是【前一交易日】结算价，周五当日结算要等
+        # 下周一 VPS 才采 → 11-27 当日行缺失，周末看板拿错位旧行算估值(1.0426/1.0087事故)。
+        # 新浪日线 getDailyKLine 收盘后当日行即带官方结算价(s字段)，实测 11-27 s=9971/c=10483
+        # 与东财一致。只补 AG0/M0(白银/豆粕估值关键两品种)，不外扩、不碰 VPS 链、不碰其它品种；
+        # 幂等 upsert(当日行已存在且结算价>0 则跳过，避免覆盖 VPS/人工已确认的口径)。
+        self._step8b_direct_cn_futures_settlement()
         return
 
         # ===== 以下为原本地备用源（data_fetcher 新浪期货），已按铁律禁用，保留可回退 =====
@@ -2085,6 +2093,46 @@ class DailyUpdater(BaseApp):
             self.logger.info(f"✅ [本地备用源] 今日期货数据获取完成！")
         else:
             self.logger.error("❌ [本地备用源] 获取期货数据失败。")
+
+    def _step8b_direct_cn_futures_settlement(self, symbols=('AG0', 'M0')):
+        """[AI-2026-11-29 东哥拍板 A方案] 盘后直采新浪日线，补齐 AG0/M0 当日官方结算价行。
+
+        严格边界：
+          · 只在交易日盘后调用（由 step8 末尾触发；日线接口盘后才产出当日 s 结算价）；
+          · 只补 AG0/M0 两品种，不动外盘 CL/ES/GC 等（那些仍走 VPS 权威链）；
+          · 幂等：当日行已存在且 settle_price>0 就跳过，绝不覆盖；
+          · 取不到 / 非当日 / 结算价<=0 一律不写，宁缺毋假（与项目铁律一致）。
+        """
+        today_str = datetime.now().strftime('%Y-%m-%d')
+        try:
+            from arbcore.fetchers.data_fetcher import data_fetcher
+            conn = self.db._get_conn()
+            try:
+                for sym in symbols:
+                    # 幂等：当日行已有官方结算价则不覆盖
+                    exists = conn.execute(
+                        "SELECT settle_price FROM futures_daily WHERE date=? AND symbol=? AND settle_price>0",
+                        (today_str, sym)
+                    ).fetchone()
+                    if exists:
+                        self.logger.info(f"  ✅ [直采] {sym} {today_str} 当日官方结算价已入库({exists[0]})，跳过")
+                        continue
+                    row = data_fetcher.get_cn_futures_daily_kline(sym)
+                    if not row or row.get('date') != today_str:
+                        self.logger.info(
+                            f"  ⏭ [直采] {sym} 日线最新={row.get('date') if row else None} ≠ 今日({today_str})，不写（等盘后结算价定稿）")
+                        continue
+                    settle, close = row.get('settle'), row.get('close')
+                    if not settle or settle <= 0:
+                        self.logger.info(f"  ⏭ [直采] {sym} 当日官方结算价未产出，不写（宁缺毋假）")
+                        continue
+                    self.db.upsert_futures_daily(date=today_str, symbol=sym,
+                                                 settle_price=settle, close_price=close)
+                    self.logger.info(f"  ✅ [直采] {sym} {today_str} 官方结算={settle} 收盘={close} 已补齐入库")
+            finally:
+                conn.close()
+        except Exception as e:
+            self.logger.error(f"  ❌ [直采] AG0/M0 当日结算价直采异常: {e}（不影响主流程）")
 
     def step9_fetch_jsl_shares_from_vps(self):
         """步骤九：场内份额采集（**交易所直采**，2026-09-28 起；不再读东京 VPS）。
@@ -3074,6 +3122,16 @@ if __name__ == "__main__":
     parser.add_argument("--static-valuation", action="store_true", help="仅计算静态估值 (step10 + step11)")
     parser.add_argument("--daily-close", action="store_true", help="收盘后专用: 写当日收盘价+净值+静态估值(公共API)")
     args = parser.parse_args()
+
+    # [AI-2026-11-29] 开机补发：优先补发上次运行遗留的本地待发告警（通道此刻若恢复即送出）。
+    # 失败/无待发都静默，绝不影响主流程。
+    try:
+        from services.alert_service import flush_pending as _flush_pending
+        _n = _flush_pending()
+        if _n:
+            print(f"[ALERT] 开机补发本地待发告警 {_n} 条")
+    except Exception:
+        pass
 
     # 进程互斥锁（跨平台）：用 PID 文件防多实例
     lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "daily_updater.lock")
