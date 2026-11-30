@@ -259,6 +259,8 @@ logger.info(f"📁 Project root: {project_root}")
 try:
     from arbcore.database.db_manager import DatabaseManager
     from services.fund_service import FundService
+    # [2026-11-30 FIX] 商品期货 quote 是模块级函数（非 FundService 实例方法），统一商品通道需直接引用
+    from services.fund_service import _get_ag0_future_quote, _get_m0_future_quote
     from services.config_service import ConfigService
     from services.market_data_service import MarketDataService
     from services.system_status_service import system_status
@@ -3213,12 +3215,12 @@ COMMODITY_RT_FUNDS = {
     '161226': {
         'symbol': 'AG0', 'name': '沪银',
         'settle_key': 'ag0_settlement', 'price_key': 'ag0_price', 'vwap_key': 'ag0_vwap',
-        'quote_fn': '_get_ag0_future_quote', 'quote_sym': 'nf_AG0',
+        'quote_fn': _get_ag0_future_quote, 'quote_sym': 'nf_AG0',
     },
     '159985': {
         'symbol': 'M0', 'name': '豆粕',
         'settle_key': 'm0_settlement', 'price_key': 'm0_price', 'vwap_key': 'm0_vwap',
-        'quote_fn': '_get_m0_future_quote', 'quote_sym': 'nf_M0',
+        'quote_fn': _get_m0_future_quote, 'quote_sym': 'nf_M0',
     },
 }
 AG0_RT_FUND = '161226'  # 兼容旧引用
@@ -3247,8 +3249,7 @@ def _calc_commodity_rt_val(code: str):
                 "status": "error", "message": f"{code} NAV/昨结算/参考估值缺失（休市或源未连）"})
 
         # 对应期货 bid/ask 两档：白银=东财 SSE 真盘口优先+新浪兜底；豆粕=新浪 nf_M0（东财无 DCE 通道）
-        quote_fn = getattr(fund_service, meta['quote_fn'])
-        quote = quote_fn() or {}
+        quote = meta['quote_fn']() or {}
         fut_bid = float(quote.get('bid') or 0)
         fut_ask = float(quote.get('ask') or 0)
         fut_price = float(row.get(meta['price_key']) or quote.get('price') or 0)
