@@ -1804,6 +1804,12 @@ async def get_fund_hedge_exposure(code: str):
 # 🔴 此列表**仅原油**（H5 /api/oil_rt 与盘口 oil_rt_val 是 CL 专有口径），绝不塞印度。
 OIL_RT_FUNDS = ["160723", "161129", "501018"]
 
+# [2026-11-30 东哥实拍尖峰] 11:05:02 一次坏 CL/合约快照把 160723 hrv 从 ~2.185 打到 1.9256，
+# 前端曲线 Smart 溢价瞬间 +13.2%，整张图纵轴被拉爆。三档 hrv 必须与上一轮有效值同源连续；
+# 单轮跳变 >5% 直接拒（返回 422，前端沿用上次成功值），宁缺毋假。进程内缓存，重启即重置。
+_OIL_RT_LAST_GOOD: dict[str, dict[str, float]] = {}
+_OIL_RT_MAX_JUMP = 0.05
+
 # [2026-11-28 东哥定] 统一「持仓穿透」实时估值基金清单，按 holding_kind 分组。
 #   详情页 /api/fund/{code}/holding-realtime 用此清单判断走哪套 HRV 算法：
 #     oil   → 新浪 CL 期货实时价（get_realtime_valuation）
@@ -3180,6 +3186,22 @@ def calc_oil_rt_val(code: str = Query(..., description="原油基金代码（160
                     "status": "error",
                     "message": f"{code} hrv[{level}] 失败: {c.get('message')}"})
             results[level] = c["hrv"]
+
+        # [2026-11-30] 单帧脏分母护栏：三档 hrv 与上一轮有效值偏差 >5% ⇒ 拒绝本轮，
+        # 让前端沿用上次成功值（曲线/盘口都不画假尖峰）。不对 CL 原始价做硬编码区间，
+        # 用「上一有效值」自适应，避免换月/行情level变化误杀。
+        vals = {"last": results[0], "safe": results[1], "peg": results[2]}
+        prev = _OIL_RT_LAST_GOOD.get(code)
+        if prev:
+            for k, v in vals.items():
+                old = prev.get(k)
+                if old and old > 0 and abs(v / old - 1.0) > _OIL_RT_MAX_JUMP:
+                    logger.warning("[%s] hrv[%s] 单帧跳变 %.2f%%（%.6f → %.6f），拒绝本轮",
+                                   code, k, (v / old - 1.0) * 100, old, v)
+                    return JSONResponse(status_code=422, content={
+                        "status": "error",
+                        "message": f"{code} hrv[{k}] 单帧跳变超 {_OIL_RT_MAX_JUMP*100:.0f}%，拒绝"})
+        _OIL_RT_LAST_GOOD[code] = vals
 
         q = holding_service.fetch_cl_quote_levels(selected) if selected else None
         return {
