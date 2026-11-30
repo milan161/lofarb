@@ -158,6 +158,12 @@ class DatabaseManager:
             except sqlite3.OperationalError: pass
             try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN eur_cny_spot REAL')
             except sqlite3.OperationalError: pass
+            # [AI-2026-11-30] 补 usd/jpy 在岸价列：主库历史手工加过，但 init_db 从未同步 ⇒
+            #   开源新库缺列，在岸价直连整条报 "no such column"（对方实测）。幂等 ALTER 自愈新旧库。
+            try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN usd_cny_spot REAL')
+            except sqlite3.OperationalError: pass
+            try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN jpy_cny_spot REAL')
+            except sqlite3.OperationalError: pass
 
             conn.execute('''CREATE TABLE IF NOT EXISTS usa_etf_daily_prices (date TEXT NOT NULL, symbol TEXT NOT NULL, price REAL, netvalue REAL, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')), PRIMARY KEY (date, symbol))''')
             try: conn.execute('ALTER TABLE usa_etf_daily_prices ADD COLUMN netvalue REAL')
@@ -313,6 +319,29 @@ class DatabaseManager:
                     UNIQUE(date, fund_code)
                 )
             ''')
+
+            # [AI-2026-11-30] 补 unified_fund_history 历史手工列：主库有、init_db 建表却没声明，
+            #   开源新库缺列 ⇒ static_valuation 写 writer 全线异常、holding_static_val 无法落库。
+            #   幂等 ALTER；旧库已存在则跳过，新库一次补齐，杜绝"代码新/库旧"错配。
+            for _ufh_col in (
+                'valuation_error REAL', 'premium_error REAL', 'trade_volume REAL',
+                'holding_static_val REAL', 'holding_rt_val REAL', 'acc REAL',
+                'close REAL', 'source TEXT', 'fetched_at TEXT', 'writer TEXT',
+            ):
+                try: conn.execute(f'ALTER TABLE unified_fund_history ADD COLUMN {_ufh_col}')
+                except sqlite3.OperationalError: pass
+
+            # [AI-2026-11-30] 采集 symbol 清单（step5/holding 补抓读它，缺表则退化 YAML 并告警）。
+            #   结构照主库实际表；空表不影响现有流程，仅消除 "no such table" 告警。
+            conn.execute('''CREATE TABLE IF NOT EXISTS symbol_master (
+                symbol TEXT PRIMARY KEY,
+                market TEXT,
+                asset_type TEXT,
+                source_primary TEXT,
+                source_fallback TEXT,
+                needed_by TEXT,
+                active INTEGER DEFAULT 1
+            )''')
 
             # [V3.8] 新增分时采样表，用于展示深度分析的分时曲线
             conn.execute('''

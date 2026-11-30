@@ -1563,9 +1563,20 @@ class DailyUpdater(BaseApp):
           交易所直采替代源，故**保留 VPS 拉取**，不要因步骤九改直采而误删本步骤。
         """
         self.logger.info("=== 步骤4.5：基金申赎状态同步（东京VPS；注意：与步骤九场内份额直采是两码事）===")
+        # [AI-2026-11-30] 开源版容错：account_private 是私有凭据文件（gitignore，不随仓库发布）。
+        #   本文件顶部的 import 早有 try/except 兜底，但此处二次 import 漏了保护 ⇒
+        #   外部用户每轮 011 流水线都刷 "cannot import name account_private" ERROR。
+        #   缺凭据 = 本步无源可拉，属预期跳过，不应报 ERROR。
+        try:
+            from arbcore.config import account_private as ap
+        except ImportError:
+            self.logger.info("ℹ️ [步骤4.5] 未配置 account_private（私有凭据），跳过申赎状态同步（非致命）")
+            return
+        if not getattr(ap, 'VPS_HOST', None):
+            self.logger.info("ℹ️ [步骤4.5] VPS 凭据未配置，跳过申赎状态同步（非致命）")
+            return
         try:
             import subprocess, sys, os
-            from arbcore.config import account_private as ap
             # [AI-2026-10-08 修正] deploy/ 已移出 src/，现与 src **平级**（ARM 上更早就是 ~/arbtest/deploy）。
             #   原 4 层 dirname 只上溯到 <repo>/src ⇒ tool 指向不存在的 <repo>/src/deploy/core/…，
             #   两机步骤4.5 长期静默跳过（ARM 自 10-02 起、本机自 10-07 搬迁后），fund_purchase_status 停更。
