@@ -78,7 +78,11 @@ export const useFundStore = defineStore('fund', () => {
     const cats = dbCategories.value.filter((c) => c && c !== '自选')
     const ordered = DASHBOARD_TAB_ORDER.filter((c) => cats.includes(c))
     const extra = cats.filter((c) => !DASHBOARD_TAB_ORDER.includes(c))
-    return ['自选', ...ordered, ...extra]
+    // [AI-2026-11-30] 保底常量：/api/config/categories 只在 onMounted 拉一次，
+    // 后端刚启动/8001→8000 透传未就绪时首次失败 ⇒ dbCategories 空 ⇒ 只剩"我的自选"，
+    // 且无重试不自愈，只能刷新。用已知高频 TAB 兜底，分类接口回来后自然合并（Set 去重）。
+    const base = HIGH_FREQ_TABS.filter((c) => c !== '自选')
+    return Array.from(new Set(['自选', ...base, ...ordered, ...extra]))
   })
   const fundHistory = ref<any[]>([])
   const fundHistoryLoading = ref(false)
