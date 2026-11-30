@@ -666,6 +666,11 @@ class SSEFuturesReader:
         self.ag0_price = 0.0
         self.ag0_settlement = 0.0
         self.ag0_vwap = 0.0
+        # [AI-2026-11-30] SSE 真盘口：东财 113_agm_qt 原始流 mmpjg[0-4]=卖五→卖一、
+        #   [5-9]=买一→买五；mrj/mrl=买一价/量。开盘实测 7/7 帧 mrj==mmpjg[5]。
+        #   增量帧每帧都带 mmpjg/mmpl，故逐帧更新；断线保留最后值（与 ag0_price 同语义）。
+        self.ag0_bid = 0.0
+        self.ag0_ask = 0.0
         # [AI-2026-10-15] 豆粕 M0（大商所）属性：结构对齐 ag0。东财 SSE 仅订阅沪银(113_agm_qt)，
         # DCE 无对应 SSE 通道，故 m0_* 恒为 0；接入大商所 SSE 后此优先级自动生效，无需改 m0 块逻辑。
         self.m0_price = 0.0
@@ -742,6 +747,19 @@ class SSEFuturesReader:
                                     d = json.loads(decoded[5:]).get('qt', {})
                                     if 'p' in d:
                                         self.ag0_price = float(d['p'])
+                                    # [AI-2026-11-30] SSE 真盘口：mmpjg=[卖五..卖一, 买一..买五]（各5档，价降序）
+                                    #   卖一=mmpjg[4]、买一=mmpjg[5]；实测 mrj 每帧==mmpjg[5] 可作交叉验证。
+                                    #   增量帧每帧都带 mmpjg/mmpl，逐帧更新；无效值不覆盖。
+                                    mm = d.get('mmpjg')
+                                    if isinstance(mm, list) and len(mm) >= 10:
+                                        try:
+                                            bid1 = float(d.get('mrj') if d.get('mrj') not in (None, '-') else mm[5])
+                                            ask1 = float(mm[4])
+                                            if bid1 > 0 and ask1 > 0 and bid1 <= ask1:
+                                                self.ag0_bid = bid1
+                                                self.ag0_ask = ask1
+                                        except (ValueError, TypeError):
+                                            pass
                                     if 'fzjsj' in d and d['fzjsj'] != '-':
                                         self.ag0_settlement = float(d['fzjsj'])
                                     elif 'rzjsj' in d and d['rzjsj'] != '-':
@@ -763,21 +781,30 @@ class SSEFuturesReader:
 _sse_reader = SSEFuturesReader()
 _sse_reader.start()
 
-# [AI-2026-07-02] AG0 期货盘口：东财 SSE 价格 + 新浪买卖盘口
+# [AI-2026-07-02] AG0 期货盘口：东财 SSE 真盘口优先 + 新浪买卖盘口兜底
 def _get_ag0_future_quote():
-    """获取沪银 AG0 实时盘口数据（东财 SSE 价格 + 新浪 bid/ask）"""
+    """获取沪银 AG0 实时盘口数据。
+
+    [AI-2026-11-30 东哥拍板] SSE 真盘口去新浪依赖：
+      SSE 原始流已有真买一/卖一（mmpjg[5]/[4]），且为推送、比新浪 3s 轮询更实时。
+      ⇒ 优先用 SSE 真盘口；仅当 SSE 未拿到盘口（如连接初期/断线）才用新浪 bid/ask 兜底。
+      结算价/VWAP 仍允许新浪补齐（SSE 增量帧可能不带 fzjsj，vwap 由 cje/vol 算）。
+    """
     quote = None
-    # 优先：东财 SSE 价格和结算价
+    sse_ok = False
+    sse_has_price = _sse_reader.ag0_price > 0
+    # 优先：东财 SSE 价格、结算价、真盘口
     if _sse_reader.ag0_price > 0:
+        sse_ok = _sse_reader.ag0_bid > 0 and _sse_reader.ag0_ask > 0
         quote = {
             'price': _sse_reader.ag0_price,
-            'bid': _sse_reader.ag0_price,
-            'ask': _sse_reader.ag0_price,
+            'bid': _sse_reader.ag0_bid if sse_ok else _sse_reader.ag0_price,
+            'ask': _sse_reader.ag0_ask if sse_ok else _sse_reader.ag0_price,
             'settlement': _sse_reader.ag0_settlement,
             'vwap': _sse_reader.ag0_vwap,
             'source': '东财SSE'
         }
-    # 补充：新浪 nf_AG0 获取买卖盘口
+    # 兜底：新浪 nf_AG0 —— SSE 有真盘口时只补结算/VWAP，不再覆盖 bid/ask
     try:
         # [Plan C] 合并批量新浪：nf_AG0 走缓存（同时根治原 requests.get 未挂 IPv4 的挂死）
         from arbcore.utils.sina_cache import get_sina_quotes
@@ -791,21 +818,23 @@ def _get_ag0_future_quote():
                 sina_bid = float(parts[6]) if len(parts) > 6 and parts[6] else 0.0
                 sina_ask = float(parts[7]) if len(parts) > 7 and parts[7] else 0.0
                 # [AI-2026-10-12] 补提取动态结算均价(VWAP)，与 _get_m0_future_quote 对称；
-                # 原漏提取致东财SSE不可用时 quote 无 vwap，详情弹窗「当日VWAP」显示 '-'
                 # [AI-2026-10-15 FIX] parts[9] 恒为 0、parts[28] 漂移——改用稳健扫描提取
                 sina_vwap = _extract_sina_vwap(parts)
                 if not quote:
                     quote = {'price': sina_price, 'source': '新浪'}
-                # 用新浪覆盖 bid/ask（更准），保留东财的结算价
-                if sina_bid > 0:
-                    quote['bid'] = sina_bid
-                if sina_ask > 0:
-                    quote['ask'] = sina_ask
-                if sina_settle > 0:
+                if not sse_ok:
+                    # SSE 无真盘口（含完全断线）：新浪补 bid/ask
+                    if sina_bid > 0:
+                        quote['bid'] = sina_bid
+                    if sina_ask > 0:
+                        quote['ask'] = sina_ask
+                # 结算价/VWAP 补齐（SSE 有值时保留 SSE，缺值才用新浪）
+                if not quote.get('settlement') and sina_settle > 0:
                     quote['settlement'] = sina_settle
-                if sina_vwap > 0:
+                if not quote.get('vwap') and sina_vwap > 0:
                     quote['vwap'] = sina_vwap
-                quote['source'] = '东财SSE+新浪'
+                if not sse_ok:
+                    quote['source'] = '东财SSE+新浪' if sse_has_price else '新浪'
     except Exception:
         pass
     return quote

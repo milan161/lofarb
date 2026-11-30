@@ -3203,7 +3203,7 @@ def calc_oil_rt_val(code: str = Query(..., description="原油基金代码（160
 #     rt_val      = 参考估值 = NAV(T-1) × 期货实时价/昨结算
 #     static_val  = 官方估值 = NAV(T-1) × VWAP/昨结算
 #     safe/peg    = NAV × 期货 bid/ask / 昨结算（开/平侧折价率分母）
-#   唯一差异只是驱动期货：161226←AG0(上期所银，新浪 nf_AG0)、159985←M0(大商所豆粕，新浪 nf_M0)。
+#   唯一差异只是驱动期货：161226←AG0(上期所银，东财 SSE 真盘口优先+新浪兜底)、159985←M0(大商所豆粕，新浪 nf_M0)。
 #   估值主链复用 get_unified_dashboard_data([code]) 现算结果（与主看板商品 TAB 同源），
 #   不另算估值；bid/ask 取对应期货 quote 函数。
 #   🔴 商品估值 ≠ 季报持仓估值（原油/印度），不碰 holding-realtime 的 oil/india 分支；
@@ -3246,7 +3246,7 @@ def _calc_commodity_rt_val(code: str):
             return JSONResponse(status_code=422, content={
                 "status": "error", "message": f"{code} NAV/昨结算/参考估值缺失（休市或源未连）"})
 
-        # 对应期货 bid/ask 两档（新浪 quote；东财 SSE 暂只解析单档价，周末再验证盘口）
+        # 对应期货 bid/ask 两档：白银=东财 SSE 真盘口优先+新浪兜底；豆粕=新浪 nf_M0（东财无 DCE 通道）
         quote_fn = getattr(fund_service, meta['quote_fn'])
         quote = quote_fn() or {}
         fut_bid = float(quote.get('bid') or 0)
@@ -3275,7 +3275,7 @@ def _calc_commodity_rt_val(code: str):
             "fut_vwap": row.get(meta['vwap_key']),
             "fut_settlement": settle,
             "nav": nav,
-            "source": f"{meta['symbol']} 商品估值：主看板 rt_val/static_val + {meta['quote_sym']} bid/ask 两档",
+            "source": f"{meta['symbol']} 商品估值：主看板 rt_val/static_val + {quote.get('source', meta['quote_sym'])} bid/ask 两档",
             # 旧字段名兼容：旧 ag0_rt_val 消费者仍读 ag0_*（白银时同值；豆粕时同值不同名）
             "ag0_bid": fut_bid, "ag0_ask": fut_ask, "ag0_price": fut_price,
             "ag0_vwap": row.get(meta['vwap_key']), "ag0_settlement": settle,
