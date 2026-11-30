@@ -155,10 +155,16 @@ class DynamicValuationCalculator:
                     if etf_count == 0:
                         # 基准日无ETF数据 → 向前回溯找最近一个有数据的日期
                         logger.info(f"  ⏭️ [{fund_code}] 基准日 {base_date} 无美股ETF数据，向前回溯最近有效日期...")
+                        # [AI-2026-11-30 东哥拍板] 基准日必须「同时有净值NAV + 当日ETF价」，缺一不可。
+                        # 原条件 (nav IS NOT NULL OR price IS NOT NULL) 太松：感恩节(11-26)美股休市后，
+                        # 11-27 有ETF价但基金净值未公布(nav=None, price有值) ⇒ 被误选为基准日 ⇒
+                        # base_row['nav']=None ⇒ 魔法公式 b_nav>0 不成立 ⇒ 一批QDII实时估值全显 '-'。
+                        # 收紧为 nav IS NOT NULL AND nav>0，跳过无净值日、退到最近有净值+ETF价的交易日
+                        # （本次退到 11-25；与 Woody 网页 sz162411 校准记录基准日 11-25/净值0.8742 一致）。
                         corrected_df = pd.read_sql(f"""
                             SELECT date, nav, price
                             FROM unified_fund_history
-                            WHERE fund_code = ? AND (nav IS NOT NULL OR price IS NOT NULL)
+                            WHERE fund_code = ? AND nav IS NOT NULL AND nav > 0
                               AND EXISTS (
                                   SELECT 1 FROM usa_etf_daily_prices e
                                   WHERE e.symbol IN ({placeholders}) AND e.date = unified_fund_history.date AND e.price > 0
