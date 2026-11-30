@@ -196,6 +196,16 @@ lof_is_running = False
 # [AI-2026-08-02] 云端看板模式开关：ARM 部署瘦身看板时设 ARB_DASHBOARD_MODE=1，禁用下单相关私有插件，纯展示
 DASHBOARD_MODE = os.environ.get('ARB_DASHBOARD_MODE', '0') == '1'
 
+# [AI-2026-11-30] 防呆告警：DASHBOARD_MODE 是 ARM 公网展示副本专用（跳过 Woody 爬虫/汇率直连等
+# 本地采集，改读东京 VPS 落库数据）。本机 Windows 若误设 =1，等于自断采集 ⇒ 看板长期空。
+# 只告警、不改行为（本机调试偶尔需要临时开），但必须在启动日志里一眼可见。
+if DASHBOARD_MODE and sys.platform == 'win32':
+    logger.warning(
+        "⚠️ [DASHBOARD_MODE] 检测到 ARB_DASHBOARD_MODE=1 且运行在 Windows 本机。"
+        "此模式仅供 ARM 云端展示副本使用：会跳过 Woody 因子/汇率中间价等本地采集、改读 VPS 落库数据；"
+        "本地部署请 unset 该变量或设为 0，否则看板将长期无数据。"
+    )
+
 # [V4.4] 强力补丁：全局唯一 TQ 抢占与锁定
 # [V10.0] 启动时不自动连接通达信，跳过 TQ 全局初始化（用户点击"通达信"按钮时才需要）
 # 用户手动重连通达信时，TdxRealtimeFetcher.connect() 会自行完成 TQ 初始化
