@@ -53,3 +53,15 @@ cd ArbDashboard && uvicorn backend.main:app --host 127.0.0.1 --port 8000
 历史版本曾出现「代码新增了列、但建表语句没同步」导致新库缺列报错。
 `init_db()` 已内置幂等补列，每次 `DatabaseManager()` 启动都会自愈；
 若遇到 `no such column` / `no such table` 类错误，先跑一次初始化脚本。
+
+## 首次部署排障（看板没数据 / 报 `no such column`？）
+
+按顺序做：
+
+1. **拉最新代码**（`git pull` 或重新下载 zip）。旧版本建库时漏了几列（如 `writer`、`usd_cny_spot`、`symbol_master`），最新版已在启动时自动补齐。
+2. **确认没有设置 `ARB_DASHBOARD_MODE=1`**——见上节，这是看板长期无数据最常见的原因。该变量是**本机环境变量**，不在代码里，重新下载不会影响它，只能由部署者自己删掉或设为 0。
+3. 装齐依赖：`pip install -r ArbDashboard/backend/requirements.txt`。
+4. 启动后端。`DatabaseManager()` 启动即自愈库结构，`init_db` 不必单独跑（想手动跑也行，幂等）。
+5. 首次看板为空属正常：011 定时任务会本地采集填库，等几分钟后刷新即可；若一直为空，检查日志有无 `no such column` / `Traceback`。
+
+> 一句话定性：早期报错是「新代码 + 旧库结构 + 开了不该开的模式」叠加。代码层已修好，模式那步只能部署者自己关。
