@@ -122,6 +122,18 @@ class MarketDataService:
             threading.Thread(target=self._ib_autoconnect_loop, daemon=True,
                              name='ib-autoconnect').start()
             logger.info("IB Gateway 自动连接守护线程已启动（云端，断线自愈）")
+
+        # [2026-11-30 东哥拍板] GIFT Nifty 延迟流采集守护（仅本机，独立 clientId=92）：
+        #   🔴 绝不在主看板 clientId=2 的连接上设 type3——会把 XOP/GLD/USO 夜盘免费实时盘口全降级。
+        #   独立连接每 5 分钟抓一次 NIFTYZ26，写 gift_nifty_quotes(source='ib_delayed_rt3')，
+        #   印度基金 HRV 读这张表。本机不开程序就不采（HRV 本来也只在套利时看）。
+        if not _is_cloud_mode and os.environ.get('LOF_GIFT_COLLECTOR', '1') != '0':
+            try:
+                from arbcore.fetchers.ib_gift_collector import start_gift_collector
+                if start_gift_collector(getattr(db_manager, 'db_path', None)):
+                    logger.info("GIFT Nifty 延迟流采集守护已启动（独立 clientId=92、type3、每5分钟写表）")
+            except Exception as e:
+                logger.warning("GIFT Nifty 采集守护启动失败（印度 HRV 将无报价）: %s", e)
         
         # 启动实时引擎（A股数据源）
         # [V4.2] 移至 lifespan 异步启动，避免与 TradingService 冲突
