@@ -1731,7 +1731,16 @@ class DailyUpdater(BaseApp):
                             index_map[(sym_v, date_v)] = px
                         if self._vps_row_is_fresh(date_v, window):
                             vps_usa_covered.add(sym_v)
-            usa_rows = [(d, s, p) for (d, s), p in usa_map.items()]
+            # [AI-2026-12-01 东哥拍板] woody 权威优先：VPS(sina 源)只补空缺、不覆盖已有行。
+            #   表无 source 列 ⇒ "已有有效价"即视作 woody 权威（12-01 GLD 11-27=334.4 被 sina 覆盖事故）。
+            #   先查已有 (date,symbol) 键集合，只把数据库里没有的行交给批量写。
+            _conn = self.db._get_conn()
+            try:
+                _existing = {(d, s) for d, s in _conn.execute(
+                    "SELECT date, symbol FROM usa_etf_daily_prices WHERE price > 0").fetchall()}
+            finally:
+                _conn.close()
+            usa_rows = [(d, s, p) for (d, s), p in usa_map.items() if (d, s) not in _existing]
             index_rows = [(s, d, p) for (s, d), p in index_map.items()]
             n_usa = self.db.bulk_upsert_usa_etf_prices(usa_rows)
             n_index = self.db.bulk_upsert_index_history(index_rows)

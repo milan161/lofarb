@@ -87,12 +87,25 @@ def reconcile_fund_static_val(fund_code: str, days: int = 10) -> dict:
         try:
             edf = hist.get_prices(sym, source='sina', start_date=us_start)
             cnt = 0
+            # [AI-2026-12-01 东哥拍板] 只补空缺、不覆盖已有行：
+            #   woody 先写入的基准价是权威源（GLD 11-27 = 334.4，woody 原始 API 与富途实测一致），
+            #   原无条件 upsert 会用新浪价覆盖成 334.26，导致 161116 估值偏 0.03pp。
+            #   表无 source 列 ⇒ "已有有效价" 即视作 woody 权威行，sina 仅补没写过的日期。
+            conn = db._get_conn()
+            try:
+                existing = {r[0] for r in conn.execute(
+                    "SELECT date FROM usa_etf_daily_prices WHERE symbol=? AND price > 0", (sym,))}
+            finally:
+                conn.close()
             for _, r in edf.iterrows():
+                ds = r['date'].strftime('%Y-%m-%d')
+                if ds in existing:
+                    continue
                 c = r.get('close')
                 if c is None or c <= 0:
                     continue
-                db.upsert_usa_etf_price(date=r['date'].strftime('%Y-%m-%d'),
-                                       symbol=sym, price=float(c))
+                db.upsert_usa_etf_price(date=ds, symbol=sym, price=float(c))
+                existing.add(ds)
                 cnt += 1
             stats["etf"][sym] = cnt
         except Exception as e:

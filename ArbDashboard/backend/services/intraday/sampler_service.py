@@ -13,8 +13,9 @@ logger = logging.getLogger(__name__)
 OIL_CODES = {'160723', '161129', '501018'}
 
 # CL 现价三档共享取价器（last / bid / ask）：
-# - 新浪 hf_CL{contract} 一次抓回三档（如 "83.660,,83.600,83.620,..."：现价/买一/卖一），
-#   一次网络 IO 同时喂给 premium(last) 与 open/close(bid/ask) 三条曲线，避免重复抓。
+# - 2026-12-01 起优先 IB MCL Level1 实时（services.ib_mcl_quote 常驻内存，零网络 IO），
+#   失败回退新浪 hf_CL{contract} 三档（如 "83.660,,83.600,83.620,..."：现价/买一/卖一）；
+#   一次取价同时喂给 premium(last) 与 open/close(bid/ask) 三条曲线，避免重复抓。
 # - 10s TTL 进程内缓存：3 只原油 × 每只 3 档 = 9 次取值/分钟，命中后只需 1 次真实抓取/合约。
 # - 与 H5 /oil 的 _cl_fetch_cached 同思路，但本进程（arb-sampler daemon）独立，不能跨进程复用。
 # - 抓价失败不写缓存、照常抛错 ⇒ 该轮原油基金 0 行，符合「宁缺毋假」。
@@ -114,10 +115,11 @@ class IntradaySamplerService:
 
     @staticmethod
     def _fetch_cl_quote(contract: str):
-        """抓一次新浪 hf_CL{contract}，返回 (last, bid, ask, quote_time)；10s TTL 复用。
+        """取一次 MCL 三档 (last, bid, ask, quote_time)，10s TTL 复用。
+        [2026-12-01] IB MCL Level1 实时优先（services.ib_mcl_quote 常驻内存），失败回退新浪 hf_CL。
 
         新浪 hf_ 期货字段：[0]现价 [2]买一 [3]卖一 [6]时间 [12]日期（见 holding_service._sina_quote_time）。
-        一次网络 IO 同时取三档 ⇒ premium 用 last、open 用 bid、close 用 ask，三条曲线同源同刻。
+        一次取价同时取三档 ⇒ premium 用 last、open 用 bid、close 用 ask，三条曲线同源同刻。
         失败不写缓存、照常抛错（宁缺毋假），由调用方跳过该基金本轮。
         """
         from services.holding_service import HoldingService
@@ -126,6 +128,14 @@ class IntradaySamplerService:
             hit = _OIL_CL_CACHE.get(contract)
             if hit and now - hit[0] < _OIL_CL_TTL_S:
                 return hit[1]
+        try:
+            from services.ib_mcl_quote import get_levels as _ib_levels
+            ib = _ib_levels(contract)
+            with _OIL_CL_CACHE_LOCK:
+                _OIL_CL_CACHE[contract] = (_time.monotonic(), ib)
+            return ib
+        except Exception as e:
+            logger.warning(f"[MCL实时] 曲线IB取价不可用({contract})，回退新浪: {str(e)[:100]}")
         import re
         import urllib.request
         code = "hf_CL" + contract

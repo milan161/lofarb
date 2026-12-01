@@ -1,0 +1,311 @@
+"""IB MCL 实时行情（Level 1 top-of-book）常驻只读服务 —— 8000 侧唯一取价入口。
+
+[2026-12-01 东哥定] 背景与边界
+--------------------------------
+东哥 12-01 买了 **NYMEX 交易所实时行情**（CL 和 MCL 同源、都已买，东哥 21:40 确认），
+没买 COMEX（MGC/GC 无实时）。本模块本轮只接 **MCL**：
+  · MGC/GC（COMEX 无权限）一律不碰，继续走新浪 hf_CL 延迟价；
+  · **CL 有 NYMEX 实时权限，但本轮白名单只接 MCL，仍走新浪**——是范围选择，不是权限缺失；
+    禁止把 CL 写成"无实时权限"。
+  · 🔴 本模块只在东哥本地有效：IB Gateway 1052 不在 ARM/AMD，那两端连 4001 必然失败，
+    按设计回退新浪——属正常路径，不是故障（详见 LOFTrader/docs/207_a §22.3）。
+
+🔴 为什么是"常驻长连接"而不是像 8001 ib_futures_quote 那样"每次建连"
+--------------------------------------------------------------------
+8001 侧 ib_futures_quote 一天只问几次（下单算手数），短连接 3~4s 可接受。
+8000 侧盘口 5s 轮询 + 分时曲线 3s tick + 估值页，短连接根本撑不住：
+  · 每次建连 3~4s ⇒ 盘口永远滞后，且反复 connect/disconnect 会触发 IB Error326(客户端互踢)。
+所以本模块：
+  · 单例 + 后台常驻一条 IB 连接（clientId=96，避开 87/88-90/91/93/94/95/8000随机）；
+  · 按需 reqMktData 订阅被请求的合约月（近月 2701 / 2702 / 2703 各自独立 reqId）；
+  · tickPrice 回调把 BID/ASK/LAST 写进内存字典 ⇒ 取价函数零网络 IO、毫秒级返回；
+  · 断线自动重连并恢复全部订阅；tick 超过 FRESH_SEC 视为陈旧 ⇒ 抛错让调用方回退新浪（宁缺毋假）。
+
+安全（硬保护）
+--------------
+  · reqMarketDataType(1) = LIVE；reqMktData(snapshot=False)，不动快照额度。
+  · 只认 marketDataType ∈ (None, 1) + 实时 tickType 1=BID / 2=ASK / 4=LAST；
+    服务端若回落到 type=3（延迟）则拒绝，绝不把延迟价当实时价。
+  · placeOrder / globalCancel 覆盖成直接抛异常 —— 本模块没有任何下单路径。
+  · 不写库、不启停任何 IB 服务，只读行情。
+
+调用方（8000 侧三处取价函数，全部"IB 优先、失败回退新浪"）：
+  · holding_service._fetch_cl_realtime(contract)      → get_last(contract)
+  · holding_service.fetch_cl_quote_levels(contract)   → get_levels(contract)
+  · sampler_service._fetch_cl_quote(contract)         → get_levels(contract)
+冻结采样 cl_freeze_sampler.fetch_cl() 是**历史基准价存档**（三时点），不调本模块，永不切实时。
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from datetime import datetime
+
+logger = logging.getLogger(__name__)
+
+try:
+    from ibapi.client import EClient
+    from ibapi.wrapper import EWrapper
+    from ibapi.contract import Contract
+    IBAPI_OK = True
+except ImportError:  # pragma: no cover
+    IBAPI_OK = False
+    EClient = EWrapper = object  # type: ignore
+    Contract = None  # type: ignore
+
+HOST = "127.0.0.1"
+PORT = 4001                 # 行情权限挂在实盘账户，必须连实盘 GW（4002 模拟测不到 MCL 实时）
+CLIENT_ID = 96              # 错开 87 合约查询 / 88-90 inspect / 91 延迟 / 93 权限 / 94 8001实时 / 95 depth / 8000随机(1000+)
+REQ_BASE = 96000
+CONNECT_WAIT_SEC = 3.0
+FRESH_SEC = 30.0            # tick 超过 30s 未更新视为陈旧 → 回退新浪，防用旧价画假盘口
+DEFAULT_WAIT_SEC = 3.0      # 首次取价最多等 3s 拿 tick
+
+# 本轮只接 MCL（NYMEX 实时；CL 同有权限但本轮未接白名单，仍走新浪；MGC/GC COMEX 无权限）
+# 要加 CL 属改交易参数，须东哥授权。
+REALTIME_ROOTS = {"MCL"}
+
+
+def normalize_month(contract: str) -> str:
+    """新浪合约月 '2701'(YYMM) → IB '202701'(YYYYMM)；已是 6 位原样返回。"""
+    s = str(contract or "").strip()
+    if len(s) == 4 and s.isdigit():
+        return "20" + s
+    return s
+
+
+def build_mcl_contract(contract: str):
+    """构造 MCL 近/远月合约对象（只构造不订阅）。"""
+    c = Contract()
+    c.symbol = "MCL"
+    c.secType = "FUT"
+    c.lastTradeDateOrContractMonth = normalize_month(contract)
+    c.exchange = "NYMEX"
+    c.currency = "USD"
+    c.multiplier = "100"
+    c.includeExpired = False
+    return c
+
+
+class _QuoteClient(EWrapper, EClient):
+    """后台 IB 客户端：只订阅 MCL，tick 通过 service._on_tick 写内存。"""
+
+    def __init__(self, service: "MCLQuoteService"):
+        EClient.__init__(self, self)
+        self.svc = service
+        self.ready = threading.Event()
+        self.mode = None
+
+    def nextValidId(self, orderId):
+        self.ready.set()
+
+    def marketDataType(self, reqId, marketDataType):
+        self.mode = marketDataType
+        self.svc._set_mode(marketDataType)
+
+    def tickPrice(self, reqId, tickType, price, attrib):
+        if price is None or price <= 0:
+            return
+        if tickType not in (1, 2, 4):   # 1=BID 2=ASK 4=LAST；延迟字段 66/67/68 故意不认
+            return
+        self.svc._on_tick(reqId, tickType, float(price))
+
+    def connectionClosed(self):
+        self.svc._on_disconnected()
+
+    def error(self, reqId, errorCode, errorString, advancedOrderRejectJson=""):
+        # 农场/连接类通知不算失败；354(未订阅)/2152(无深度许可)等记入诊断
+        if errorCode in (10197, 2104, 2106, 2107, 2157, 2158, 2108, 2119, 2105):
+            return
+        self.svc._on_error(reqId, errorCode, str(errorString)[:120])
+
+    # 🔴 硬保护：本服务只读行情
+    def placeOrder(self, *args, **kwargs):
+        raise RuntimeError("ib_mcl_quote 是只读行情模块，禁止 placeOrder")
+
+    def globalCancel(self, *args, **kwargs):
+        raise RuntimeError("ib_mcl_quote 是只读行情模块，禁止 globalCancel")
+
+
+class MCLQuoteService:
+    """单例常驻 MCL Level1 行情服务。线程安全；取价函数零网络 IO。"""
+
+    _instance = None
+    _instance_lock = threading.Lock()
+
+    def __new__(cls):
+        with cls._instance_lock:
+            if cls._instance is None:
+                obj = super().__new__(cls)
+                obj._setup()
+                cls._instance = obj
+            return cls._instance
+
+    def _setup(self):
+        self._lock = threading.RLock()
+        self._client = None
+        self._subs = {}       # contract(4位) -> reqId
+        self._levels = {}     # contract(4位) -> dict(last,bid,ask,ts)
+        self._mode = None
+        self._errors = []
+        self._started = False
+        self._stop = threading.Event()
+        self._daemon = None
+
+    # ── 后台守护 ─────────────────────────────────────────────
+    def start(self):
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        self._daemon = threading.Thread(
+            target=self._guard, daemon=True, name="ib-mcl-quote-guard")
+        self._daemon.start()
+
+    def _guard(self):
+        while not self._stop.is_set():
+            try:
+                if not self._connected():
+                    self._connect()
+            except Exception as e:
+                logger.warning("[mcl-quote] 守护重连异常: %s", e)
+            time.sleep(2.0)
+
+    def _connected(self) -> bool:
+        c = self._client
+        return bool(c and c.isConnected() and c.ready.is_set())
+
+    def _connect(self):
+        if not IBAPI_OK:
+            return
+        c = _QuoteClient(self)
+        try:
+            c.connect(HOST, PORT, clientId=CLIENT_ID)
+        except Exception as e:
+            logger.warning("[mcl-quote] 连接 4001 失败: %s", e)
+            return
+        threading.Thread(target=c.run, daemon=True, name="ib-mcl-quote-client").start()
+        if not c.ready.wait(timeout=CONNECT_WAIT_SEC):
+            try:
+                c.disconnect()
+            except Exception:
+                pass
+            logger.warning("[mcl-quote] 连接握手超时")
+            return
+        with self._lock:
+            self._client = c
+            self._mode = None
+            subs = list(self._subs.keys())
+            self._subs.clear()      # 重连后 reqId 需重新发，先清
+        c.reqMarketDataType(1)      # LIVE（只认实时，回落 type3 会被拒）
+        for contract in subs:
+            self._subscribe(contract)
+        logger.info("[mcl-quote] ✅ 已连接 IB 4001 clientId=%d，恢复订阅 %s", CLIENT_ID, subs)
+
+    def _on_disconnected(self):
+        with self._lock:
+            self._client = None
+
+    def _set_mode(self, mode):
+        with self._lock:
+            self._mode = mode
+
+    def _on_error(self, req_id, code, msg):
+        with self._lock:
+            self._errors.append((code, msg))
+            if len(self._errors) > 30:
+                self._errors = self._errors[-30:]
+
+    def _on_tick(self, req_id, field, price):
+        with self._lock:
+            contract = next((k for k, v in self._subs.items() if v == req_id), None)
+            if not contract:
+                return
+            d = self._levels.setdefault(contract, {"last": 0.0, "bid": 0.0, "ask": 0.0, "ts": 0.0})
+            if field == 1:
+                d["bid"] = price
+            elif field == 2:
+                d["ask"] = price
+            elif field == 4:
+                d["last"] = price
+            else:
+                return
+            d["ts"] = time.time()
+
+    def _subscribe(self, contract: str):
+        c = self._client
+        if not c or not c.isConnected():
+            return False
+        with self._lock:
+            if contract in self._subs:
+                return True
+            rid = REQ_BASE + len(self._subs)
+            self._subs[contract] = rid
+        try:
+            c.reqMktData(rid, build_mcl_contract(contract), "", False, False, [])
+            return True
+        except Exception as e:
+            with self._lock:
+                self._subs.pop(contract, None)
+            logger.warning("[mcl-quote] 订阅 %s 失败: %s", contract, e)
+            return False
+
+    # ── 对外取价 ─────────────────────────────────────────────
+    def get_levels(self, contract: str, wait_sec: float = DEFAULT_WAIT_SEC):
+        """返回 MCL 实时三档 (last, bid, ask, quote_time_str)。失败抛异常让调用方回退新浪。"""
+        contract = str(contract or "").strip()
+        if not contract:
+            raise ValueError("合约月为空")
+        self.start()
+        deadline = time.monotonic() + wait_sec
+        while True:
+            if self._connected():
+                self._subscribe(contract)
+                with self._lock:
+                    d = self._levels.get(contract)
+                    mode = self._mode
+                    fresh = bool(d and d["last"] > 0 and (time.time() - d["ts"]) < FRESH_SEC)
+                if fresh and mode in (None, 1):
+                    with self._lock:
+                        return (d["last"], d["bid"], d["ask"],
+                                datetime.fromtimestamp(d["ts"]).strftime("%Y-%m-%d %H:%M:%S"))
+                if mode not in (None, 1):
+                    raise RuntimeError(f"IB 非实时模式 marketDataType={mode}（拒绝当实时价）")
+            if time.monotonic() >= deadline:
+                with self._lock:
+                    codes = [e[0] for e in self._errors[-5:]]
+                raise RuntimeError(f"IB MCL 实时价未就绪（错误码={codes or '无'}，等待 {wait_sec}s）")
+            time.sleep(0.1)
+
+    def get_last(self, contract: str, wait_sec: float = DEFAULT_WAIT_SEC):
+        """返回 (last, quote_time_str) —— 与 holding_service._fetch_cl_realtime 同签名。"""
+        last, _bid, _ask, ts = self.get_levels(contract, wait_sec)
+        return last, ts
+
+    def status(self):
+        """只读诊断快照（供 /api 或日志核对来源）。"""
+        with self._lock:
+            return {
+                "connected": self._connected(),
+                "mode": self._mode,
+                "client_id": CLIENT_ID,
+                "subs": dict(self._subs),
+                "levels": {k: dict(v) for k, v in self._levels.items()},
+                "errors": list(self._errors[-10:]),
+            }
+
+
+_service = MCLQuoteService()
+
+
+def get_levels(contract: str, wait_sec: float = DEFAULT_WAIT_SEC):
+    return _service.get_levels(contract, wait_sec)
+
+
+def get_last(contract: str, wait_sec: float = DEFAULT_WAIT_SEC):
+    return _service.get_last(contract, wait_sec)
+
+
+def status():
+    return _service.status()
