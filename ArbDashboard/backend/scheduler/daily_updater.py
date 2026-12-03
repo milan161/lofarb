@@ -3176,11 +3176,25 @@ class DailyUpdater(BaseApp):
                 self.logger.warning("⚠️ [oil_recalc] holding_kind 清单为空，跳过（DB 未补列？）")
                 return
             for code in codes:
-                r = svc.get_recalc_history(code, start="2026-01-01")
+                # 🔴 [2026-12-02 东哥拍板] 增量模式：只重算最近 10 天（覆盖 T+1 净值回填），
+                # 历史 hsv 行不碰。首次运行库内无 hsv 时自动退化为全量。
+                # 手工回补：临时把 recent_days 调大（或设为 None）跑一次即可。
+                r = svc.get_recalc_history(code, start="2026-01-01", recent_days=10)
                 if isinstance(r, dict) and r.get("error") is None:
-                    self.logger.info(f"✅ [oil_recalc] {code}: {r.get('count', 0)} 行")
+                    self.logger.info(
+                        f"✅ [oil_recalc] {code}: 返回 {r.get('count', 0)} 行 "
+                        f"({r.get('mode', 'full')}, 落库起点 {r.get('write_from', '全量')})")
                 else:
                     self.logger.warning(f"⚠️ [oil_recalc] {code}: {r}")
+                # 🔴 [2026-12-02 东哥拍板] HRV 两列（季报页生产口径）跟 HSV 同一时机落库：
+                # 一次算、永久读；本机 step13 从 ARM 拉回，雷达直接查库，不再每次现算。
+                # 016 A 口径标记区不再更新（自动化已停），两者口径严格分开。
+                hr = svc.rebuild_oil_hrv_daily(code, recent_days=10)
+                if hr.get("status") == "ok":
+                    self.logger.info(f"✅ [oil_hrv] {code}: {hr.get('message')} "
+                                     f"({hr.get('mode')}, 起点 {hr.get('write_from')})")
+                else:
+                    self.logger.warning(f"⚠️ [oil_hrv] {code}: {hr}")
         except Exception as e:
             self.logger.warning(f"⚠️ [oil_recalc] 异常(不中断流水线): {e}")
 

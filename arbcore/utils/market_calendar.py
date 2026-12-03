@@ -226,12 +226,23 @@ def is_hk_trading_day(d: date = None) -> bool:
     return is_trading_day('XHKG', d)
 
 
+# [2026-12-02 东哥定] 🔴 A 股时段参数【后端唯一出处】—— 所有后端门禁/采样都引用本常量，
+#   改开盘时间只改这里一处（dashboard_snapshot_service / fund_service / holding_service / sampler_service 全走它）。
+#   前端 tradingWindow.ts 与 8001 trading_session_gate.py 分属另两个仓/语言，各有一份同值副本，
+#   改时段时三处必须同步（详见 LOFTrader/docs/207_a §22.5）。
+A_SHARE_SESSION_START_MIN = 9 * 60 + 15   # 555 集合竞价起（原 9:30=570，12-02 提前）
+A_SHARE_SESSION_END_MIN = 15 * 60         # 900 收盘
+
+
 # [AI-2026-08-04] A股可交易时段判断（东哥拍板：套利只在 A 股盘中进行）
 def is_a_share_session(now_dt: datetime = None) -> bool:
-    """判断当前是否处于 A 股可交易时段（北京时间 周一~周五 9:30-15:00，含午休）。
+    """判断当前是否处于 A 股可交易时段（北京时间 周一~周五 9:15-15:00，含午休）。
 
-    口径来源（东哥 2026-08-04 拍板）：套利的前提是能实时买卖 LOF，因此系统只关心
-    北京时间 9:30-15:00。此窗口之外一律视为"估值冻结"，不需要任何实时外部行情。
+    口径来源（东哥 2026-08-04 拍板，2026-12-02 改 9:30→9:15）：套利的前提是能实时买卖 LOF，
+    因此系统只关心北京时间 9:15-15:00。此窗口之外一律视为"估值冻结"，不需要任何实时外部行情。
+    🔴 2026-12-02 东哥定：A 股 9:15 起已有集合竞价（腾讯实时价 9:15 后就有值），
+       主看板实时估值（rt_val/rt_premium）应从 9:15 开始刷新，不能等到 9:30。
+       与 8001 trading_session_gate 的 09:15-15:05 连接窗口、前端 isTradingSession 同口径。
 
     实现要点：
     1. **强制 UTC+8**，与运行机器时区无关。东京 VPS / Oracle ARM 若时区配错，
@@ -245,7 +256,7 @@ def is_a_share_session(now_dt: datetime = None) -> bool:
     if not is_trading_day('A_SHARE', now_dt.date()):
         return False
     t = now_dt.hour * 60 + now_dt.minute
-    return 570 <= t <= 900  # 9:30=570, 15:00=900
+    return A_SHARE_SESSION_START_MIN <= t <= A_SHARE_SESSION_END_MIN
 
 
 # [AI-2026-08-04] 美股/港股盘口展示窗口（东哥拍板）：9:30-16:00 北京时间，周一~周五。

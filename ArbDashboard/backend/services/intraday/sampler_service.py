@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import threading
 import time as _time
 from datetime import datetime
@@ -12,8 +13,17 @@ logger = logging.getLogger(__name__)
 # 与其余基金（DynamicValuationCalculator 篮子 ETF 口径）严格分路，绝不混算。
 OIL_CODES = {'160723', '161129', '501018'}
 
+# [2026-11-29 东哥定] 商品期货基金走主看板商品估值口径（参考=rt_val / 官方=static_val，
+# 161226←AG0、159985←M0），与商品雷达/三线图同源。无 ETF 篮子，不进 ETF 分支。
+COMMODITY_CODES = {'161226', '159985'}
+
+# [2026-11-30 东哥定] 164824 工银印度：本机 IB(clientId=92 type3) 每 5 分钟把真 GIFT Nifty
+# 延迟快照增量推 ARM gift_nifty_quotes，ARM 这里只读最新快照算 HRV 落分钟线。
+# 🔴 绝不用 INDA ETF 代理；GIFT 快照过期 (>90min) 本轮 0 行，宁缺毋假。
+INDIA_CODES = {'164824'}
+
 # CL 现价三档共享取价器（last / bid / ask）：
-# - 2026-12-01 起优先 IB MCL Level1 实时（services.ib_mcl_quote 常驻内存，零网络 IO），
+# - [2026-12-01] IB MCL Level1 实时优先（services.ib_mcl_quote 常驻内存，零网络 IO），
 #   失败回退新浪 hf_CL{contract} 三档（如 "83.660,,83.600,83.620,..."：现价/买一/卖一）；
 #   一次取价同时喂给 premium(last) 与 open/close(bid/ask) 三条曲线，避免重复抓。
 # - 10s TTL 进程内缓存：3 只原油 × 每只 3 档 = 9 次取值/分钟，命中后只需 1 次真实抓取/合约。
@@ -95,14 +105,7 @@ class IntradaySamplerService:
         # 160723 嘉实原油 / 161129 易方达原油 / 501018 南方原油，用于画实时折溢价曲线。
         # 🔴 11-21 修订：B 方案首次改这里时漏掉 161127（只剩 8 只）⇒ 已补回，必须与
         # arm_sync_service.ARM_SYNC_FUNDS / 前端 ARM_SYNC_FUNDS / arb_radar_router.FUNDS 一致（9 只）。
-        # 🔴🔴 [AI-2026-11-29 东哥定] 164824 工银印度**不加入**采样白名单：新浪无 Nifty、IB 免费延迟
-        #    只有 last 无 bid/ask ⇒ 没有真正的 GIFT Nifty 分钟历史。若加入，本采样器会按 DB 篮子
-        #    (INDA + ^INDA-EU/JP/HK 折叠成裸 INDA) 画出 INDA ETF 代理口径的"历史曲线"，
-        #    与当日 GIFT Nifty HRV 季报持仓估值不是一把尺，会误导看盘。
-        #    **宁可缺失、不可兜底**（东哥原则）⇒ 164824 5/10/20 日无历史曲线，保持空白；
-        #    当日 3s tick 仍走 GIFT Nifty HRV 单档。以后 IB 期货行情到位、有真 Nifty 分钟 bid/ask
-        #    再评估接入，禁止用 INDA 代理或其他口径兜底。
-        self.target_codes = {'162411', '164701', '161116', '513350', '159518', '161127'} | OIL_CODES
+        self.target_codes = {'162411', '164701', '161116', '513350', '159518', '161127'} | OIL_CODES | COMMODITY_CODES | INDIA_CODES  # [2026-11-30] +164824 真GIFT HRV分钟线
         self.lof_prices = {}   # [2026-08-21] LOF买卖一价缓存
         self.etf_prices = {}   # [2026-08-21] ETF买卖一价缓存
         # [AI-2026-11-27 汇率护栏] 保存最近一次通过校验的美元中间价。
@@ -128,14 +131,17 @@ class IntradaySamplerService:
             hit = _OIL_CL_CACHE.get(contract)
             if hit and now - hit[0] < _OIL_CL_TTL_S:
                 return hit[1]
-        try:
-            from services.ib_mcl_quote import get_levels as _ib_levels
-            ib = _ib_levels(contract)
-            with _OIL_CL_CACHE_LOCK:
-                _OIL_CL_CACHE[contract] = (_time.monotonic(), ib)
-            return ib
-        except Exception as e:
-            logger.warning(f"[MCL实时] 曲线IB取价不可用({contract})，回退新浪: {str(e)[:100]}")
+        # 🔴 ib_mcl_quote 只在东哥本机有效（IB Gateway 127.0.0.1:4001 不在 ARM/AMD）。
+        #   云机 ARB_DASHBOARD_MODE=1 直接走新浪，避免每次白等 3s 再回退。
+        if os.environ.get("ARB_DASHBOARD_MODE") != "1":
+            try:
+                from services.ib_mcl_quote import get_levels as _ib_levels
+                ib = _ib_levels(contract)
+                with _OIL_CL_CACHE_LOCK:
+                    _OIL_CL_CACHE[contract] = (_time.monotonic(), ib)
+                return ib
+            except Exception as e:
+                logger.warning(f"[MCL实时] 曲线IB取价不可用({contract})，回退新浪: {str(e)[:100]}")
         import re
         import urllib.request
         code = "hf_CL" + contract
@@ -164,6 +170,110 @@ class IntradaySamplerService:
                 if attempt < 2:
                     _time.sleep(0.3 * (attempt + 1))
         raise ValueError(f"新浪 {code} 三档抓取失败(已重试3次): {last_err}")
+
+    def _sample_commodity(self, code: str, lof_price: float, lof_bid: float, lof_ask: float):
+        """[2026-11-29 东哥定] 商品基金分钟采样（161226 白银/159985 豆粕）。
+
+        口径与主看板商品 TAB / 商品雷达 / 三线图同源：
+            参考估值(rt_val) = NAV(T-1) × 期货现价 / 昨结算
+            官方估值(off_val) = NAV(T-1) × VWAP / 昨结算
+        数据源全为本机：NAV 取 unified_fund_history(T-1)，期货现价/VWAP/昨结算取
+        _get_ag0_future_quote / _get_m0_future_quote（与主看板同一函数）。
+        返回七元组 (rt_val, premium, open_prem, close_prem, fut_bid, fut_ask, off_val)；
+        任一关键值缺失 → 返回 None（宁缺毋假，本轮该基金 0 行）。
+        """
+        from services.fund_service import _get_ag0_future_quote, _get_m0_future_quote
+        fut_sym = 'AG0' if code == '161226' else 'M0'
+        try:
+            quote = (_get_ag0_future_quote() if fut_sym == 'AG0'
+                     else _get_m0_future_quote()) or {}
+        except Exception as e:
+            logger.warning(f"[商品采样/{code}] {fut_sym} 盘口取价失败: {e}")
+            return None
+        price = float(quote.get('price') or 0)
+        vwap = float(quote.get('vwap') or 0)
+        settle = float(quote.get('settlement') or 0)
+        fut_bid = float(quote.get('bid') or 0)
+        fut_ask = float(quote.get('ask') or 0)
+        if not (price > 0 and settle > 0):
+            return None
+        # NAV(T-1)：本机库最近一条非空日净值（采样时刻当日净值未公布，用最近已公布日）
+        conn = self.db._get_conn()
+        try:
+            row = conn.execute(
+                "SELECT nav FROM unified_fund_history "
+                "WHERE fund_code=? AND nav IS NOT NULL AND nav>0 AND date<=? "
+                "ORDER BY date DESC LIMIT 1",
+                (code, datetime.now().strftime('%Y-%m-%d'))).fetchone()
+            # 🔴 [与主看板同源] 期货当日官方收盘/结算优先取 futures_daily（当日结算直采，
+            # 16:36 后落库）；未落库时才用 quote 实时价。绝不静默用隔夜缓存价顶替
+            # ——否则 11-27 算出 1.0894 而主看板 1.1796 两条线打架。
+            today = datetime.now().strftime('%Y-%m-%d')
+            fr = conn.execute(
+                "SELECT close_price, settle_price FROM futures_daily "
+                "WHERE symbol=? AND date=? AND close_price>0 AND settle_price>0",
+                (fut_sym, today)).fetchone()
+        finally:
+            conn.close()
+        nav = float(row[0]) if row and row[0] else 0
+        if nav <= 0:
+            return None
+        # 当日官方价已落库 → 覆盖 quote 的价/结算（与主看板盘后口径一致）
+        if fr:
+            price = float(fr[0]); settle = float(fr[1])
+            # 盘后官方估值用当日结算价，VWAP 让位（主看板 static_val=结算价）
+            vwap = float(fr[1])
+        ref_val = nav * price / settle
+        # 官方估值：盘中用 VWAP（动态结算均价）；VWAP 缺失则回退期货现价（绝不静默造数）
+        off_val = nav * (vwap if vwap > 0 else price) / settle
+        premium = (lof_price / ref_val - 1) * 100 if lof_price > 0 else None
+        # 开/平溢价用期货盘口现档（与主看板 safe/peg 同源），缺档则留空
+        safe_val = nav * fut_bid / settle if fut_bid > 0 else 0
+        peg_val = nav * fut_ask / settle if fut_ask > 0 else 0
+        open_prem = (lof_bid / safe_val - 1) * 100 if lof_bid > 0 and safe_val > 0 else None
+        close_prem = (lof_ask / peg_val - 1) * 100 if lof_ask > 0 and peg_val > 0 else None
+        return (ref_val, premium, open_prem, close_prem, fut_bid, fut_ask, off_val)
+
+    def _sample_india(self, code: str, lof_price: float, lof_bid: float, lof_ask: float):
+        """[2026-11-30 东哥定] 164824 工银印度分钟采样（真 GIFT Nifty HRV，单档）。
+
+        与本机 /api/fund/164824/holding-realtime 完全同口径：
+            HRV = T−1 持仓静态估值 holding_static_val × (1 + GIFT 当日涨跌%)
+        GIFT 源 = 本机 IB clientId=92 type3 每 5 分钟推来的 ib_delayed_rt3 快照（约 10~20 分钟延迟）。
+        🔴 无 ETF bid/ask 分母、无 β、无 INDA 代理：open/close 只用 LOF 买一/卖一 ÷ 同一个 HRV。
+        快照过期 (>90min) 或静态估值缺失 → 返回 None（本轮该基金 0 行）。
+        返回七元组，与 _sample_commodity 对齐共用下方 INSERT。
+        """
+        conn = self.db._get_conn()
+        try:
+            base = conn.execute(
+                "SELECT date, holding_static_val FROM unified_fund_history "
+                "WHERE fund_code=? AND holding_static_val IS NOT NULL AND holding_static_val>0 "
+                "AND date<? ORDER BY date DESC LIMIT 1",
+                (code, datetime.now().strftime('%Y-%m-%d'))).fetchone()
+            gift = conn.execute(
+                "SELECT quote_ts_bj, price, change_pct FROM gift_nifty_quotes "
+                "WHERE source='ib_delayed_rt3' ORDER BY quote_ts_bj DESC LIMIT 1").fetchone()
+        finally:
+            conn.close()
+        if not base or not gift or gift[2] is None:
+            return None
+        try:
+            ts = datetime.strptime(str(gift[0]), '%Y-%m-%d %H:%M:%S')
+        except (TypeError, ValueError):
+            return None
+        lag_min = (datetime.now() - ts).total_seconds() / 60.0
+        if lag_min < -5 or lag_min > 90:
+            logger.warning(f"[印度采样/{code}] GIFT 快照过期 {lag_min:.1f} 分钟，本轮 0 行")
+            return None
+        hsv = float(base[1])
+        hrv = hsv * (1.0 + float(gift[2]) / 100.0)
+        if not (hsv > 0 and hrv > 0):
+            return None
+        premium = (lof_price / hrv - 1) * 100 if lof_price > 0 else None
+        open_prem = (lof_bid / hrv - 1) * 100 if lof_bid > 0 else None
+        close_prem = (lof_ask / hrv - 1) * 100 if lof_ask > 0 else None
+        return (hrv, premium, open_prem, close_prem, None, None, None)
 
     def _sample_oil(self, code: str, lof_price: float, lof_bid: float, lof_ask: float):
         """[AI-2026-11-21 东哥拍板 B] 原油基金 hrv 链路估值，返回 (rt_val, premium, open, close, bid, ask)。
@@ -271,16 +381,21 @@ class IntradaySamplerService:
         logger.info("⏹️ 分时采样服务已停止")
 
     def is_market_open(self):
-        """判断是否为 A 股交易时间 (9:30-11:30, 13:00-15:00)，并排除法定节假日"""
-        now = datetime.now()
-        # 排除周末与法定节假日（补班日已在内判定为交易日）
-        if not is_trading_day(now):
-            return False
+        """[2026-12-02 东哥定·统一门禁] 直接委托 arbcore 权威 is_a_share_session()。
+        原本地硬编码 '09:30' 两段式 + 本地节假日表 _CN_HOLIDAYS_2026 已不用（保留仅供历史参考），
+        避免多处重复定义时段/假日，改开盘时间只需改 arbcore.market_calendar 一个常量。
+        新口径：9:15-15:00 连续含午休，交易日判定同源。"""
+        try:
+            from arbcore.utils.market_calendar import is_a_share_session
+            return bool(is_a_share_session())
+        except Exception:
+            # 降级：拿不到权威时段判定时用本地原逻辑（周末/假日仍挡）
+            now = datetime.now()
+            if not is_trading_day(now):
+                return False
+            current_time = now.strftime('%H:%M')
+            return '09:15' <= current_time <= '15:00'  # [2026-12-02] 9:30→9:15
 
-        current_time = now.strftime('%H:%M')
-        if '09:30' <= current_time <= '11:30' or '13:00' <= current_time <= '15:00':
-            return True
-        return False
 
     async def _sampling_loop(self):
         while self.running:
@@ -501,7 +616,18 @@ class IntradaySamplerService:
 
                     # [AI-2026-11-21 东哥拍板 B] 原油三基金走 hrv(CL) 专用链路；其余走 ETF 篮子口径。
                     # 两路产出统一六元组 (rt_val, premium, open, close, etf_bid, etf_ask) 共用下方 INSERT。
-                    if code in OIL_CODES:
+                    off_val = None
+                    if code in COMMODITY_CODES:
+                        cm = self._sample_commodity(code, price, lof_bid, lof_ask)
+                        if cm is None:
+                            continue
+                        rt_val, premium, open_premium, close_premium, etf_bid, etf_ask, off_val = cm
+                    elif code in INDIA_CODES:
+                        india = self._sample_india(code, price, lof_bid, lof_ask)
+                        if india is None:
+                            continue
+                        rt_val, premium, open_premium, close_premium, etf_bid, etf_ask, off_val = india
+                    elif code in OIL_CODES:
                         oil = self._sample_oil(code, price, lof_bid, lof_ask)
                         if oil is None:
                             continue
@@ -554,11 +680,11 @@ class IntradaySamplerService:
                     cursor.execute("""
                         INSERT INTO fund_intraday_quotes
                         (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
-                         lof_bid1, lof_ask1, etf_bid1, etf_ask1)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (code, date_str, time_str, price, rt_val, premium,
                           open_premium, close_premium,
-                          lof_bid, lof_ask, etf_bid, etf_ask))
+                          lof_bid, lof_ask, etf_bid, etf_ask, off_val))
                     written += 1
                 conn.commit()
                 # [A-守卫] 整轮写库守卫：有基金要采却 0 行 → 取价/估值全断，盲窗！

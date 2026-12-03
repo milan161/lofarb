@@ -56,14 +56,22 @@ export function getFundHoldingValuation(code: string, period: string) {
   return client.get(`/api/fund/${code}/holding-valuation`, { params: { period } })
 }
 
-/** 季报持仓分析：持仓静态估值核心列（读本地缓存 holding_static_val，B方案） */
+/** 季报持仓分析：持仓静态估值核心列（读本地缓存 holding_static_val，B方案）
+ *  [2026-12-02 东哥需求] 加 no-cache + 时间戳：此前浏览器缓存旧 GET 响应，
+ *  后端补了 hrv_bz 字段后页面仍显示空，必须硬刷新才出 ⇒ 根治缓存。 */
 export function getFundHoldingRecalc(code: string, period: string = '2026H1', start: string = '2026-07-01') {
-  return client.get(`/api/fund/${code}/holding-recalc`, { params: { period, start } })
+  return client.get(`/api/fund/${code}/holding-recalc`, {
+    params: { period, start, _: Date.now() },
+    headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache', Expires: '0' },
+  })
 }
 
 /** 季报持仓分析：持仓静态估值全量诊断（etf_prices/fill_warning/note，按需从 ARM 取） */
 export function getFundHoldingRecalcDetail(code: string, period: string = '2026H1', start: string = '2026-07-01') {
-  return client.get(`/api/fund/${code}/holding-recalc-detail`, { params: { period, start } })
+  return client.get(`/api/fund/${code}/holding-recalc-detail`, {
+    params: { period, start, _: Date.now() },
+    headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache', Expires: '0' },
+  })
 }
 
 /** B方案：手动触发 本地←ARM 拉取原油三基金 holding_static_val */
