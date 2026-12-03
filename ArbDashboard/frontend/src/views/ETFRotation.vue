@@ -360,7 +360,7 @@ const tableColumns: DataTableColumn[] = [
   { title: '建议数量', key: 'code', width: 100,
     render: (row: any) => {
       const qty = calculateQty(row.code)
-      return h('span', { class: 'mono', style: { color: '#2563eb', fontWeight: 'bold' } }, qty > 0 ? String(qty) : '等待中')
+      return h('span', { class: 'mono', style: { color: '#2f6f8f', fontWeight: 'bold' } }, qty > 0 ? String(qty) : '等待中')
     }
   },
   { title: '操作', key: 'action', width: 110,
@@ -396,47 +396,47 @@ onUnmounted(() => {
 <style scoped>
 .etf-rotation { padding: 0; }
 
-.fx-card { background: #f0f9ff; border: 1px solid #bae6fd !important; }
+.fx-card { background: #f2f4f0; border: 1px solid #cbd8dc !important; }
 .fx-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
 .fx-item { display: flex; align-items: center; gap: 8px; }
-.fx-label { font-size: 12px; color: #0369a1; font-weight: 600; }
-.fx-value { font-size: 20px; font-weight: 800; color: #1e293b; /* [AI-2026-10-12 重做 字体统一token] Consolas/monospace 旧栈 → var(--co-font-mono) */ font-family: var(--co-font-mono); }
-.fx-time { font-size: 11px; color: #94a3b8; }
+.fx-label { font-size: 12px; color: #24596f; font-weight: 600; }
+.fx-value { font-size: 20px; font-weight: 800; color: #1f3b2a; /* [AI-2026-10-12 重做 字体统一token] Consolas/monospace 旧栈 → var(--co-font-mono) */ font-family: var(--co-font-mono); }
+.fx-time { font-size: 11px; color: #8f9d90; }
 
 .main-card { border-radius: 8px; }
 
 .target-panel {
-  background: #fff5f5; border: 2px solid #fecaca; border-radius: 8px;
+  background: #fcf7ea; border: 2px solid #e8d5a8; border-radius: 8px;
   margin: 12px; padding: 16px; min-height: 60px;
   display: flex; align-items: center; justify-content: center;
   transition: all 0.3s;
 }
 .target-panel.has-target { justify-content: space-between; }
-.target-empty { color: #94a3b8; font-size: 13px; }
+.target-empty { color: #8f9d90; font-size: 13px; }
 .target-content { display: flex; align-items: center; gap: 24px; width: 100%; justify-content: space-between; }
 .target-info { display: flex; align-items: center; gap: 24px; }
 .target-badge { text-align: center; }
 .target-name { font-size: 16px; font-weight: bold; color: #dc2626; }
-.target-code { font-size: 12px; color: #64748b; }
+.target-code { font-size: 12px; color: #6b7d70; }
 .target-stats { display: flex; gap: 24px; }
 .ts-item { text-align: center; }
-.ts-label { font-size: 11px; color: #94a3b8; display: block; }
+.ts-label { font-size: 11px; color: #8f9d90; display: block; }
 .ts-value { font-size: 16px; font-weight: bold; }
-.ts-value.primary { color: #2563eb; }
+.ts-value.primary { color: #2f6f8f; }
 .ts-value.up { color: #dc2626; }
 .ts-value.down { color: #16a34a; }
 
 .tab-bar {
-  display: flex; background: #f8fafc; border-bottom: 1px solid #e2e8f0;
+  display: flex; background: #f9f5ec; border-bottom: 1px solid #e2dac7;
   padding: 0 12px; gap: 0;
 }
 .tab-btn {
   padding: 10px 20px; border: none; background: none;
-  font-size: 13px; font-weight: 600; color: #64748b;
+  font-size: 13px; font-weight: 600; color: #6b7d70;
   cursor: pointer; transition: 0.2s; border-bottom: 2px solid transparent;
 }
-.tab-btn:hover { color: #2563eb; background: #f1f5f9; }
-.tab-btn.active { color: #2563eb; border-bottom-color: #2563eb; background: #fff; }
+.tab-btn:hover { color: #2f6f8f; background: #f3eddf; }
+.tab-btn.active { color: #2f6f8f; border-bottom-color: #2f6f8f; background: #fbf8f1; }
 
 .tab-content { padding: 0; }
 
@@ -444,17 +444,17 @@ onUnmounted(() => {
 .rotation-table :deep(td.mono) { font-family: var(--co-font-mono); font-weight: 600; font-size: 13px; }
 
 .history-toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; }
-.history-loading, .history-empty { text-align: center; padding: 40px; color: #94a3b8; }
+.history-loading, .history-empty { text-align: center; padding: 40px; color: #8f9d90; }
 .history-table-wrap { max-height: 500px; overflow-y: auto; }
 .history-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .history-table th {
-  /* [AI-2026-10-12 重做 表头统一蓝底/文字] 背景 #f8fafc→#edf3fb、文字 #64748b→#33629c（padding 10px 12px 与 sticky 不变） */
-  background: #edf3fb; padding: 10px 12px; text-align: center;
-  color: #33629c; border-bottom: 2px solid #e2e8f0; font-weight: 600;
+  /* [AI-2026-10-12 重做 表头统一蓝底/文字] 背景 #f9f5ec→#ece5d4、文字 #6b7d70→#2f5d7a（padding 10px 12px 与 sticky 不变） */
+  background: #ece5d4; padding: 10px 12px; text-align: center;
+  color: #2f5d7a; border-bottom: 2px solid #e2dac7; font-weight: 600;
   position: sticky; top: 0; z-index: 10;
 }
-.history-table td { padding: 10px 12px; text-align: center; border-bottom: 1px solid #e2e8f0; }
-.history-table tr:hover td { background: #f0f7ff; }
+.history-table td { padding: 10px 12px; text-align: center; border-bottom: 1px solid #e2dac7; }
+.history-table tr:hover td { background: #f0e9d8; }
 .history-table .date-cell { background: #fef3c7; font-weight: bold; vertical-align: top; padding-top: 14px; }
 
 /* [AI-2026-10-12 重做 字体统一token] Consolas/monospace 旧栈 → var(--co-font-mono) */

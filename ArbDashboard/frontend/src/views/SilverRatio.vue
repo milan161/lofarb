@@ -11,13 +11,13 @@
         </div>
       </template>
 
-      <p style="font-size: 12px; color: #64748b; margin: 0 0 12px 0;">
+      <p style="font-size: 12px; color: #6b7d70; margin: 0 0 12px 0;">
         比价公式: (AG_settle ÷ 1000 × 31.1035 ÷ USDCNY) ÷ SI_close &nbsp;|&nbsp;
         31.1035 = 金衡盎司/克转换系数 &nbsp;|&nbsp;
         汇率：在岸价 (USDCNY)，同步 Woody 算法
       </p>
 
-      <div v-if="silverRatioLoading" style="text-align: center; padding: 40px; color: #999;">
+      <div v-if="silverRatioLoading" style="text-align: center; padding: 40px; color: #8f9d90;">
         <n-spin size="small" />
         <span style="margin-left: 8px;">加载中...</span>
       </div>
@@ -31,23 +31,23 @@
         <!-- 数据表格 -->
         <div style="overflow-x: auto; max-height: 400px; overflow-y: auto;">
           <n-empty v-if="silverRatioData.length === 0" description="暂无比价数据" />
-          <!-- [AI-2026-10-12 重做 表头统一蓝底/字体token] 表头行背景 #f8fafc→#edf3fb、表头文字→#33629c（tr 上设 color 继承给全部 th）；内联裸 monospace 字体 → var(--co-font-mono)；padding 6px 8px 不变 -->
+          <!-- [AI-2026-10-12 重做 表头统一蓝底/字体token] 表头行背景 #f9f5ec→#ece5d4、表头文字→#2f5d7a（tr 上设 color 继承给全部 th）；内联裸 monospace 字体 → var(--co-font-mono)；padding 6px 8px 不变 -->
           <!-- [AI-2026-10-12 重做] 旧 dist 形态：tr 去掉 color 继承，7 个 th 各自内联表头蓝（「比价」列保留 color+bold） -->
           <table v-else style="width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--co-font-mono);">
             <thead>
-              <tr style="background: #edf3fb; border-bottom: 2px solid #e2e8f0; position: sticky; top: 0; z-index: 1;">
-                <th style="padding: 6px 8px; text-align: left; color: #33629c;">日期</th>
-                <th style="padding: 6px 8px; text-align: right; color: #33629c;">AG收盘(¥/kg)</th>
-                <th style="padding: 6px 8px; text-align: right; color: #33629c;">成交量(手)</th>
-                <th style="padding: 6px 8px; text-align: right; color: #33629c;">AG结算(¥/kg)</th>
-                <th style="padding: 6px 8px; text-align: right; color: #33629c;">SI($/oz)</th>
-                <th style="padding: 6px 8px; text-align: right; color: #33629c;">USDCNY(在岸)</th>
-                <th style="padding: 6px 8px; text-align: right; color: #33629c; font-weight: bold;">比价</th>
+              <tr style="background: #ece5d4; border-bottom: 2px solid #e2dac7; position: sticky; top: 0; z-index: 1;">
+                <th style="padding: 6px 8px; text-align: left; color: #2f5d7a;">日期</th>
+                <th style="padding: 6px 8px; text-align: right; color: #2f5d7a;">AG收盘(¥/kg)</th>
+                <th style="padding: 6px 8px; text-align: right; color: #2f5d7a;">成交量(手)</th>
+                <th style="padding: 6px 8px; text-align: right; color: #2f5d7a;">AG结算(¥/kg)</th>
+                <th style="padding: 6px 8px; text-align: right; color: #2f5d7a;">SI($/oz)</th>
+                <th style="padding: 6px 8px; text-align: right; color: #2f5d7a;">USDCNY(在岸)</th>
+                <th style="padding: 6px 8px; text-align: right; color: #2f5d7a; font-weight: bold;">比价</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="(row, idx) in silverRatioData" :key="idx"
-                  :style="{ background: row.ratio ? '#fffbeb' : '#f9fafb', borderBottom: '1px solid #f1f5f9' }">
+                  :style="{ background: row.ratio ? '#fffbeb' : '#f9f5ec', borderBottom: '1px solid #f3eddf' }">
                 <td style="padding: 4px 8px;">{{ row.date ? row.date.substring(5) : '-' }}</td>
                 <td style="padding: 4px 8px; text-align: right;">{{ row.ag_close != null ? row.ag_close.toFixed(2) : '-' }}</td>
                 <td style="padding: 4px 8px; text-align: right;">{{ row.ag_volume != null ? row.ag_volume.toLocaleString() : '-' }}</td>
@@ -105,7 +105,7 @@ const chartOption = computed(() => ({
   tooltip: {
     trigger: 'axis',
     backgroundColor: 'rgba(255,255,255,0.95)',
-    borderColor: '#e2e8f0',
+    borderColor: '#e2dac7',
     textStyle: { fontSize: 12 },
     formatter: (params: any[]) => {
       if (!params || params.length === 0) return ''
@@ -137,7 +137,7 @@ const chartOption = computed(() => ({
       name: '比价',
       nameTextStyle: { fontSize: 10 },
       axisLabel: { fontSize: 10 },
-      splitLine: { lineStyle: { type: 'dashed', color: '#e2e8f0' } }
+      splitLine: { lineStyle: { type: 'dashed', color: '#e2dac7' } }
     },
     {
       type: 'value',
@@ -173,8 +173,8 @@ const chartOption = computed(() => ({
       data: chartData.value.siPrices,
       smooth: true,
       symbol: 'none',
-      lineStyle: { width: 1, color: '#3b82f6', type: 'dashed' },
-      itemStyle: { color: '#3b82f6' }
+      lineStyle: { width: 1, color: '#3d7f9e', type: 'dashed' },
+      itemStyle: { color: '#3d7f9e' }
     },
     {
       name: 'AG(¥/kg)',

@@ -146,15 +146,15 @@
             <n-tag type="warning" size="small" round>风险: {{ cashFundInfo.riskLevel }}</n-tag>
           </div>
           <n-divider vertical style="margin: 0" />
-          <div style="font-size: 13px; color: #374151">
+          <div style="font-size: 13px; color: #33503f">
             <strong>赎回门槛:</strong> {{ cashFundInfo.redemptionMin }}
           </div>
           <n-divider vertical style="margin: 0" />
-          <div style="font-size: 13px; color: #374151">
+          <div style="font-size: 13px; color: #33503f">
             <strong>到账:</strong> {{ cashFundInfo.redemptionDays }}
           </div>
           <n-divider vertical style="margin: 0" />
-          <div style="font-size: 13px; color: #374151">
+          <div style="font-size: 13px; color: #33503f">
             <strong>节假日:</strong> {{ cashFundInfo.holidayRule }}
           </div>
         </div>
@@ -162,7 +162,7 @@
 
       <!-- 估值计算器面板 -->
       <div
-        style="background: linear-gradient(135deg, var(--co-surface-2) 0%, var(--co-border) 100%); padding: 12px 16px; border-radius: 8px; border: 1px solid #93c5fd; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05)"
+        style="background: linear-gradient(135deg, var(--co-surface-2) 0%, var(--co-border) 100%); padding: 12px 16px; border-radius: 8px; border: 1px solid #a8c6d1; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05)"
       >
         <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
           <div style="flex: 1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
@@ -240,7 +240,7 @@
       <!-- 511520 BP手动输入面板 -->
       <div
         v-if="fundCode === '511520'"
-        style="background: linear-gradient(135deg, var(--co-surface-2) 0%, var(--co-border) 100%); padding: 10px 16px; border-radius: 8px; border: 1px solid #7dd3fc"
+        style="background: linear-gradient(135deg, var(--co-surface-2) 0%, var(--co-border) 100%); padding: 10px 16px; border-radius: 8px; border: 1px solid #a8c6d1"
       >
         <div style="font-size: 13px; color: var(--co-accent-text); font-weight: bold; margin-bottom: 6px">Choice BP手动输入</div>
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">

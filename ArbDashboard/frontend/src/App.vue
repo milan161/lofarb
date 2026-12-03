@@ -30,7 +30,7 @@ import {
 import type { GlobalThemeOverrides } from 'naive-ui'
 
 // 获取持久化的主题色，默认蓝色
-const savedColor = localStorage.getItem('theme_color') || '#3B82F6'
+const savedColor = localStorage.getItem('theme_color') || '#2f6f8f'
 const primaryColor = ref(savedColor)
 
 // 计算浅色背景（用于选中态）
@@ -41,38 +41,42 @@ const getLightColor = (hex: string) => {
 const themeOverrides = computed<GlobalThemeOverrides>(() => ({
   common: {
     primaryColor: primaryColor.value,
-    primaryColorHover: '#4f8ef7',
-    primaryColorPressed: '#1d4ed8',
+    primaryColorHover: '#3d7f9e',
+    primaryColorPressed: '#24596f',
     primaryColorSuppl: primaryColor.value,
-    bodyColor: '#f7f8fa',
-    cardColor: '#ffffff',
-    tableColor: '#ffffff',
-    textColorBase: '#1f2328',
-    borderColor: '#ebedf0',
+    bodyColor: '#f5f0e6',
+    cardColor: '#fbf8f1',
+    tableColor: '#fbf8f1',
+    textColorBase: '#14301f',
+    borderColor: '#d9d0bd',
     // [AI-2026-10-12 重做 统一字体/表头] Naive UI 全局字体接入双字体栈：fontFamily 写与 --co-font-sans 完全一致的
     // 字面栈（Naive 把主题值注入内联 CSS 变量，嵌套 var() 风险高，故不写 var()）；fontSize 统一 13px。
     fontFamily: 'v-sans, "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", system-ui, -apple-system, "Segoe UI", Arial, sans-serif',
-    fontSize: '13px'
+    fontSize: '13px',
+    successColor: '#2e9e5b',
+    errorColor: '#b4402f',
+    warningColor: '#c9791f',
+    infoColor: '#2f6f8f'
   },
   DataTable: {
     thFontWeight: '700',
-    // [AI-2026-10-12 重做 统一字体/表头] 表头三色统一到参照表 RtHoldingTable 口径：底 #edf3fb / 字 #33629c / 悬停 #e2edf9，
+    // [AI-2026-10-12 重做 统一字体/表头] 表头三色统一到参照表 RtHoldingTable 口径：底 #ece5d4 / 字 #2f5d7a / 悬停 #e2edf9，
     // 其余键（td 色、border、fontWeight）保持原样不动。
-    thColor: '#edf3fb',
-    thColorHover: '#e2edf9',
-    tdColor: '#ffffff',
-    tdColorHover: '#f6f7f9',
-    tdColorStriped: '#fbfcfd',
-    tdColorHoverStriped: '#f6f7f9',
-    borderColor: '#ebedf0',
-    thTextColor: '#33629c',
-    tdTextColor: '#1f2328'
+    thColor: '#ece5d4',
+    thColorHover: '#e2dac7',
+    tdColor: '#fbf8f1',
+    tdColorHover: '#f0e9d8',
+    tdColorStriped: '#f7f3e9',
+    tdColorHoverStriped: '#f0e9d8',
+    borderColor: '#e2dac7',
+    thTextColor: '#2f5d7a',
+    tdTextColor: '#14301f'
   },
   // [AI-2026-10-12 重做 统一字体/表头] 新增 Table 主题表头色：覆盖 <n-table>（如 HoldingAnalysis 5 处），
-  // 当前回退 naive 默认 #fafafc，此处全局统一为 #edf3fb/#33629c。
+  // 当前回退 naive 默认 #fafafc，此处全局统一为 #ece5d4/#2f5d7a。
   Table: {
-    thColor: '#edf3fb',
-    thTextColor: '#33629c'
+    thColor: '#ece5d4',
+    thTextColor: '#2f5d7a'
   },
   Card: {
     borderRadius: '8px'
@@ -91,33 +95,33 @@ provide('themeColor', primaryColor)
 <style>
 :root {
   /* 初始变量 */
-  --primary-color: #2563eb;
-  --primary-light: #eff6ff;
-  --bg-color: #f7f8fa;
-  --text-main: #1f2937;
-  --text-muted: #64748b;
+  --primary-color: #2f6f8f;
+  --primary-light: #e6eef0;
+  --bg-color: #f5f0e6;
+  --text-main: #14301f;
+  --text-muted: #6b7d70;
 
   /* === LOFarb 统一设计系统 · Codex 淡雅风 (2026-10-07) ===
      实时估值页(ValuationCalculator) + 静态历史弹窗(Dashboard) 统一引用以下 token，
      取代散落的硬编码强色。低饱和、克制、靠边框与留白分隔，不靠高饱和色块。 */
-  --co-bg: #f7f8fa;            /* 页面底：中性微冷灰白 */
-  --co-surface: #ffffff;       /* 卡片/面板底 */
-  --co-surface-2: #f6f7f9;     /* 次级底（信息条/卡内分区） */
-  --co-border: #ebedf0;        /* 主边框/分隔线 */
-  --co-border-soft: #f1f2f4;   /* 表内细线 */
-  --co-text: #1f2328;          /* 主文 */
-  --co-text-2: #5b6470;        /* 次文 */
-  --co-text-3: #8a929e;       /* 弱文/标签 */
-  --co-accent: #5b8fc9;        /* 主强调（淡雅蓝：估值/溢价强调，非涨跌语义不用绿） */
-  --co-accent-soft: #edf3fb;   /* 强调底色 */
-  --co-accent-text: #33629c;   /* 强调文字（深一档） */
-  --co-up: #d64045;            /* 涨红（柔和） */
+  --co-bg: #f5f0e6;            /* 页面底：暖米（视觉移植自 crypto-arb） */
+  --co-surface: #fbf8f1;       /* 卡片/面板底 */
+  --co-surface-2: #f3eddf;     /* 次级底（信息条/卡内分区） */
+  --co-border: #d9d0bd;        /* 主边框/分隔线 */
+  --co-border-soft: #e2dac7;   /* 表内细线 */
+  --co-text: #14301f;          /* 主文 */
+  --co-text-2: #2f4a3a;        /* 次文 */
+  --co-text-3: #6b7d70;       /* 弱文/标签 */
+  --co-accent: #2f6f8f;        /* 主强调（墨青：暖纸上的「纸墨」气质，仍刻意避开涨跌语义色） */
+  --co-accent-soft: #e6eef0;   /* 强调底色 */
+  --co-accent-text: #2f5d7a;   /* 强调文字（深一档） */
+  --co-up: #b4402f;            /* 涨红（柔和） */
   --co-down: #2e9e5b;          /* 跌绿（柔和） */
-  --co-neutral: #8a929e;       /* 中性（0/无数据） */
-  --co-up-soft: #fbeaeb;       /* 涨红·淡底（按钮/提示） */
+  --co-neutral: #6b7d70;       /* 中性（0/无数据） */
+  --co-up-soft: #f7e7e2;       /* 涨红·淡底（按钮/提示） */
   --co-down-soft: #e9f5ed;     /* 跌绿·淡底 */
   --co-warn: #a9790f;          /* 警示琥珀（低饱和） */
-  --co-warn-soft: #faf4e6;     /* 警示淡底 */
+  --co-warn-soft: #faf3e2;     /* 警示淡底 */
   /* [AI-2026-10-09 东哥拍板] 删除 --co-rt-bg/head、--co-static-bg/head、--co-si-bg/head：
      三组「估值列整列底色」的 CSS 已随之从 Dashboard.vue 移除（残留意图见该文件注释），
      六个变量引用归零 ⇒ 一并删掉，避免留下没人用的调色板。 */

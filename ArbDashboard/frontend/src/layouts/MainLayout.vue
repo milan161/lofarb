@@ -9,7 +9,7 @@
       show-trigger
       @collapse="collapsed = true"
       @expand="collapsed = false"
-      style="background-color: #ffffff; display: flex; flex-direction: column;"
+      style="background-color: #fbf8f1; display: flex; flex-direction: column;"
     >
       <div class="logo">
         <n-avatar 
@@ -23,7 +23,10 @@
         <span v-if="!collapsed" class="logo-text">ArbTest</span>
       </div>
       
-      <div style="flex-grow: 1; overflow-y: auto;">
+      <!-- [2026-12-03 东哥定] 原 flex-grow:1 从未生效：naive 把侧栏内容包在
+           .n-layout-sider-scroll-container（display:block）里，sider 上的 flex 传不下去。
+           改为自然高度 + 允许收缩，把「撑满剩余空间」的活儿交给下方 .sidebar-footer--grow。 -->
+      <div style="flex: 0 1 auto; min-height: 0; overflow-y: auto;">
         <n-menu
           v-model:value="activeKey"
           :collapsed="collapsed"
@@ -35,7 +38,7 @@
         />
       </div>
 
-      <div class="sidebar-footer">
+      <div class="sidebar-footer" :class="{ 'sidebar-footer--grow': !collapsed }">
       <!-- [2026-11-24 东哥定] 只保留 IB / 富途 两个真行情源按键。
            通达信/银河QMT/国金QMT 三个按钮已删：
              - 银河QMT：连老 8888 Socket（早断）、不供行情，纯废按钮，点必报错；
@@ -239,17 +242,36 @@ const menuOptions = [
 
 <style scoped>
 .logo { height: 46px; display: flex; align-items: center; padding: 0 14px; gap: 10px; }
-.logo-text { font-size: 18px; font-weight: 800; background: linear-gradient(120deg, #1d4ed8, #0891b2); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-.sidebar-footer { padding: 6px; border-top: 1px solid var(--co-border); background: var(--co-surface-2); }
+.logo-text { font-size: 18px; font-weight: 800; background: linear-gradient(120deg, #24596f, #16786a); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+/* [2026-12-03 东哥定] 侧栏纵向铺满 —— naive 的 scroll-container 默认 display:block，
+   导致 sider 上的 display:flex 形同虚设，内容总高 ~398px、视口 1000px，下方 600px 全浪费。
+   这里把 scroll-container 变成 flex 列，并让 footer（含运行日志）吃掉剩余高度。 */
+:deep(.n-layout-sider-scroll-container) {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.sidebar-footer {
+  padding: 6px;
+  border-top: 1px solid var(--co-border);
+  background: var(--co-surface-2);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+/* 折叠态日志不渲染（v-if="!collapsed"），此时 footer 若仍 flex:1 会变成一大块空底色 */
+.sidebar-footer--grow { flex: 1 1 auto; }
 /* [AI-2026-10-06 东哥需求] 5个券商按键压缩：小字号+紧padding，省宽度给主看板 */
 .sidebar-footer :deep(.n-tag) { font-size: 10px; padding: 0 3px; height: 22px; }
 .sidebar-footer :deep(.n-tag .n-base-slot) { margin-right: 1px; }
-/* [AI-2026-10-06 二轮] 侧栏系统日志（原主看板顶部日志卡移此）：紧凑纵向滚动列表 */
+/* [AI-2026-10-06 二轮] 侧栏系统日志（原主看板顶部日志卡移此）：紧凑纵向滚动列表
+   [2026-12-03 东哥定] 去掉 max-height:180px，改为 flex 撑满 footer 剩余高度，行数随窗口走 */
 .side-log {
   margin-top: 8px;
   padding: 6px 4px 2px;
   border-top: 1px dashed var(--co-border-soft);
-  max-height: 180px;
+  flex: 1 1 auto;
+  min-height: 120px;
   overflow-y: auto;
 }
 .side-log-item {

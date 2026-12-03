@@ -7,15 +7,15 @@
           <div style="display: flex; flex-direction: column; gap: 2px; padding: 2px 0;">
             <div style="display: flex; align-items: baseline; gap: 12px; white-space: nowrap;">
               <span style="font-weight: 600; font-size: 14px;">{{ currentDate }} <span class="time">{{ currentTime }}</span></span>
-              <span style="color: #64748b; font-size: 12px;">USD/CNY</span>
+              <span style="color: #6b7d70; font-size: 12px;">USD/CNY</span>
               <span style="font-weight: bold; font-size: 13px;">{{ rates.usd_cny_mid || '-' }}</span>
               <span :class="['rate-change', rates.usd_change >= 0 ? 'up' : 'down']" style="font-size: 11px;">{{ formatChange(rates.usd_change) }}</span>
             </div>
             <div style="display: flex; align-items: baseline; gap: 12px; white-space: nowrap; font-size: 12px;">
-              <span style="color: #64748b; width: 86px; display: inline-block;">HKD/CNY</span>
+              <span style="color: #6b7d70; width: 86px; display: inline-block;">HKD/CNY</span>
               <span style="font-weight: bold; margin-right: 2px;">{{ rates.hkd_cny_mid || '-' }}</span>
               <span :class="['rate-change', rates.hkd_change >= 0 ? 'up' : 'down']" style="font-size: 11px; margin-right: 8px;">{{ formatChange(rates.hkd_change) }}</span>
-              <span style="color: #64748b;">JPY/CNY</span>
+              <span style="color: #6b7d70;">JPY/CNY</span>
               <span style="font-weight: bold; margin-right: 2px;">{{ rates.jpy_cny_mid || '-' }}</span>
               <span :class="['rate-change', rates.jpy_change >= 0 ? 'up' : 'down']" style="font-size: 11px;">{{ formatChange(rates.jpy_change) }}</span>
             </div>
@@ -315,7 +315,7 @@ const allColumns: DataTableColumns<any> = [
     render(row: any) {
       const isSelected = watchlist.value.includes(row.fund_code)
       return h(NIcon, {
-        size: 16, color: isSelected ? '#f1c40f' : '#ddd', style: 'cursor: pointer;',
+        size: 16, color: isSelected ? '#f1c40f' : '#d9d0bd', style: 'cursor: pointer;',
         onClick: (e: MouseEvent) => { e.stopPropagation(); toggleWatchlist(row.fund_code) }
       }, { default: () => isSelected ? h(Star) : h(StarOff) })
     }
@@ -442,13 +442,14 @@ const allColumns: DataTableColumns<any> = [
     render(row: any) { return h('span', { class: 'num-cell muted' }, formatVolume(row.volume)) }
   },
   {
-    // [AI-2026-10-12 重做 份额居中+压宽] 宽度 52→48、align right→center（dist 实测口径）
-    title: () => twoLineTitle('份额', '(万)'), key: 'shares', width: 48, align: 'center',
+    // [2026-12-03 东哥定] 宽度 48→68：6 位份额（如 170433）在 48px 里会被迫折成「17043 / 3」两行，
+    //   行高比同行高，整张表看着参差不齐。放宽到 68 保证单行显示。
+    title: () => twoLineTitle('份额', '(万)'), key: 'shares', width: 68, align: 'center',
     render(row: any) { return h('span', { class: 'num-cell muted' }, formatShares(row.shares)) }
   },
   {
-    // [AI-2026-10-12 重做 新增列居中+压宽] 宽度 48→44、align right→center（dist 实测口径）
-    title: () => twoLineTitle('新增', '(万)'), key: 'shares_added', width: 44, align: 'center',
+    // [2026-12-03 东哥定] 宽度 44→54：给「+1234 / -1234」留够位置
+    title: () => twoLineTitle('新增', '(万)'), key: 'shares_added', width: 54, align: 'center',
     fixedHeader: true,
     render(row: any) {
       const added = row.shares_added || 0
@@ -456,7 +457,8 @@ const allColumns: DataTableColumns<any> = [
     }
   },
   {
-      title: '换手率', key: 'turnover_rate', width: 48, align: 'center',
+      // [2026-12-03 东哥定] 宽度 48→66：原宽度下「34.29%」会折成「34.29 / %」两行
+      title: '换手率', key: 'turnover_rate', width: 66, align: 'center',
       render(row: any) { return h('span', { class: 'num-cell muted' }, formatTurnoverRate(row.turnover_rate)) }
   },
   {
@@ -529,7 +531,7 @@ const allColumns: DataTableColumns<any> = [
 
 // 通用数值渲染函数，historyColumns 和 columns 共享
 const renderValWithChg = (val: number, chg: number, precision: number = 4) => {
-    if (val == null) return h('span', { style: 'color: #999;' }, '-')
+    if (val == null) return h('span', { style: 'color: #8f9d90;' }, '-')
     const valStr = val.toFixed(precision)
     if (chg == null || chg === 0) {
         return h('span', { style: 'font-weight: 500;' }, valStr)
@@ -726,7 +728,7 @@ const fundHistoryPositionDisplay = computed(() => {
 const twoLineTitle = (main: string, sub: string, align: string = 'center') =>
   h('div', { style: `line-height: 1.25; text-align: ${align};` }, [
     h('div', {}, main),
-    h('div', { style: 'font-size: 9px; color: #64748b; font-weight: 400;' }, sub),
+    h('div', { style: 'font-size: 9px; color: #6b7d70; font-weight: 400;' }, sub),
   ])
 
 const columns = computed<DataTableColumns<any>>(() => {
@@ -755,7 +757,7 @@ const columns = computed<DataTableColumns<any>>(() => {
     
     const staticPremIndex = cols.findIndex(c => c.key === 'static_premium')
     cols.splice(staticPremIndex + 1, 0, 
-      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时成交价'), h('div', { style: 'font-size: 10px; color: #64748b;' }, '(AG0/M0)')]), key: 'futures_price', width: 100, align: 'center', render(row: any) { const v = row.ag0_price != null ? row.ag0_price : row.m0_price; return h('span', { class: 'num-cell' }, v != null ? Number(v).toFixed(0) : '-') } },
+      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时成交价'), h('div', { style: 'font-size: 10px; color: #6b7d70;' }, '(AG0/M0)')]), key: 'futures_price', width: 100, align: 'center', render(row: any) { const v = row.ag0_price != null ? row.ag0_price : row.m0_price; return h('span', { class: 'num-cell' }, v != null ? Number(v).toFixed(0) : '-') } },
       // [AI-2026-10-12 重做] 盘中涨跌列（旧 dist futures_chg）：成交价/昨结算-1；无数据输出 '-' 不兜底
       // [AI-2026-10-12 重做] 与旧 dist 逐字等价：- 分支也包 span.num-cell；结果为单 span class=num-cell strong + style color（内层不包 strong）
       { title: '盘中涨跌', key: 'futures_chg', width: 78, align: 'center', render(row: any) {
@@ -765,18 +767,18 @@ const columns = computed<DataTableColumns<any>>(() => {
         const r = (Number(p) / Number(s) - 1) * 100
         return h('span', { class: 'num-cell strong', style: { color: priceColor(r) } }, formatPercent(r, 2))
       } },
-      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '昨结算价'), h('div', { style: 'font-size: 10px; color: #64748b;' }, '(AG0/M0)')]), key: 'futures_settle', width: 100, align: 'center', render(row: any) { const v = row.ag0_settlement != null ? row.ag0_settlement : row.m0_settlement; return h('span', { class: 'num-cell muted' }, v != null ? Number(v).toFixed(0) : '-') } },
+      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '昨结算价'), h('div', { style: 'font-size: 10px; color: #6b7d70;' }, '(AG0/M0)')]), key: 'futures_settle', width: 100, align: 'center', render(row: any) { const v = row.ag0_settlement != null ? row.ag0_settlement : row.m0_settlement; return h('span', { class: 'num-cell muted' }, v != null ? Number(v).toFixed(0) : '-') } },
       // [AI-2026-10-12 重做] 当日VWAP列（旧 dist futures_vwap）：无数据输出 '-' 不兜底（禁填 0）
-      // [AI-2026-10-12 重做] 与旧 dist 逐字等价：标题内联 line-height 1.3 + 副行 font-size:10px/#64748b（非 twoLineTitle 助手）；'-' 包在 span.num-cell 内
-      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '当日VWAP'), h('div', { style: 'font-size: 10px; color: #64748b;' }, '(结算价)')]), key: 'futures_vwap', width: 100, align: 'center', render(row: any) {
+      // [AI-2026-10-12 重做] 与旧 dist 逐字等价：标题内联 line-height 1.3 + 副行 font-size:10px/#6b7d70（非 twoLineTitle 助手）；'-' 包在 span.num-cell 内
+      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '当日VWAP'), h('div', { style: 'font-size: 10px; color: #6b7d70;' }, '(结算价)')]), key: 'futures_vwap', width: 100, align: 'center', render(row: any) {
         const v = row.ag0_vwap != null ? row.ag0_vwap : row.m0_vwap
         return h('span', { class: 'num-cell' }, v == null ? '-' : Number(v).toFixed(0))
       } },
       // [AI-2026-10-09 东哥拍板] 白银比价弹窗记录为待修项。
       //   本列是**列级独立交互**，整行点击上线后必须 stopPropagation，
       //   否则点它会同时弹「白银比价」+「基金详情」两个窗（叠在一起）。
-      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时估值'), h('div', { style: 'font-size: 10px; color: #64748b;' }, '(SI)')]), key: 'si_val', width: 100, align: 'center', render(row: any) { return h('span', { class: 'num-cell clickable-cell', style: { cursor: 'pointer', color: '#2563eb' }, onClick: (e: MouseEvent) => { e.stopPropagation(); showSilverRatioModal.value = true } }, row.si_val != null ? row.si_val.toFixed(4) : '-') } },
-      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时溢价'), h('div', { style: 'font-size: 10px; color: #64748b;' }, '(SI)')]), key: 'si_premium', width: 95, align: 'center', render(row: any) { const v = row.si_premium; if (v == null) return '-'; return h('span', { class: 'num-cell', style: { color: priceColor(v) } }, formatPremium(v)) } }
+      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时估值'), h('div', { style: 'font-size: 10px; color: #6b7d70;' }, '(SI)')]), key: 'si_val', width: 100, align: 'center', render(row: any) { return h('span', { class: 'num-cell clickable-cell', style: { cursor: 'pointer', color: '#2f6f8f' }, onClick: (e: MouseEvent) => { e.stopPropagation(); showSilverRatioModal.value = true } }, row.si_val != null ? row.si_val.toFixed(4) : '-') } },
+      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时溢价'), h('div', { style: 'font-size: 10px; color: #6b7d70;' }, '(SI)')]), key: 'si_premium', width: 95, align: 'center', render(row: any) { const v = row.si_premium; if (v == null) return '-'; return h('span', { class: 'num-cell', style: { color: priceColor(v) } }, formatPremium(v)) } }
     )
   }
 
@@ -797,7 +799,7 @@ const tableScrollX = computed(() => {
 
 <style scoped>
 .dashboard { 
-  color: #1f2937;
+  color: #1f3b2a;
   width: 100%;
   max-width: 100vw;
   min-width: 0;
@@ -811,26 +813,26 @@ const tableScrollX = computed(() => {
 :deep(.n-data-table-tbody),
 :deep(.n-scrollbar-container),
 :deep(.n-scrollbar-content) {
-  background: #ffffff !important;
+  background: #fbf8f1 !important;
   border-spacing: 0 !important;
 }
 :deep(.n-data-table-tr) {
-  background-color: #ffffff !important;
+  background-color: #fbf8f1 !important;
 }
 :deep(.n-data-table-td) {
   padding: 2px 2px !important;
-  color: #1f2937 !important;
-  background-color: #ffffff !important;
+  color: #1f3b2a !important;
+  background-color: #fbf8f1 !important;
   border-color: #f0f4f8 !important;
   border-width: 1px 0 !important;
 }
 :deep(.n-data-table-th) {
   padding: 3px 2px !important;
-  /* [AI-2026-10-12 重做 表头统一蓝底] #eef5ff → #edf3fb（对齐基金详情·模拟持仓估值表参照色） */
-  background-color: #edf3fb !important;
+  /* [AI-2026-10-12 重做 表头统一蓝底] #e6eef0 → #ece5d4（对齐基金详情·模拟持仓估值表参照色） */
+  background-color: #ece5d4 !important;
   border-width: 1px 0 !important;
 }
-:deep(.n-data-table-tr:nth-child(even) .n-data-table-td) { background-color: #fbfdff !important; }
+:deep(.n-data-table-tr:nth-child(even) .n-data-table-td) { background-color: #faf6ec !important; }
 :deep(.n-data-table-tr:hover .n-data-table-td) { background-color: #f6faff !important; }
 :deep(.n-data-table-cell) {
   padding: 0 !important;
@@ -847,43 +849,43 @@ const tableScrollX = computed(() => {
   align-items: center;
   /* [AI-2026-10-06 东哥需求] TAB排与表格间距压缩：padding 8→4，底边0（tab自身有高度） */
   padding: 4px 12px 0;
-  border-bottom: 1px solid #e5edf7;
-  background: #ffffff;
+  border-bottom: 1px solid #e2dac7;
+  background: #fbf8f1;
 }
 .search-input { width: 170px; margin-left: 12px; flex-shrink: 0; }
 .stat-card {
-  background: #ffffff;
-  border: 1px solid #e5edf7;
+  background: #fbf8f1;
+  border: 1px solid #e2dac7;
   border-radius: 8px;
   transition: transform 0.2s ease, box-shadow 0.2s ease;
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
+  box-shadow: 0 2px 10px rgba(20, 48, 31, 0.05);
   /* [AI-2026-10-06 五轮] 删旧布局固定 height:84px，卡片高度随内容自适应（压缩顶部留白，空间让给表格） */
 }
 /* [AI-2026-10-06 二轮] 日志卡已移至侧栏（MainLayout），相关样式随之删除 */
 /* [AI-2026-10-06] 环球市场概览条：清淡风（涨红/跌绿统一走 --co-up/--co-down token） */
-.ov-card { overflow: hidden; border: 1px solid #e5edf7; }
+.ov-card { overflow: hidden; border: 1px solid #e2dac7; }
 /* [AI-2026-10-06 四轮·东哥定调] 去掉嵌套底盒，商品/期货直接平铺在卡内（与左侧汇率卡同构），节约纵向空间 */
 .ov-strip {
   display: flex; flex-direction: column; gap: 8px;
 }
 .ov-group { display: flex; align-items: center; gap: 10px; }
-.ov-glabel { font-size: 12px; color: #1e293b; width: 32px; flex-shrink: 0; font-weight: 800; }
+.ov-glabel { font-size: 12px; color: #1f3b2a; width: 32px; flex-shrink: 0; font-weight: 800; }
 .ov-items { display: flex; flex: 1; justify-content: space-around; gap: 6px; }
 .ov-item { display: flex; align-items: baseline; gap: 5px; white-space: nowrap; }
-.ov-name { font-size: 12px; color: #64748b; }
+.ov-name { font-size: 12px; color: #6b7d70; }
 /* [AI-2026-10-08 东哥需求] 名称后跟合约代码小字（GC/ES/NQ/NK…），悬停显示新浪原始代码（hf_GC） */
-.ov-code { font-size: 10px; color: #94a3b8; font-weight: 600; margin-left: 2px; letter-spacing: 0.2px; cursor: help; }
-.ov-price { font-size: 13px; font-weight: 700; color: #1e293b; font-variant-numeric: tabular-nums; }
+.ov-code { font-size: 10px; color: #8f9d90; font-weight: 600; margin-left: 2px; letter-spacing: 0.2px; cursor: help; }
+.ov-price { font-size: 13px; font-weight: 700; color: #1f3b2a; font-variant-numeric: tabular-nums; }
 .ov-pct { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .ov-up { color: var(--co-up); }
 .ov-down { color: var(--co-down); }
-.ov-loading { font-size: 10px; color: #94a3b8; }
-.stat-card:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08); }
+.ov-loading { font-size: 10px; color: #8f9d90; }
+.stat-card:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(20, 48, 31, 0.08); }
 .main-card {
   border-radius: 8px;
-  background-color: #fff;
-  border: 1px solid #e5edf7;
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
+  background-color: #fbf8f1;
+  border: 1px solid #e2dac7;
+  box-shadow: 0 2px 10px rgba(20, 48, 31, 0.05);
   overflow: hidden;
   width: 100%;
   max-width: 100%;
@@ -894,7 +896,7 @@ const tableScrollX = computed(() => {
   font-family: var(--co-font-mono);
   font-size: 12px;
   font-weight: 700;
-  color: #1f2937;
+  color: #1f3b2a;
 }
 /* [AI-2026-10-10] 删除 .fund-name-cell：名称列已改回普通 span，该 class 无引用 */
 .num-cell {
@@ -902,36 +904,38 @@ const tableScrollX = computed(() => {
   font-family: var(--co-font-sans);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
-  color: #1f2937;
+  color: #1f3b2a;
+  /* [2026-12-03 东哥定] 数字永不折行：宁可整格溢出，也不要「17043 / 3」这种半截断行把行高撑歪 */
+  white-space: nowrap;
 }
 .num-cell.strong { font-weight: 750; }
-.num-cell.muted { color: #64748b; }
+.num-cell.muted { color: #6b7d70; }
 .num-cell.compact { font-size: 12px; }
-.date-cell, .index-cell { font-size: 11px; color: #64748b; }
-.clickable-cell { cursor: pointer; text-decoration: underline; color: #2563eb !important; }
-.clickable-cell:hover { color: #1d4ed8 !important; }
+.date-cell, .index-cell { font-size: 11px; color: #6b7d70; }
+.clickable-cell { cursor: pointer; text-decoration: underline; color: #2f6f8f !important; }
+.clickable-cell:hover { color: #24596f !important; }
 /* [2026-07-31] 收盘冻结估值标签 — [AI-2026-08-04] 东哥硬刷看不到效果，进一步加大对比
    ⚠️ 必须放在 <style scoped> 外（见底部非 scoped 块），因 n-data-table slot 不继承父 data-v */
 .col-title-wrapper { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 2px 0; width: 100%; }
-.bg-blue-light { background-color: #dbeafe; }
+.bg-blue-light { background-color: #e6eef0; }
 .bg-orange-light { background-color: #ffedd5; }
 .status-pill { font-size: 10px; padding-inline: 5px !important; }
 :deep(.n-tabs .n-tabs-tab) {
   /* [AI-2026-10-06 东哥需求] 压缩TAB行高：6px→3px→2px+13px字 */
   padding: 2px 8px;
   font-size: 13px;
-  color: #526173;
+  color: #4a5f52;
   font-weight: 650;
 }
 /* [AI-2026-10-06 五轮] bar型tabs导航自带上下留白压掉，TAB行整体再矮一截 */
 :deep(.n-tabs .n-tabs-nav) { padding: 0; line-height: 1.3; }
 :deep(.n-tabs .n-tabs-tab__label) { line-height: 1.3; }
-:deep(.n-tabs .n-tabs-tab--active) { color: #2563eb !important; background-color: #eef6ff !important; border-radius: 6px 6px 0 0; }
-:deep(.n-tabs .n-tabs-bar) { background-color: #2563eb !important; }
-/* [AI-2026-10-12 重做 表头统一蓝底/文字] 背景 #eef5ff→#edf3fb、文字 #21395c→#33629c（padding/字重/边框不动） */
+:deep(.n-tabs .n-tabs-tab--active) { color: #2f6f8f !important; background-color: #e6eef0 !important; border-radius: 6px 6px 0 0; }
+:deep(.n-tabs .n-tabs-bar) { background-color: #2f6f8f !important; }
+/* [AI-2026-10-12 重做 表头统一蓝底/文字] 背景 #e6eef0→#ece5d4、文字 #24485a→#2f5d7a（padding/字重/边框不动） */
 :deep(.n-data-table-th) {
-  background-color: #edf3fb !important;
-  color: #33629c !important;
+  background-color: #ece5d4 !important;
+  color: #2f5d7a !important;
   font-size: 12px;
   font-weight: 800 !important;
   border-bottom: 1px solid #dfe8f4 !important;
@@ -943,15 +947,15 @@ const tableScrollX = computed(() => {
 :deep(.n-data-table .n-data-table-th--fixed-left),
 :deep(.n-data-table .n-data-table-td--fixed-right),
 :deep(.n-data-table .n-data-table-th--fixed-right) {
-  background-color: #ffffff !important;
+  background-color: #fbf8f1 !important;
   box-shadow: none !important;
 }
 :deep(.n-data-table .n-data-table-th--fixed-left) {
-  /* [AI-2026-10-12 重做 表头统一蓝底] 固定左列表头同步 #edf3fb（右侧固定列粉色 #fff1f2/#e11d48 为语义告警色，保持不动） */
-  background-color: #edf3fb !important;
+  /* [AI-2026-10-12 重做 表头统一蓝底] 固定左列表头同步 #ece5d4（右侧固定列粉色 #f6ecd6/#e11d48 为语义告警色，保持不动） */
+  background-color: #ece5d4 !important;
 }
 :deep(.n-data-table .n-data-table-th--fixed-right) {
-  background-color: #fff1f2 !important; /* 粉红色背景 */
+  background-color: #f6ecd6 !important; /* 粉红色背景 */
   color: #e11d48 !important; /* 玫瑰红文字 */
 }
 /* 滚动条加粗：方便鼠标点击（水平+垂直） */
@@ -972,16 +976,16 @@ const tableScrollX = computed(() => {
   width: 10px !important;
   height: 10px !important;
   border-radius: 5px !important;
-  background-color: #cbd5e1 !important;
+  background-color: #d9d0bd !important;
   cursor: pointer !important;
 }
 :deep(.n-scrollbar-thumb:hover) {
   width: 10px !important;
   height: 10px !important;
-  background-color: #94a3b8 !important;
+  background-color: #8f9d90 !important;
 }
 :deep(.n-scrollbar-rail:hover .n-scrollbar-thumb) {
-  background-color: #94a3b8 !important;
+  background-color: #8f9d90 !important;
 }
 
 /* 表格外层容器：固定高度，同时处理水平和垂直滚动 */
@@ -1020,7 +1024,7 @@ const tableScrollX = computed(() => {
   overflow: auto;
   /* Firefox 滚动条配色（宽度受浏览器限制，无法自定义像素） */
   scrollbar-width: auto;
-  scrollbar-color: #94a3b8 #f1f5f9;
+  scrollbar-color: #8f9d90 #f3eddf;
 }
 
 /* 加大水平滚动条拖拽块：高度 16px，圆角滑块，hover 变深 */
@@ -1029,16 +1033,16 @@ const tableScrollX = computed(() => {
   height: 16px;
 }
 .history-table-wrapper::-webkit-scrollbar-track {
-  background: #f1f5f9;
+  background: #f3eddf;
   border-radius: 8px;
 }
 .history-table-wrapper::-webkit-scrollbar-thumb {
-  background: #94a3b8;
+  background: #8f9d90;
   border-radius: 8px;
-  border: 3px solid #f1f5f9;
+  border: 3px solid #f3eddf;
 }
 .history-table-wrapper::-webkit-scrollbar-thumb:hover {
-  background: #64748b;
+  background: #6b7d70;
 }
 
 /* [2026-07-30] 历史弹窗表格字体：改用截图同款 sans-serif 栈
@@ -1090,15 +1094,15 @@ const tableScrollX = computed(() => {
    ⇒ 三列底色 + 表头底色一并删除，回到 naive-ui 默认斑马纹。 */
 
 /* [交换位置] 时钟 + 汇率样式 */
-.date { font-size: 11px; color: #7b8a9b; }
+.date { font-size: 11px; color: #7b8f80; }
 /* [AI-2026-10-12 重做 字体统一token] 裸 monospace → var(--co-font-mono) */
-.time { font-size: 14px; font-weight: bold; color: #2563eb; font-family: var(--co-font-mono); }
-.exchange-rates { margin-top: 15px; padding: 12px; background: #f8fafc; border-radius: 8px; border: 1px solid #e2e8f0; }
+.time { font-size: 14px; font-weight: bold; color: #2f6f8f; font-family: var(--co-font-mono); }
+.exchange-rates { margin-top: 15px; padding: 12px; background: #f9f5ec; border-radius: 8px; border: 1px solid #e2dac7; }
 .rate-group { display: flex; flex-direction: column; }
-.rate-label { font-size: 11px; color: #64748b; margin-bottom: 4px; white-space: nowrap; font-weight: 500; }
+.rate-label { font-size: 11px; color: #6b7d70; margin-bottom: 4px; white-space: nowrap; font-weight: 500; }
 .rate-row { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
 /* [AI-2026-10-12 重做 字体统一token] Inter+系统默认旧栈 → var(--co-font-sans) */
-.rate-value { font-size: 16px; font-weight: 800; color: #1e293b; font-family: var(--co-font-sans); }
+.rate-value { font-size: 16px; font-weight: 800; color: #1f3b2a; font-family: var(--co-font-sans); }
 .rate-change { font-size: 12px; font-weight: 700; }
 .rate-change.up { color: var(--co-up); }
 .rate-change.down { color: var(--co-down); }
@@ -1116,9 +1120,9 @@ const tableScrollX = computed(() => {
   font-size: 10px;
   line-height: 1.3;
   font-weight: 700;
-  color: #64748b;
-  background: #f1f5f9;
-  border: 1px solid #cbd5e1;
+  color: #6b7d70;
+  background: #f3eddf;
+  border: 1px solid #d9d0bd;
   border-radius: 3px;
   vertical-align: middle;
 }

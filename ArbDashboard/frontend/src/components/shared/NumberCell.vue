@@ -77,7 +77,7 @@ const colorStyle = computed(() => {
   font-weight: 700;
 }
 .num-cell.muted {
-  color: #64748b;
+  color: #6b7d70;
 }
 .num-cell.compact {
   letter-spacing: -0.3px;

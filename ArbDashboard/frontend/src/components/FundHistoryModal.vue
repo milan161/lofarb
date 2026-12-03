@@ -58,7 +58,7 @@
           <n-collapse-item title="维护 · 补采历史并重算静态估值（应急）" name="maint">
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
               <n-button size="small" type="primary" :loading="reconciling" @click="reconcileStaticValHandler">核对静态估值（补采近10日+重算）</n-button>
-              <span style="font-size: 12px; color: #64748b;">补采该基金历史价格/净值，并级联补底层ETF日价后重算静态估值；仅在自动采集缺数时使用</span>
+              <span style="font-size: 12px; color: #6b7d70;">补采该基金历史价格/净值，并级联补底层ETF日价后重算静态估值；仅在自动采集缺数时使用</span>
             </div>
           </n-collapse-item>
         </n-collapse>
@@ -303,9 +303,9 @@ const dayHoldRows = computed<any[]>(() => {
     .map((r, i) => ({ ...r, idx: i + 1 }))
 })
 const dayHoldColumns = computed<DataTableColumns<any>>(() => [
-  { title: '序号', key: 'idx', width: 52, align: 'center', render: (r: any) => h('span', { style: 'color:#94a3b8;' }, r.idx) },
-  { title: '估值标的', key: 'sym', width: 110, align: 'center', render: (r: any) => h('span', { style: 'font-weight:600;color:#1e293b;' }, r.sym) },
-  { title: '类型', key: 'kind', width: 64, align: 'center', render: (r: any) => h('span', { style: `font-size:12px;padding:1px 6px;border-radius:4px;${r.kind === '指数' ? 'background:#ECFDF5;color:#059669;' : 'background:#F1F5F9;color:#64748b;'}` }, r.kind) },
+  { title: '序号', key: 'idx', width: 52, align: 'center', render: (r: any) => h('span', { style: 'color:#8f9d90;' }, r.idx) },
+  { title: '估值标的', key: 'sym', width: 110, align: 'center', render: (r: any) => h('span', { style: 'font-weight:600;color:#1f3b2a;' }, r.sym) },
+  { title: '类型', key: 'kind', width: 64, align: 'center', render: (r: any) => h('span', { style: `font-size:12px;padding:1px 6px;border-radius:4px;${r.kind === '指数' ? 'background:#ECFDF5;color:#059669;' : 'background:#F3EDDF;color:#6b7d70;'}` }, r.kind) },
   { title: '占比', key: 'weight', width: 90, align: 'center', render: (r: any) => pctCell(r.weight) },
   { title: '收盘价', key: 'price', width: 110, align: 'center', render: (r: any) => priceCell(r.price) },
   { title: '涨跌幅', key: 'chg', width: 100, align: 'center', render: (r: any) => chgCell(r.chg) },
@@ -508,7 +508,7 @@ const reconcileStaticValHandler = async () => {
   font-family: var(--co-font-sans);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  color: #1f2937;
+  color: #1f3b2a;
 }
 /* [AI-2026-10-12 重做 统一字体/表头] 历史误差/日明细两表行距紧凑（A5：padding/font-size/line-height 三者均必填，
    对齐参照表 RtHoldingTable 的 3px 8px；scoped :deep 只作用于本组件内带 class 的表，不泄漏到其他页面） */

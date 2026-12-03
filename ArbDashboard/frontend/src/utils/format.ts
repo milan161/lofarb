@@ -15,9 +15,9 @@ export const COLOR_UP = '#d64045'
 /** 绿色（跌/折价）— 与 --co-down 同值 */
 export const COLOR_DOWN = '#2e9e5b'
 /** 灰色（无变化）— 与 --co-neutral 同值 */
-export const COLOR_FLAT = '#8a929e'
+export const COLOR_FLAT = '#8a9a8d'
 /** 灰色（次要文字） */
-export const COLOR_MUTED = '#64748b'
+export const COLOR_MUTED = '#6b7d70'
 
 /** 根据数值正负返回红/绿/灰色 */
 export function priceColor(value: number): string {

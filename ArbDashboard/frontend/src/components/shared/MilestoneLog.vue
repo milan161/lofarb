@@ -38,7 +38,7 @@ defineProps<{
   white-space: nowrap;
 }
 .m-time {
-  color: #94a3b8;
+  color: #8f9d90;
   /* [AI-2026-10-12 重做 统一字体/表头] 里程碑时间统一引用 mono 字体 token */
   font-family: var(--co-font-mono);
   min-width: 60px;
@@ -46,10 +46,10 @@ defineProps<{
 .m-msg.success { color: #16a34a; }
 .m-msg.error { color: #dc2626; }
 .m-msg.warning { color: #d97706; }
-.m-msg.info { color: #2563eb; }
+.m-msg.info { color: #2f6f8f; }
 .empty-state {
   text-align: center;
-  color: #94a3b8;
+  color: #8f9d90;
   font-size: 10px;
   padding: 8px 0;
 }
