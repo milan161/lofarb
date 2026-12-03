@@ -305,7 +305,7 @@ const dayHoldRows = computed<any[]>(() => {
 const dayHoldColumns = computed<DataTableColumns<any>>(() => [
   { title: '序号', key: 'idx', width: 52, align: 'center', render: (r: any) => h('span', { style: 'color:#8f9d90;' }, r.idx) },
   { title: '估值标的', key: 'sym', width: 110, align: 'center', render: (r: any) => h('span', { style: 'font-weight:600;color:#1f3b2a;' }, r.sym) },
-  { title: '类型', key: 'kind', width: 64, align: 'center', render: (r: any) => h('span', { style: `font-size:12px;padding:1px 6px;border-radius:4px;${r.kind === '指数' ? 'background:#ECFDF5;color:#059669;' : 'background:#F3EDDF;color:#6b7d70;'}` }, r.kind) },
+  { title: '类型', key: 'kind', width: 64, align: 'center', render: (r: any) => h('span', { style: `font-size:12px;padding:1px 6px;border-radius:4px;${r.kind === '指数' ? 'background:#ECFDF5;color:#059669;' : 'background:#F8F4EC;color:#6b7d70;'}` }, r.kind) },
   { title: '占比', key: 'weight', width: 90, align: 'center', render: (r: any) => pctCell(r.weight) },
   { title: '收盘价', key: 'price', width: 110, align: 'center', render: (r: any) => priceCell(r.price) },
   { title: '涨跌幅', key: 'chg', width: 100, align: 'center', render: (r: any) => chgCell(r.chg) },

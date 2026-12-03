@@ -44,9 +44,9 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => ({
     primaryColorHover: '#3d7f9e',
     primaryColorPressed: '#24596f',
     primaryColorSuppl: primaryColor.value,
-    bodyColor: '#f5f0e6',
-    cardColor: '#fbf8f1',
-    tableColor: '#fbf8f1',
+    bodyColor: '#faf7f0',
+    cardColor: '#fefdfa',
+    tableColor: '#fefdfa',
     textColorBase: '#14301f',
     borderColor: '#d9d0bd',
     // [AI-2026-10-12 重做 统一字体/表头] Naive UI 全局字体接入双字体栈：fontFamily 写与 --co-font-sans 完全一致的
@@ -60,22 +60,22 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => ({
   },
   DataTable: {
     thFontWeight: '700',
-    // [AI-2026-10-12 重做 统一字体/表头] 表头三色统一到参照表 RtHoldingTable 口径：底 #ece5d4 / 字 #2f5d7a / 悬停 #e2edf9，
+    // [AI-2026-10-12 重做 统一字体/表头] 表头三色统一到参照表 RtHoldingTable 口径：底 #efeae0 / 字 #2f5d7a / 悬停 #e2edf9，
     // 其余键（td 色、border、fontWeight）保持原样不动。
-    thColor: '#ece5d4',
+    thColor: '#efeae0',
     thColorHover: '#e2dac7',
-    tdColor: '#fbf8f1',
-    tdColorHover: '#f0e9d8',
-    tdColorStriped: '#f7f3e9',
-    tdColorHoverStriped: '#f0e9d8',
+    tdColor: '#fefdfa',
+    tdColorHover: '#f3ead6',
+    tdColorStriped: '#faf7f0',
+    tdColorHoverStriped: '#f3ead6',
     borderColor: '#e2dac7',
     thTextColor: '#2f5d7a',
     tdTextColor: '#14301f'
   },
   // [AI-2026-10-12 重做 统一字体/表头] 新增 Table 主题表头色：覆盖 <n-table>（如 HoldingAnalysis 5 处），
-  // 当前回退 naive 默认 #fafafc，此处全局统一为 #ece5d4/#2f5d7a。
+  // 当前回退 naive 默认 #fafafc，此处全局统一为 #efeae0/#2f5d7a。
   Table: {
-    thColor: '#ece5d4',
+    thColor: '#efeae0',
     thTextColor: '#2f5d7a'
   },
   Card: {
@@ -97,16 +97,16 @@ provide('themeColor', primaryColor)
   /* 初始变量 */
   --primary-color: #2f6f8f;
   --primary-light: #e6eef0;
-  --bg-color: #f5f0e6;
+  --bg-color: #faf7f0;
   --text-main: #14301f;
   --text-muted: #6b7d70;
 
   /* === LOFarb 统一设计系统 · Codex 淡雅风 (2026-10-07) ===
      实时估值页(ValuationCalculator) + 静态历史弹窗(Dashboard) 统一引用以下 token，
      取代散落的硬编码强色。低饱和、克制、靠边框与留白分隔，不靠高饱和色块。 */
-  --co-bg: #f5f0e6;            /* 页面底：暖米（视觉移植自 crypto-arb） */
-  --co-surface: #fbf8f1;       /* 卡片/面板底 */
-  --co-surface-2: #f3eddf;     /* 次级底（信息条/卡内分区） */
+  --co-bg: #faf7f0;            /* 页面底：暖米（视觉移植自 crypto-arb） */
+  --co-surface: #fefdfa;       /* 卡片/面板底 */
+  --co-surface-2: #f8f4ec;     /* 次级底（信息条/卡内分区） */
   --co-border: #d9d0bd;        /* 主边框/分隔线 */
   --co-border-soft: #e2dac7;   /* 表内细线 */
   --co-text: #14301f;          /* 主文 */
@@ -121,7 +121,11 @@ provide('themeColor', primaryColor)
   --co-up-soft: #f7e7e2;       /* 涨红·淡底（按钮/提示） */
   --co-down-soft: #e9f5ed;     /* 跌绿·淡底 */
   --co-warn: #a9790f;          /* 警示琥珀（低饱和） */
-  --co-warn-soft: #faf3e2;     /* 警示淡底 */
+  --co-warn-soft: #fcf6e9;     /* 警示淡底 */
+  /* [2026-12-03 东哥定] 表格行 hover 底色：原 #f3ede0 与卡片底 #fefdfa 只差 4% 亮度，
+     鼠标划过几乎看不出选中了哪一行。这里单独提一个 token，比底色明显深一档的暖沙，
+     所有表格 hover（naive 的 tdColorHover + 各组件自定义 tr:hover）统一引用它。 */
+  --co-hover: #f3ead6;
   /* [AI-2026-10-09 东哥拍板] 删除 --co-rt-bg/head、--co-static-bg/head、--co-si-bg/head：
      三组「估值列整列底色」的 CSS 已随之从 Dashboard.vue 移除（残留意图见该文件注释），
      六个变量引用归零 ⇒ 一并删掉，避免留下没人用的调色板。 */

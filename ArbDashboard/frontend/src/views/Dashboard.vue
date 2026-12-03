@@ -813,27 +813,27 @@ const tableScrollX = computed(() => {
 :deep(.n-data-table-tbody),
 :deep(.n-scrollbar-container),
 :deep(.n-scrollbar-content) {
-  background: #fbf8f1 !important;
+  background: #fefdfa !important;
   border-spacing: 0 !important;
 }
 :deep(.n-data-table-tr) {
-  background-color: #fbf8f1 !important;
+  background-color: #fefdfa !important;
 }
 :deep(.n-data-table-td) {
   padding: 2px 2px !important;
   color: #1f3b2a !important;
-  background-color: #fbf8f1 !important;
+  background-color: #fefdfa !important;
   border-color: #f0f4f8 !important;
   border-width: 1px 0 !important;
 }
 :deep(.n-data-table-th) {
   padding: 3px 2px !important;
-  /* [AI-2026-10-12 重做 表头统一蓝底] #e6eef0 → #ece5d4（对齐基金详情·模拟持仓估值表参照色） */
-  background-color: #ece5d4 !important;
+  /* [AI-2026-10-12 重做 表头统一蓝底] #e6eef0 → #efeae0（对齐基金详情·模拟持仓估值表参照色） */
+  background-color: #efeae0 !important;
   border-width: 1px 0 !important;
 }
-:deep(.n-data-table-tr:nth-child(even) .n-data-table-td) { background-color: #faf6ec !important; }
-:deep(.n-data-table-tr:hover .n-data-table-td) { background-color: #f6faff !important; }
+:deep(.n-data-table-tr:nth-child(even) .n-data-table-td) { background-color: #fcf9f2 !important; }
+:deep(.n-data-table-tr:hover .n-data-table-td) { background-color: var(--co-hover) !important; }
 :deep(.n-data-table-cell) {
   padding: 0 !important;
 }
@@ -850,11 +850,11 @@ const tableScrollX = computed(() => {
   /* [AI-2026-10-06 东哥需求] TAB排与表格间距压缩：padding 8→4，底边0（tab自身有高度） */
   padding: 4px 12px 0;
   border-bottom: 1px solid #e2dac7;
-  background: #fbf8f1;
+  background: #fefdfa;
 }
 .search-input { width: 170px; margin-left: 12px; flex-shrink: 0; }
 .stat-card {
-  background: #fbf8f1;
+  background: #fefdfa;
   border: 1px solid #e2dac7;
   border-radius: 8px;
   transition: transform 0.2s ease, box-shadow 0.2s ease;
@@ -883,7 +883,7 @@ const tableScrollX = computed(() => {
 .stat-card:hover { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(20, 48, 31, 0.08); }
 .main-card {
   border-radius: 8px;
-  background-color: #fbf8f1;
+  background-color: #fefdfa;
   border: 1px solid #e2dac7;
   box-shadow: 0 2px 10px rgba(20, 48, 31, 0.05);
   overflow: hidden;
@@ -932,9 +932,9 @@ const tableScrollX = computed(() => {
 :deep(.n-tabs .n-tabs-tab__label) { line-height: 1.3; }
 :deep(.n-tabs .n-tabs-tab--active) { color: #2f6f8f !important; background-color: #e6eef0 !important; border-radius: 6px 6px 0 0; }
 :deep(.n-tabs .n-tabs-bar) { background-color: #2f6f8f !important; }
-/* [AI-2026-10-12 重做 表头统一蓝底/文字] 背景 #e6eef0→#ece5d4、文字 #24485a→#2f5d7a（padding/字重/边框不动） */
+/* [AI-2026-10-12 重做 表头统一蓝底/文字] 背景 #e6eef0→#efeae0、文字 #24485a→#2f5d7a（padding/字重/边框不动） */
 :deep(.n-data-table-th) {
-  background-color: #ece5d4 !important;
+  background-color: #efeae0 !important;
   color: #2f5d7a !important;
   font-size: 12px;
   font-weight: 800 !important;
@@ -947,15 +947,15 @@ const tableScrollX = computed(() => {
 :deep(.n-data-table .n-data-table-th--fixed-left),
 :deep(.n-data-table .n-data-table-td--fixed-right),
 :deep(.n-data-table .n-data-table-th--fixed-right) {
-  background-color: #fbf8f1 !important;
+  background-color: #fefdfa !important;
   box-shadow: none !important;
 }
 :deep(.n-data-table .n-data-table-th--fixed-left) {
-  /* [AI-2026-10-12 重做 表头统一蓝底] 固定左列表头同步 #ece5d4（右侧固定列粉色 #f6ecd6/#e11d48 为语义告警色，保持不动） */
-  background-color: #ece5d4 !important;
+  /* [AI-2026-10-12 重做 表头统一蓝底] 固定左列表头同步 #efeae0（右侧固定列粉色 #f8f0dd/#e11d48 为语义告警色，保持不动） */
+  background-color: #efeae0 !important;
 }
 :deep(.n-data-table .n-data-table-th--fixed-right) {
-  background-color: #f6ecd6 !important; /* 粉红色背景 */
+  background-color: #f8f0dd !important; /* 粉红色背景 */
   color: #e11d48 !important; /* 玫瑰红文字 */
 }
 /* 滚动条加粗：方便鼠标点击（水平+垂直） */
@@ -1024,7 +1024,7 @@ const tableScrollX = computed(() => {
   overflow: auto;
   /* Firefox 滚动条配色（宽度受浏览器限制，无法自定义像素） */
   scrollbar-width: auto;
-  scrollbar-color: #8f9d90 #f3eddf;
+  scrollbar-color: #8f9d90 #f8f4ec;
 }
 
 /* 加大水平滚动条拖拽块：高度 16px，圆角滑块，hover 变深 */
@@ -1033,13 +1033,13 @@ const tableScrollX = computed(() => {
   height: 16px;
 }
 .history-table-wrapper::-webkit-scrollbar-track {
-  background: #f3eddf;
+  background: #f8f4ec;
   border-radius: 8px;
 }
 .history-table-wrapper::-webkit-scrollbar-thumb {
   background: #8f9d90;
   border-radius: 8px;
-  border: 3px solid #f3eddf;
+  border: 3px solid #f8f4ec;
 }
 .history-table-wrapper::-webkit-scrollbar-thumb:hover {
   background: #6b7d70;
@@ -1097,7 +1097,7 @@ const tableScrollX = computed(() => {
 .date { font-size: 11px; color: #7b8f80; }
 /* [AI-2026-10-12 重做 字体统一token] 裸 monospace → var(--co-font-mono) */
 .time { font-size: 14px; font-weight: bold; color: #2f6f8f; font-family: var(--co-font-mono); }
-.exchange-rates { margin-top: 15px; padding: 12px; background: #f9f5ec; border-radius: 8px; border: 1px solid #e2dac7; }
+.exchange-rates { margin-top: 15px; padding: 12px; background: #fbf8f1; border-radius: 8px; border: 1px solid #e2dac7; }
 .rate-group { display: flex; flex-direction: column; }
 .rate-label { font-size: 11px; color: #6b7d70; margin-bottom: 4px; white-space: nowrap; font-weight: 500; }
 .rate-row { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
@@ -1121,7 +1121,7 @@ const tableScrollX = computed(() => {
   line-height: 1.3;
   font-weight: 700;
   color: #6b7d70;
-  background: #f3eddf;
+  background: #f8f4ec;
   border: 1px solid #d9d0bd;
   border-radius: 3px;
   vertical-align: middle;

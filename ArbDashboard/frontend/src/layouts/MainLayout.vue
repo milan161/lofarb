@@ -9,7 +9,7 @@
       show-trigger
       @collapse="collapsed = true"
       @expand="collapsed = false"
-      style="background-color: #fbf8f1; display: flex; flex-direction: column;"
+      style="background-color: #fefdfa; display: flex; flex-direction: column;"
     >
       <div class="logo">
         <n-avatar 
@@ -38,7 +38,7 @@
         />
       </div>
 
-      <div class="sidebar-footer" :class="{ 'sidebar-footer--grow': !collapsed }">
+      <div class="sidebar-footer">
       <!-- [2026-11-24 东哥定] 只保留 IB / 富途 两个真行情源按键。
            通达信/银河QMT/国金QMT 三个按钮已删：
              - 银河QMT：连老 8888 Socket（早断）、不供行情，纯废按钮，点必报错；
@@ -245,7 +245,7 @@ const menuOptions = [
 .logo-text { font-size: 18px; font-weight: 800; background: linear-gradient(120deg, #24596f, #16786a); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
 /* [2026-12-03 东哥定] 侧栏纵向铺满 —— naive 的 scroll-container 默认 display:block，
    导致 sider 上的 display:flex 形同虚设，内容总高 ~398px、视口 1000px，下方 600px 全浪费。
-   这里把 scroll-container 变成 flex 列，并让 footer（含运行日志）吃掉剩余高度。 */
+   这里把 scroll-container 变成 flex 列，让日志面板能用上剩余高度。 */
 :deep(.n-layout-sider-scroll-container) {
   display: flex;
   flex-direction: column;
@@ -258,20 +258,24 @@ const menuOptions = [
   display: flex;
   flex-direction: column;
   min-height: 0;
+  /* [2026-12-03 东哥二次反馈] 不再 flex:1 拉满：日志只有 8 条时会把下方撑成一大块空灰底，
+     看着像坏了。改成「内容多高就多高」。 */
+  flex: 0 0 auto;
 }
-/* 折叠态日志不渲染（v-if="!collapsed"），此时 footer 若仍 flex:1 会变成一大块空底色 */
-.sidebar-footer--grow { flex: 1 1 auto; }
 /* [AI-2026-10-06 东哥需求] 5个券商按键压缩：小字号+紧padding，省宽度给主看板 */
 .sidebar-footer :deep(.n-tag) { font-size: 10px; padding: 0 3px; height: 22px; }
 .sidebar-footer :deep(.n-tag .n-base-slot) { margin-right: 1px; }
 /* [AI-2026-10-06 二轮] 侧栏系统日志（原主看板顶部日志卡移此）：紧凑纵向滚动列表
-   [2026-12-03 东哥定] 去掉 max-height:180px，改为 flex 撑满 footer 剩余高度，行数随窗口走 */
+   [2026-12-03 东哥定] 去掉了原来的 max-height:180px（只能显示 6 行，天天要拖滚动条）。
+   现在：高度跟着日志条数走；条数多到顶满侧栏时，由 max-height 封顶并在面板内部滚动，
+   不会把整个侧栏顶出屏幕。250px = logo 46 + 菜单 ~120 + 券商键 ~40 + 各层 padding。 */
 .side-log {
   margin-top: 8px;
   padding: 6px 4px 2px;
   border-top: 1px dashed var(--co-border-soft);
-  flex: 1 1 auto;
-  min-height: 120px;
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: calc(100vh - 250px);
   overflow-y: auto;
 }
 .side-log-item {

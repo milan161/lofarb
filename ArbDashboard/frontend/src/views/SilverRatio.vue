@@ -31,11 +31,11 @@
         <!-- 数据表格 -->
         <div style="overflow-x: auto; max-height: 400px; overflow-y: auto;">
           <n-empty v-if="silverRatioData.length === 0" description="暂无比价数据" />
-          <!-- [AI-2026-10-12 重做 表头统一蓝底/字体token] 表头行背景 #f9f5ec→#ece5d4、表头文字→#2f5d7a（tr 上设 color 继承给全部 th）；内联裸 monospace 字体 → var(--co-font-mono)；padding 6px 8px 不变 -->
+          <!-- [AI-2026-10-12 重做 表头统一蓝底/字体token] 表头行背景 #fbf8f1→#efeae0、表头文字→#2f5d7a（tr 上设 color 继承给全部 th）；内联裸 monospace 字体 → var(--co-font-mono)；padding 6px 8px 不变 -->
           <!-- [AI-2026-10-12 重做] 旧 dist 形态：tr 去掉 color 继承，7 个 th 各自内联表头蓝（「比价」列保留 color+bold） -->
           <table v-else style="width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--co-font-mono);">
             <thead>
-              <tr style="background: #ece5d4; border-bottom: 2px solid #e2dac7; position: sticky; top: 0; z-index: 1;">
+              <tr style="background: #efeae0; border-bottom: 2px solid #e2dac7; position: sticky; top: 0; z-index: 1;">
                 <th style="padding: 6px 8px; text-align: left; color: #2f5d7a;">日期</th>
                 <th style="padding: 6px 8px; text-align: right; color: #2f5d7a;">AG收盘(¥/kg)</th>
                 <th style="padding: 6px 8px; text-align: right; color: #2f5d7a;">成交量(手)</th>
@@ -47,7 +47,7 @@
             </thead>
             <tbody>
               <tr v-for="(row, idx) in silverRatioData" :key="idx"
-                  :style="{ background: row.ratio ? '#fffbeb' : '#f9f5ec', borderBottom: '1px solid #f3eddf' }">
+                  :style="{ background: row.ratio ? '#fffbeb' : '#fbf8f1', borderBottom: '1px solid #f8f4ec' }">
                 <td style="padding: 4px 8px;">{{ row.date ? row.date.substring(5) : '-' }}</td>
                 <td style="padding: 4px 8px; text-align: right;">{{ row.ag_close != null ? row.ag_close.toFixed(2) : '-' }}</td>
                 <td style="padding: 4px 8px; text-align: right;">{{ row.ag_volume != null ? row.ag_volume.toLocaleString() : '-' }}</td>

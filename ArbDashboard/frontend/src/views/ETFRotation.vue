@@ -406,7 +406,7 @@ onUnmounted(() => {
 .main-card { border-radius: 8px; }
 
 .target-panel {
-  background: #fcf7ea; border: 2px solid #e8d5a8; border-radius: 8px;
+  background: #fdf9ef; border: 2px solid #e8d5a8; border-radius: 8px;
   margin: 12px; padding: 16px; min-height: 60px;
   display: flex; align-items: center; justify-content: center;
   transition: all 0.3s;
@@ -427,7 +427,7 @@ onUnmounted(() => {
 .ts-value.down { color: #16a34a; }
 
 .tab-bar {
-  display: flex; background: #f9f5ec; border-bottom: 1px solid #e2dac7;
+  display: flex; background: #fbf8f1; border-bottom: 1px solid #e2dac7;
   padding: 0 12px; gap: 0;
 }
 .tab-btn {
@@ -435,8 +435,8 @@ onUnmounted(() => {
   font-size: 13px; font-weight: 600; color: #6b7d70;
   cursor: pointer; transition: 0.2s; border-bottom: 2px solid transparent;
 }
-.tab-btn:hover { color: #2f6f8f; background: #f3eddf; }
-.tab-btn.active { color: #2f6f8f; border-bottom-color: #2f6f8f; background: #fbf8f1; }
+.tab-btn:hover { color: #2f6f8f; background: #f8f4ec; }
+.tab-btn.active { color: #2f6f8f; border-bottom-color: #2f6f8f; background: #fefdfa; }
 
 .tab-content { padding: 0; }
 
@@ -448,13 +448,13 @@ onUnmounted(() => {
 .history-table-wrap { max-height: 500px; overflow-y: auto; }
 .history-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .history-table th {
-  /* [AI-2026-10-12 重做 表头统一蓝底/文字] 背景 #f9f5ec→#ece5d4、文字 #6b7d70→#2f5d7a（padding 10px 12px 与 sticky 不变） */
-  background: #ece5d4; padding: 10px 12px; text-align: center;
+  /* [AI-2026-10-12 重做 表头统一蓝底/文字] 背景 #fbf8f1→#efeae0、文字 #6b7d70→#2f5d7a（padding 10px 12px 与 sticky 不变） */
+  background: #efeae0; padding: 10px 12px; text-align: center;
   color: #2f5d7a; border-bottom: 2px solid #e2dac7; font-weight: 600;
   position: sticky; top: 0; z-index: 10;
 }
 .history-table td { padding: 10px 12px; text-align: center; border-bottom: 1px solid #e2dac7; }
-.history-table tr:hover td { background: #f0e9d8; }
+.history-table tr:hover td { background: var(--co-hover); }
 .history-table .date-cell { background: #fef3c7; font-weight: bold; vertical-align: top; padding-top: 14px; }
 
 /* [AI-2026-10-12 重做 字体统一token] Consolas/monospace 旧栈 → var(--co-font-mono) */
