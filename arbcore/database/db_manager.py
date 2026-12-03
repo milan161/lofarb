@@ -169,6 +169,16 @@ class DatabaseManager:
             try: conn.execute('ALTER TABLE usa_etf_daily_prices ADD COLUMN netvalue REAL')
             except sqlite3.OperationalError: pass
 
+            # [AI-2026-12-03 东哥拍板·除息治本] 成分 ETF 分红表 —— DB 唯一权威（013_2_a §10.5 路径 B）。
+            # OILK 每月首个交易日除息，usa_etf_daily_prices.price 是不复权真实收盘，
+            # HSV 计算层按 (P(d)+D)/P(prev)-1 加回分红；**真实行情价绝不改写**。
+            # 数据源：ProShares 官网 api/distributionsummary?fund=OILK&year=YYYY（人工/脚本灌入）。
+            conn.execute('''CREATE TABLE IF NOT EXISTS etf_dividends (
+                symbol TEXT NOT NULL, ex_date TEXT NOT NULL, amount REAL NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'USD', source TEXT, effective_date TEXT,
+                raw_dividend TEXT, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')),
+                PRIMARY KEY (symbol, ex_date))''')
+
             conn.execute('''CREATE TABLE IF NOT EXISTS futures_daily (date TEXT NOT NULL, symbol TEXT NOT NULL, settle_price REAL, calibration REAL, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')), PRIMARY KEY (date, symbol))''')
             conn.execute('''CREATE TABLE IF NOT EXISTS fund_basket_weights (date TEXT NOT NULL, fund_code TEXT NOT NULL, underlying_symbol TEXT NOT NULL, weight REAL, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')), PRIMARY KEY (date, fund_code, underlying_symbol))''')
             conn.execute('''CREATE TABLE IF NOT EXISTS fund_daily_factors (date TEXT NOT NULL, fund_code TEXT NOT NULL, calibration REAL, hedge REAL, position REAL, nav REAL, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')), PRIMARY KEY (date, fund_code))''')
