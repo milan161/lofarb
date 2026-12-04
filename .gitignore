@@ -107,3 +107,15 @@ ArbDashboard/backend/services/rule_engine.py
 
 # --- [AI-2026-11-10] 移除 Playwright 调试缓存（10-12 遗留浏览器截图/yml，公开仓不应含） ---
 .playwright-mcp/
+
+# --- 本地专用分析模块 / 实验性脚本（开源版不需要，不上传）---
+#   下列模块仅供本地/部署环境使用，公开仓不包含；磁盘文件照常保留。
+ArbDashboard/backend/services/holding_service.py
+ArbDashboard/backend/services/penetration_service.py
+ArbDashboard/backend/services/india_valuation_service.py
+ArbDashboard/backend/holding_valuation/
+ArbDashboard/backend/oil_quarter/
+ArbDashboard/frontend/src/views/Penetration.vue
+ArbDashboard/frontend/src/views/OilPenetration.vue
+ArbDashboard/frontend/src/views/HoldingAnalysis.vue
+ArbDashboard/frontend/src/components/shared/RtHoldingTable.vue
