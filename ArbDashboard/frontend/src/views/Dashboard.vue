@@ -63,6 +63,12 @@
             <n-input v-model:value="searchKeyword" placeholder="搜索代码/名称..." class="search-input" size="small" clearable />
           </div>
 
+          <!-- [2026-12-06 东哥拍板] 实时估值空白自解释：整列同时为空时给一行总说明，
+               避免把「A股休市」误当成「程序坏了」（每次长假都要排查一次）。 -->
+          <div v-if="rtClosedHint" class="rt-closed-hint">
+            <span class="rt-closed-dot"></span>{{ rtClosedHint }}
+          </div>
+
           <div class="table-scroll-wrapper">
             <n-data-table
               :columns="columns"
@@ -369,11 +375,50 @@ const allColumns: DataTableColumns<any> = [
           h('span', { class: 'freeze-badge', title: row.rt_frozen_note || '收盘冻结估值' }, '冻')
         ])
       } else if (row.rt_val && row.rt_val > 0) {
-        top = h('span', { class: cellCls, onClick, title: tip }, row.rt_val.toFixed(4))
+        // [2026-12-06] 与 8001 主看板同口径：商品期货(AG0/M0)盘后回退行透传 ag0_asof/m0_asof，
+        //   加「截至 MM-DD」小字，杜绝旧行被当今日静默使用（11-27 白银事故的止血展示）。
+        const asof = row.ag0_asof || row.m0_asof
+        if (asof) {
+          top = h('div', { class: cellCls, onClick, title: tip, style: 'line-height:1.3;' }, [
+            h('div', {}, row.rt_val.toFixed(4)),
+            h('div', {
+              style: 'font-size:10px;color:#ea580c;margin-top:1px;',
+              title: '期货官方收盘结算数据截止日（当日官方行未入库，暂用最近交易日）'
+            }, '截至 ' + String(asof).slice(5)),
+          ])
+        } else {
+          top = h('span', { class: cellCls, onClick, title: tip }, row.rt_val.toFixed(4))
+        }
       } else if (row.rt_unavailable === 'FUTU') {
         top = h('span', { class: cellCls, style: 'color:#f59e0b;font-size:11px;', onClick, title: tip }, '缺FUTU')
       } else {
-        top = h('span', { class: cellCls, onClick, title: tip }, '-')
+        // [2026-12-06] 空白自解释：后端 rt_status 给出「为什么没有值」，此处只做展示。
+        //   休市类（a_closed / target_closed）用灰色、可疑类（no_quote）用橙色——颜色即分级。
+        const st = row.rt_status || ''
+        const stTxt = row.rt_status_text || ''
+        if (st === 'a_closed') {
+          top = h('span', {
+            class: cellCls, style: 'color:#9ca3af;font-size:11px;', onClick,
+            title: `${stTxt} · A股与标的市场均休市（周末/法定节假日），开市后自动恢复，非故障`
+          }, '休')
+        } else if (st === 'target_closed') {
+          top = h('span', {
+            class: cellCls, style: 'color:#9ca3af;font-size:11px;', onClick,
+            title: `${stTxt} · 标的市场休市（A股照常交易），标的市场开市后自动恢复，非故障`
+          }, '休')
+        } else if (st === 'no_quote') {
+          top = h('span', {
+            class: cellCls, style: 'color:#f59e0b;font-size:11px;', onClick,
+            title: `${stTxt} · 标的市场在交易却取不到报价，需查数据源`
+          }, '无')
+        } else if (st === 'unknown') {
+          top = h('span', {
+            class: cellCls, style: 'color:#f59e0b;font-size:11px;', onClick,
+            title: `${stTxt} · 无法判断标的交易所，需补映射`
+          }, '?')
+        } else {
+          top = h('span', { class: cellCls, onClick, title: tip }, '-')
+        }
       }
       // [AI-2026-10-10] 主看板移除原油持仓口径小字：rt_val 列不再追加"持仓实时估值(Model B)"小字
       return top
@@ -731,6 +776,22 @@ const twoLineTitle = (main: string, sub: string, align: string = 'center') =>
     h('div', { style: 'font-size: 9px; color: #6b7d70; font-weight: 400;' }, sub),
   ])
 
+// [2026-12-06 东哥拍板] 实时估值整列同时为空时，用一行话说明原因，替代 52 个「-」的沉默。
+//   判据只看后端 rt_status，不在前端猜日历（前端没有权威 A 股日历，猜就是第二真相源）。
+const rtClosedHint = computed(() => {
+  const rows = (filteredTableData.value || []) as any[]
+  if (!rows.length) return ''
+  const sts = rows.map(r => r.rt_status || '')
+  if (sts.every(s => s === 'a_closed')) {
+    return 'A股与标的市场均休市（周末 / 法定节假日）· 实时估值冻结，开市后自动恢复，这不是故障'
+  }
+  const closedCnt = sts.filter(s => s === 'target_closed').length
+  if (closedCnt === rows.length) {
+    return '标的市场休市（A股照常交易）· 实时估值暂停，标的市场开市后自动恢复'
+  }
+  return ''
+})
+
 const columns = computed<DataTableColumns<any>>(() => {
   // 深拷贝以便动态修改表头
   let cols = allColumns.map(c => ({...c}))
@@ -860,6 +921,21 @@ const tableScrollX = computed(() => {
   background: #fefdfa;
 }
 .search-input { width: 170px; margin-left: 12px; flex-shrink: 0; }
+/* [2026-12-06] 实时估值整列空白时的总说明条：浅灰、不抢眼，但一眼能看出「休市 ≠ 故障」 */
+.rt-closed-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  font-size: 12px;
+  color: #6b7280;
+  background: #f6f7f5;
+  border-bottom: 1px solid #e2dac7;
+}
+.rt-closed-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: #9ca3af; flex-shrink: 0;
+}
 .stat-card {
   background: #fefdfa;
   border: 1px solid #e2dac7;

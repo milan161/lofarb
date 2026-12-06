@@ -106,6 +106,11 @@ class MarketDataService:
         # [V10.1] 熔断器冷却：{source_key: tripped_at_timestamp}
         self._source_tripped: Dict[str, float] = {}
 
+        # [2026-12-06 东哥拍板] 标的开市判定缓存 {(日期, 符号): bool}，跨日自动失效（TTL=当日）。
+        #   52 只基金 × 每轮取价都查一次交易所日历代价不低（exchange_calendars 首次加载很重），
+        #   按天缓存后一天只算一次；超 1024 条整体清空即可，无需定时器。
+        self._mkt_open_cache: Dict[Any, bool] = {}
+
         # [AI-2026-08-03] 云端看板模式（ARM 无人值守）：富途必须自动连接且断线自愈。
         # 原实现只在启动时 reconnect 一次，OpenD 若晚起/重启/掉线就永久 disabled，无人可点按钮 → 看板实时源全废。
         # 改为常驻守护线程：巡检 disabled/connected，掉线即重连（重连前顺带清富途熔断），失败指数退避。
@@ -338,19 +343,104 @@ class MarketDataService:
             'tripped': {k: v for k, v in self._source_tripped.items()},
         }
 
+    # ── [2026-12-06 东哥拍板] 标的开市判断 + 日历按天缓存（替代原 A 股日期级总闸）──
+    # CME Globex 近 24h 品种：只有「北京时间周六 06:00 之后 ~ 周一 07:00 之前」无盘，
+    # 另每日 06:00-07:00 北京（ET 17:00-18:00）为结算维护。冬令时换算，夏令时整体早 1 小时。
+    _FUTURES_23H = frozenset({'MGC', 'MCL', 'MES', 'MNQ', 'GC', 'CL', 'SI', 'HG', 'ES', 'NQ', 'NK'})
+    # 新浪合成指数符号 → 交易所（symbol_to_exchange 不认下划线形式，会误判成"无法识别"）
+    _ZNB_EX = {'znb_dax': 'XSWX', 'znb_cac': 'XSWX', 'znb_nky': 'JPX', 'znb_topix': 'JPX'}
+
+    @staticmethod
+    def _norm_symbol(symbol: str) -> str:
+        """与 get_realtime_quote 主体同一套归一化（^前缀 / 地区后缀 / SH-SZ 前缀），供缓存与判市用。"""
+        s = (symbol or '').strip().upper().lstrip('^')
+        for suffix in ('-EU', '-JP', '-HK'):
+            if s.endswith(suffix):
+                s = s[:-len(suffix)]
+                break
+        if len(s) > 2 and s[:2] in ('SH', 'SZ') and s[2:].isdigit():
+            s = s[2:]
+        return s
+
+    def market_open(self, symbol: str) -> bool:
+        """公开入口：该标的所属市场「今天」是否开市（供展示层解释空白原因）。"""
+        return self._target_market_open(self._norm_symbol(symbol))
+
+    def _target_market_open(self, symbol: str) -> bool:
+        """日历结果按 (日期, 符号) 缓存，跨日自动失效（TTL = 当日 24:00，无需定时清理）。"""
+        import datetime as _dt
+        today = _dt.date.today()
+        key = (today.isoformat(), symbol)
+        hit = self._mkt_open_cache.get(key)
+        if hit is not None:
+            return hit
+        val = self._calc_market_open(symbol, today)
+        if len(self._mkt_open_cache) > 1024:
+            self._mkt_open_cache.clear()
+        self._mkt_open_cache[key] = val
+        return val
+
+    def _calc_market_open(self, symbol: str, today) -> bool:
+        import datetime as _dt
+        # ① 期货（Globex 近 24h）：周日整天无盘；周六 06:00 后无盘；每日 06:00-07:00 维护
+        if symbol in self._FUTURES_23H:
+            wd, hm = today.weekday(), _dt.datetime.now().hour * 60 + _dt.datetime.now().minute
+            if wd == 6:
+                return False
+            if wd == 5:
+                return hm < 6 * 60
+            return not (6 * 60 <= hm < 7 * 60)
+        # ② 其余按交易所日历
+        try:
+            from arbcore.utils.market_calendar import symbol_to_exchange, is_trading_day
+            ex = self._ZNB_EX.get(symbol.lower())
+            if not ex:
+                # symbol_to_exchange 不认的形态：日股 2644.T / 伦股 BRNT.L / 港股 5 位代码 00700
+                if symbol.endswith('.T'):
+                    ex = 'JPX'
+                elif symbol.endswith('.L'):
+                    ex = 'LSE'
+                elif symbol.isdigit() and len(symbol) == 5:
+                    ex = 'XHKG'
+                else:
+                    ex = symbol_to_exchange(symbol)
+            if ex:
+                return bool(is_trading_day(ex, today))
+        except Exception as e:
+            logger.debug(f"[MDS] {symbol} 交易所日历判定异常: {e}")
+        # ③ 无法识别（港股 5 位代码 / 2644.T / BRNT.L 等）→ 维持旧口径：跟 A 股日历（保守，不放开）
+        try:
+            from arbcore.utils import is_a_share_trading_day
+            return bool(is_a_share_trading_day())
+        except Exception:
+            return True
+
     def get_realtime_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """获取实时行情
-        
+        """[2026-12-06] 统一入口：先判标的市场是否开市，休市则零网络请求直接 None。"""
+        _sym = self._norm_symbol(symbol)
+        if not _sym:
+            return None
+        if not self._target_market_open(_sym):
+            logger.debug(f"[MDS] {_sym} 所属市场今日休市，跳过取价（零请求）")
+            return None
+        return self._get_realtime_quote_impl(symbol)
+
+    def _get_realtime_quote_impl(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """获取实时行情（原主体）
+
         [统一格式] 处理完整符号（如 ^INDA-EU → INDA）
         - 去掉 ^ 前缀
         - 去掉 -EU, -JP, -HK 等地区后缀
         """
         import datetime
-        from arbcore.utils import is_a_share_trading_day
-        # [V10.4] A 股休市日（含法定节假日）不获取实时数据
-        if not is_a_share_trading_day():
-            return None
-            
+        # [2026-12-06 东哥拍板] 原 V10.4「A 股休市日不获取实时数据」的**日期级总闸已拆除**，
+        #   改为按【标的所属市场】判断（见 _target_market_open）。总闸的真实目的是
+        #   「没人在看时别反复爬数据」，但它把周末+法定假日 33.7% 的时间、以及
+        #   「A 股休市而美股/日经/期货照开」的长假（如 2027 春节 6 个工作日）一起黑了，
+        #   导致节后跳空无从预判。改后：标的休市 → 零请求直接 None（比总闸更省请求）；
+        #   标的开市 → 走原 IB/富途/新浪路径，逻辑一行未动。
+        # 🔴 信号侧不变：8001 trading_session_gate(09:15-15:05) 与 SmartMonitor 取价未动；
+        #   标的休市时本函数仍返回 None，绝不拿陈旧价喂出假折价。
         symbol = symbol.strip().upper().lstrip('^')
         # 去掉地区后缀（如 -EU, -JP, -HK）
         for suffix in ['-EU', '-JP', '-HK']:

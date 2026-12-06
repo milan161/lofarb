@@ -306,6 +306,86 @@ def _fetch_holding_names(symbols) -> Dict[str, str]:
         return {}
 
 
+# [2026-12-06 东哥拍板] 实时估值空白必须能自解释。
+#   背景：东哥看到主看板一片 '-' 时，无法区分「程序坏了」「境外假期」「A股休市」三种情况，
+#   每次长假都要来问一次。故为每只基金输出 rt_status 枚举 + 中文短说明，前端据此显示标记。
+#   口径（只描述**为什么没有值**，不改变任何取数/计算逻辑）：
+#     ok            = 有 rt_val（正常）
+#     a_closed      = A股非交易日（周末/法定节假日）→ 全局门禁，52 只同时空
+#     target_closed = A股开市但篮子里有交易所休市（美股/日股/港股假日）→ 只影响相关基金
+#     no_quote      = A股与标的都开市却取不到报价 → ⚠️ 这才可能是数据源/程序问题
+#     futu_off      = 依赖 FUTU 但本地未连（沿用 rt_unavailable='FUTU'）
+#   判定顺序不能反：先 a_closed（全局），再 target_closed（按篮子交易所），最后才 futu_off / no_quote。
+#   宁可把原因说得宽松（"标的休市"），也不要误报"故障"——误报会让东哥白排查一次。
+#   🔴 必须用 is_a_share_trading_day()（与门禁同源），不能用本函数的 trading_day 变量：
+#      后者判据是「exchange_rate 最新行有无中间价」，周末最新行永远是上周五 ⇒ 恒 True，
+#      会把「A股休市」误标成「美股休市」（12-06 实测 40 只全错）。
+#   🔴 futu_off 必须排在 target_closed 之后：否则周末 7 只依赖 FUTU 的基金会报「缺FUTU」，
+#      而真实原因是休市（12-06 实测误报 7 只）。
+_EX_LABEL = {'NYSE': '美股', 'NASDAQ': '美股', 'XHKG': '港股', 'JPX': '日股',
+             'A_SHARE': 'A股', 'XSWX': '欧股'}
+# 新浪合成指数（znb_*）不在 symbol_to_exchange 的映射里，会被当成"无法识别→按开市处理"，
+# 导致周末/欧洲假日被误判为 no_quote（12-06 实测 159561/513030/513080 三只）。
+_ZNB_EX = {
+    'znb_dax': 'XSWX', 'znb_cac': 'XSWX', 'znb_sx5e': 'XSWX', 'znb_ftse': 'XSWX',
+    'znb_topix': 'JPX', 'znb_nky': 'JPX', 'znb_hsi': 'XHKG',
+    'znb_spx': 'NYSE', 'znb_ndx': 'NASDAQ', 'znb_dji': 'NYSE',
+}
+
+
+def _rt_blank_reason(symbols, has_rt_val: bool, futu_off: bool = False):
+    """返回 (status, text)：解释「实时估值为什么是空白」。见上方口径注释。
+
+    [2026-12-06] 拆掉 A 股日期级总闸后，这里必须区分两种情况：
+      · A 股休市 **且标的也休市** → a_closed（周末/长假，整块冻结，正常）
+      · A 股休市 **但标的有盘**  → no_quote（该有值却没有，是真问题，别再拿"A股休市"糊过去）
+    """
+    if has_rt_val:
+        return ('ok', '')
+    try:
+        from arbcore.utils import is_a_share_trading_day as _a_td
+        from arbcore.utils.market_calendar import is_trading_day as _mkt_td, symbol_to_exchange
+        a_closed = not _a_td()
+    except Exception:
+        return ('unknown', '日历不可用')
+
+    syms = [s for s in (symbols or []) if s and str(s).strip() not in ('', '-')]
+    if not syms:
+        return ('futu_off', '缺FUTU') if futu_off else ('no_quote', '篮子为空')
+
+    import datetime as _dt
+    today = _dt.date.today()
+    closed_labels, open_cnt = [], 0
+    for s in syms:
+        try:
+            ex = _ZNB_EX.get(str(s).strip().lower()) or symbol_to_exchange(s)
+        except Exception:
+            ex = None
+        if not ex:
+            continue
+        try:
+            if _mkt_td(ex, today):
+                open_cnt += 1
+            else:
+                lab = _EX_LABEL.get(ex, ex)
+                if lab not in closed_labels:
+                    closed_labels.append(lab)
+        except Exception:
+            open_cnt += 1
+
+    if a_closed and not open_cnt:
+        return ('a_closed', 'A股休市')
+    if a_closed and open_cnt:
+        return ('no_quote', '源无报价')
+    if closed_labels and not open_cnt:
+        return ('target_closed', '/'.join(closed_labels) + '休市')
+    if futu_off:
+        return ('futu_off', '缺FUTU')
+    if open_cnt:
+        return ('no_quote', '源无报价')
+    return ('unknown', '标的未分类')
+
+
 # [AI-2026-08-17] 判断某基金实时估值是否依赖 FUTU 行情源：其估值依赖的全部 symbol
 #   （篮子权重 fund_basket_weights + YAML trade_etf + related_index + valuation_portfolio）中，
 #   任一在 source_routing 里被路由到 'FUTU'（即非 IB 核心标的）。
@@ -1140,9 +1220,10 @@ def _build_index_daily_backup(symbols: List[str], conn, now) -> Dict[str, Dict[s
     rows = conn.execute(f"""
         SELECT symbol,
             MAX(CASE WHEN rn = 1 THEN close END) as latest_close,
-            MAX(CASE WHEN rn = 2 THEN close END) as prev_close
+            MAX(CASE WHEN rn = 2 THEN close END) as prev_close,
+            MAX(CASE WHEN rn = 1 THEN date END) as latest_date
         FROM (
-            SELECT symbol, close,
+            SELECT symbol, close, date,
                 ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) as rn
             FROM index_history
             WHERE symbol IN ({placeholders})
@@ -1153,13 +1234,17 @@ def _build_index_daily_backup(symbols: List[str], conn, now) -> Dict[str, Dict[s
 
     # 3. 计算真实涨跌幅
     db_data = {}
-    for symbol, latest_price, prev_price in rows:
+    for symbol, latest_price, prev_price, latest_date in rows:
         if latest_price and latest_price > 0:
             if prev_price and prev_price > 0 and prev_price != latest_price:
                 pct = (latest_price - prev_price) / prev_price * 100
             else:
                 pct = 0.0  # 只有一条记录或价格平盘
-            db_data[symbol] = {"price": latest_price, "pct": round(pct, 4)}
+            # [2026-12-06] 带出收盘日 + 来源标记：下游 3.2「简化指数估值」据此判「是不是今天的行情」，
+            # 避免把「上周五收盘 vs 上周四收盘」当成今天的涨跌幅再用净值乘一遍（双算）。
+            db_data[symbol] = {"price": latest_price, "pct": round(pct, 4),
+                               "date": str(latest_date)[:10] if latest_date else '',
+                               "src": "db_backup"}
 
     # 3.5 [FIX] 当清洗后的符号在数据库中没有数据时，尝试用原始符号查询
     # 例如: 930713.CSI -> 映射到 399006，但399006没有数据，而930713.CSI有数据
@@ -1176,9 +1261,10 @@ def _build_index_daily_backup(symbols: List[str], conn, now) -> Dict[str, Dict[s
             rows2 = conn.execute(f"""
                 SELECT symbol,
                     MAX(CASE WHEN rn = 1 THEN close END) as latest_close,
-                    MAX(CASE WHEN rn = 2 THEN close END) as prev_close
+                    MAX(CASE WHEN rn = 2 THEN close END) as prev_close,
+                    MAX(CASE WHEN rn = 1 THEN date END) as latest_date
                 FROM (
-                    SELECT symbol, close,
+                    SELECT symbol, close, date,
                         ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) as rn
                     FROM index_history
                     WHERE symbol IN ({placeholders2})
@@ -1187,7 +1273,7 @@ def _build_index_daily_backup(symbols: List[str], conn, now) -> Dict[str, Dict[s
                 GROUP BY symbol
             """, orig_symbols_to_query).fetchall()
             
-            for symbol, latest_price, prev_price in rows2:
+            for symbol, latest_price, prev_price, latest_date in rows2:
                 if latest_price and latest_price > 0:
                     if prev_price and prev_price > 0 and prev_price != latest_price:
                         pct = (latest_price - prev_price) / prev_price * 100
@@ -1195,7 +1281,9 @@ def _build_index_daily_backup(symbols: List[str], conn, now) -> Dict[str, Dict[s
                         pct = 0.0
                     for clean_sym, orig_sym in clean_to_orig.items():
                         if orig_sym == symbol:
-                            db_data[clean_sym] = {"price": latest_price, "pct": round(pct, 4)}
+                            db_data[clean_sym] = {"price": latest_price, "pct": round(pct, 4),
+                                                  "date": str(latest_date)[:10] if latest_date else '',
+                                                  "src": "db_backup"}
                             break
 
     # 4. 映射回原始 symbols
@@ -2880,6 +2968,17 @@ class FundService:
                         nav_home = float(metrics.get('nav', 0))
                         if nav_home > 0:
                             idx_data = index_changes_map.get(rel_idx)
+                            # [2026-12-06 东哥拍板] 数据驱动守卫：DB 备用源拿到的涨跌幅必须**是今天的**。
+                            # 周末/节假日 latest=上周五收盘、prev=上周四收盘 ⇒ pct 是上周五的涨跌幅，
+                            # 而 nav_home 也是上周五净值（已含那天的涨跌）⇒ 乘一遍就是双算。
+                            # 实证：513800 周日 1.7686×(1−0.95×1.73%) = 1.7395，溢价由 −0.20% 翻成 +1.15%。
+                            # 只有「收盘日 == 今天」才允许参与实时估值；否则 rt_val 留空（前端显 '-'）。
+                            if isinstance(idx_data, dict) and idx_data.get('src') == 'db_backup':
+                                _idx_d = str(idx_data.get('date') or '')[:10]
+                                if _idx_d != datetime.now().strftime('%Y-%m-%d'):
+                                    logger.debug(f"[{code}] 指数 {rel_idx} 备用源收盘日 {_idx_d or '-'} 非今日，"
+                                                 f"不参与实时估值（避免把上一交易日的涨跌再乘一遍）")
+                                    idx_data = None
                             if idx_data is not None and isinstance(idx_data, dict):
                                 pct = idx_data.get('pct', 0.0)
                                 # [V10.15] pct!=0：用实时涨跌幅计算 rt_val
@@ -3259,6 +3358,28 @@ class FundService:
                     _fr = getattr(self.market_data_service, 'futu_reader', None)
                     if _fr is not None and getattr(_fr, 'disabled', False):
                         fund_dict['rt_unavailable'] = 'FUTU'
+
+                # [2026-12-06 东哥拍板] 空白自解释：rt_status / rt_status_text（口径见 _rt_blank_reason）
+                _rt_syms = set(basket_symbols_by_fund.get(code, set()) or ())
+                _rt_te = _trade_etf_of(code)
+                if _rt_te:
+                    _rt_syms.add(_rt_te)
+                _rt_ri = _normalize_empty_symbol(fund.get('related_index', '') if hasattr(fund, 'get') else '')
+                if _rt_ri:
+                    _rt_syms.add(_rt_ri)
+                _rt_st, _rt_txt = _rt_blank_reason(
+                    _rt_syms, bool(metrics.get('rt_val')),
+                    futu_off=(fund_dict.get('rt_unavailable') == 'FUTU'),
+                )
+                fund_dict['rt_status'] = _rt_st
+                fund_dict['rt_status_text'] = _rt_txt
+                # [2026-12-06] 商品 TAB（161226/159985）非交易日按「最近已收盘交易日」出参考估值：
+                #   值是真值、日期不是今天 ⇒ 状态降级为 asof，前端标「旧」+「截至 MM-DD」，
+                #   绝不与今日实时值混淆（11-27 白银事故同源纪律）。
+                _asof = metrics.get('ag0_asof') or metrics.get('m0_asof')
+                if _rt_st == 'ok' and _asof:
+                    fund_dict['rt_status'] = 'asof'
+                    fund_dict['rt_status_text'] = '截至 %s' % str(_asof)[:10]
 
                 # 精度处理
                 for k in ['price', 'nav', 'static_val', 'rt_val']:
