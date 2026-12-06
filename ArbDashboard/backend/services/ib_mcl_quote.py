@@ -40,7 +40,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,39 @@ DEFAULT_WAIT_SEC = 3.0      # 首次取价最多等 3s 拿 tick
 # 本轮只接 MCL（NYMEX 实时；CL 同有权限但本轮未接白名单，仍走新浪；MGC/GC COMEX 无权限）
 # 要加 CL 属改交易参数，须东哥授权。
 REALTIME_ROOTS = {"MCL"}
+
+
+# ── [2026-12-06 东哥定] 交易时段门控：休市/周末完全不碰 IB ──────────────────
+# 背景：周末不开盘，根本没有实时行情需求，但原实现守护线程每 2s 连 4001、前端每
+#   20s 轮询 × 3 合约各等 3s，IB Gateway 没开时日志疯狂刷 warning、取价白白变慢。
+#   东哥问"周末没必要检测 IB 开不开"——对，直接按美东交易日历门控，休市即熔断。
+# 口径（美东时区，NYMEX MCL 近似 23×5）：
+#   · 休市：美东周六全天 + 周日 18:00 前 + 每日 17:00-18:00 维护窗 → 不连 IB，秒回退新浪；
+#   · 开盘：美东周日 18:00 → 周五 17:00 → 正常走 IB 实时（连不上才退避重连）。
+#   用美东日历判断，避免北京时间周六上午误判（那其实是美东周五盘、有实时价）。
+try:
+    from zoneinfo import ZoneInfo
+    _ET = ZoneInfo("America/New_York")
+except Exception:  # pragma: no cover
+    _ET = None
+
+
+def _mcl_market_open(now: datetime = None) -> bool:
+    """美东时间判断 MCL(NYMEX) 当前是否可能有实时行情。判断失败保守返回 True（不误停实时价）。"""
+    try:
+        if now is None:
+            now = datetime.now(_ET) if _ET else datetime.now()
+        et = now.astimezone(_ET) if (_ET and now.tzinfo is None) else now
+        wd = et.weekday()  # 0=Mon .. 6=Sun
+        if wd == 5:            # 周六全天休市
+            return False
+        if wd == 6 and et.hour < 18:   # 周日 18:00 前休市
+            return False
+        if et.hour == 17:      # 每日 17:00-18:00 结算维护窗
+            return False
+        return True
+    except Exception:
+        return True  # 时区/日历异常时保守：照常尝试 IB，不因判断失败误停实时价
 
 
 def normalize_month(contract: str) -> str:
@@ -152,6 +185,11 @@ class MCLQuoteService:
         self._started = False
         self._stop = threading.Event()
         self._daemon = None
+        # [2026-12-06 降噪] 断线重连指数退避：2s→4→8→16→30s 上限。
+        #   IB Gateway 未开时原实现每 2s 连一次、每 8s 刷一条"握手超时"warning，
+        #   前端 20s 轮询 × 3 合约又各等 3s → 日志刷屏且取价慢。改退避后静默。
+        self._reconnect_interval = 2.0
+        self._MAX_RECONNECT = 30.0
 
     # ── 后台守护 ─────────────────────────────────────────────
     def start(self):
@@ -166,11 +204,18 @@ class MCLQuoteService:
     def _guard(self):
         while not self._stop.is_set():
             try:
+                if not _mcl_market_open():
+                    # [2026-12-06] 休市/周末：零握手，60s 巡检一次等开盘；已连的保留不断开
+                    #   （连着只是空耗，但断开重连成本更高；休市期间无 tick 自然陈旧回退新浪）。
+                    self._stop.wait(60.0)
+                    continue
                 if not self._connected():
                     self._connect()
             except Exception as e:
-                logger.warning("[mcl-quote] 守护重连异常: %s", e)
-            time.sleep(2.0)
+                logger.debug("[mcl-quote] 守护重连异常: %s", e)
+            # [2026-12-06 降噪] 未连按退避间隔、连上转 2s 巡检；Event.wait 可被 stop 立即唤醒。
+            delay = self._reconnect_interval if not self._connected() else 2.0
+            self._stop.wait(delay)
 
     def _connected(self) -> bool:
         c = self._client
@@ -183,7 +228,8 @@ class MCLQuoteService:
         try:
             c.connect(HOST, PORT, clientId=CLIENT_ID)
         except Exception as e:
-            logger.warning("[mcl-quote] 连接 4001 失败: %s", e)
+            self._reconnect_interval = min(self._reconnect_interval * 2, self._MAX_RECONNECT)
+            logger.debug("[mcl-quote] 连接 4001 失败: %s", e)  # 降噪：改为 debug，退避拉长即可
             return
         threading.Thread(target=c.run, daemon=True, name="ib-mcl-quote-client").start()
         if not c.ready.wait(timeout=CONNECT_WAIT_SEC):
@@ -191,13 +237,15 @@ class MCLQuoteService:
                 c.disconnect()
             except Exception:
                 pass
-            logger.warning("[mcl-quote] 连接握手超时")
+            self._reconnect_interval = min(self._reconnect_interval * 2, self._MAX_RECONNECT)
+            logger.debug("[mcl-quote] 连接握手超时")  # 降噪：IB 没开是常态，不再每次刷 warning
             return
         with self._lock:
             self._client = c
             self._mode = None
             subs = list(self._subs.keys())
             self._subs.clear()      # 重连后 reqId 需重新发，先清
+        self._reconnect_interval = 2.0  # 连上立即复位退避，网络恢复后秒级重连
         c.reqMarketDataType(1)      # LIVE（只认实时，回落 type3 会被拒）
         for contract in subs:
             self._subscribe(contract)
@@ -257,6 +305,10 @@ class MCLQuoteService:
         contract = str(contract or "").strip()
         if not contract:
             raise ValueError("合约月为空")
+        # [2026-12-06] 休市/周末：秒退让调用方回退新浪，不 start 守护、不白等 3s。
+        #   周末不开盘无实时价可言，IB 开没开都不该等——这是刷屏+慢取价的总根源。
+        if not _mcl_market_open():
+            raise RuntimeError("IB MCL 休市（周末/维护窗），走新浪回退")
         self.start()
         deadline = time.monotonic() + wait_sec
         while True:
