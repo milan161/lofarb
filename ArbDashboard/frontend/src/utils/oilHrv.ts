@@ -20,6 +20,8 @@ export interface HrvContract {
   valid_weight_sum?: number | null
   cl_now?: number | null
   fx_now?: number | null
+  /** 基准日汇率（今日中间价缺失时后端 fx_status='today_mid_missing'，份数反算退它） */
+  fx_point?: number | null
   lof_price?: number | null
   lof_price_source?: string | null
   realtime_premium?: number | null
@@ -101,15 +103,24 @@ export function modalPriceSegOf(first: HrvContract | null): { price: string; src
 }
 
 /**
- * 每 1 手 MCL → 应买 LOF 份数 = 100桶 × CL实时价 × 中间价(usd_cny_mid) ÷ (实时估值 × β)
- * 缺任一输入返回 null（宁缺毋假，不兜底猜）。
+ * 每 1 手 MCL → 应买 LOF 份数 = 100桶 × CL实时价 × 汇率 ÷ (实时估值 × β)
+ *
+ * [2026-12-06 修复] 汇率必须与 hrv 分母同口径，否则整列空白：
+ *   后端 hrv = base_nav × (1 + total_change)，其中 total_change 含 r_fx_rt = fx_now/fx_point − 1。
+ *   - fx_now 有值（fx_status='ok'）⇒ hrv 已含汇率变动 ⇒ 分子用 fx_now（原行为不变）
+ *   - fx_now 缺失（fx_status='today_mid_missing'，周末 / DB 未刷今日 usd_cny_mid）⇒
+ *     后端强制 r_fx_rt=0、hrv 不含汇率变动 ⇒ 分子必须退基准日汇率 fx_point
+ *     （若仍要求 fx_now，周末"每手MCL→份数"整列显示 `-`，东哥 2026-12-06 报障）。
+ * 缺任一必需输入返回 null（宁缺毋假，不兜底猜）。
  */
 export function perLotShares(c: HrvContract | null | undefined): number | null {
   if (!c || c.hrv == null || c.valid_weight_sum == null || c.valid_weight_sum <= 0) return null
   const cl = c.cl_now
-  const fx = c.fx_now
-  if (cl == null || fx == null || fx <= 0) return null
-  return Math.round((100 * cl * fx) / (c.hrv * c.valid_weight_sum))
+  const fxNow = c.fx_now != null && Number(c.fx_now) > 0 ? Number(c.fx_now) : null
+  const fxPoint = c.fx_point != null && Number(c.fx_point) > 0 ? Number(c.fx_point) : null
+  const fx = fxNow ?? fxPoint
+  if (cl == null || Number(cl) <= 0 || fx == null) return null
+  return Math.round((100 * Number(cl) * fx) / (c.hrv * c.valid_weight_sum))
 }
 
 /** N 手 MCL → 份数 */
