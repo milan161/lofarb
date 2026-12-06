@@ -1657,6 +1657,17 @@ async def get_fund_history(code: str):
     return {"status": "ok", "data": data,
             "today": _today.strftime('%Y-%m-%d'), "trading_today": _trading}
 
+# [2026-12-06 东哥拍板] 详情页「实时折价曲线」单帧快照：砸单口径（003_1 §3.1 表2）
+#   open_premium = LOF卖一/Safe − 1（砸单开仓）、close_premium = LOF买一/Peg − 1（砸单平仓），
+#   前端 15s 轮询拼曲线。曲线只用弹窗打开期间轮询，关窗即停，零常驻负担。
+@app.get("/api/fund/{code}/rt_premium_tick")
+async def get_rt_premium_tick(code: str):
+    try:
+        return {"status": "ok", "data": fund_service.get_rt_premium_snapshot(code)}
+    except Exception as e:
+        logger.error(f"[rt_premium_tick] {code} 快照失败: {e}")
+        return {"status": "error", "message": str(e)}
+
 # [AI-2026-08-04] 单基金「核对静态估值」：替代已移除的全局重算。补采该基金近 days 个交易日
 # 价格+净值（级联底层ETF日价），再重算 static_val。对应前端历史弹窗「核对静态估值」按钮。
 @app.post("/api/fund/{code}/reconcile_static_val")

@@ -16,6 +16,11 @@ export function getFundHistory(code: string) {
   return client.get(`/api/fund/${code}/history`)
 }
 
+/** [2026-12-06 东哥拍板] 详情页实时折价曲线单帧快照：砸单口径（LOF卖一/Safe−1、LOF买一/Peg−1） */
+export function getRtPremiumTick(code: string) {
+  return client.get(`/api/fund/${code}/rt_premium_tick`)
+}
+
 /** [AI-2026-08-04] 单基金「核对静态估值」：补采近 days 个交易日价格/净值（级联底层ETF日价）并重算静态估值 */
 export function reconcileStaticVal(code: string, days: number = 10) {
   return client.post(`/api/fund/${code}/reconcile_static_val?days=${days}`)

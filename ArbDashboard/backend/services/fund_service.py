@@ -1839,6 +1839,167 @@ class FundService:
         finally:
             conn.close()
 
+    def get_rt_premium_snapshot(self, code: str) -> Dict[str, Any]:
+        """[2026-12-06 东哥拍板] 8000 详情页「实时折价曲线」单帧快照（前端 15s 轮询拼曲线）。
+
+        口径 = 003_1 §3.1 表2 砸单两行：
+          open_premium  = LOF卖一 / Safe − 1   （砸单开仓：吃卖一立刻买）
+          close_premium = LOF买一 / Peg − 1    （砸单平仓：打买一立刻卖）
+        Safe = 主看板 rt_val 同源估值（对冲腿 ETF 全部取买一 = 对我不利价）；
+        Peg  = 同一公式对冲腿全部取卖一。
+        复用 DynamicValuationCalculator（篮子/魔法内部自动路由），取价/汇率口径与
+        get_unified_dashboard_data 逐项镜像 —— 两边改动必须同步，否则曲线与主看板漂移。
+        期货驱动基金（白银/QDII日本 NK 等）无 ETF 双档盘口 ⇒ safe/peg=None（宁缺毋假）。
+        """
+        out = {
+            'time': datetime.now().strftime('%H:%M:%S'),
+            'fund_code': code,
+            'lof_price': None, 'lof_bid1': None, 'lof_ask1': None,
+            'safe': None, 'peg': None,
+            'open_premium': None, 'close_premium': None,
+        }
+        if not self.market_data_service:
+            return out
+
+        # ── 1. LOF 盘口（与主看板同源：realtime manager，A股5档list→标量） ──
+        try:
+            q = self.market_data_service.get_realtime_quote(code)
+        except Exception:
+            q = None
+        if q:
+            try:
+                if q.get('price') and float(q['price']) > 0:
+                    out['lof_price'] = float(q['price'])
+                _b = _scalar_level(q.get('bid'))
+                _a = _scalar_level(q.get('ask'))
+                if _b and float(_b) > 0:
+                    out['lof_bid1'] = float(_b)
+                if _a and float(_a) > 0:
+                    out['lof_ask1'] = float(_a)
+            except (TypeError, ValueError):
+                pass
+
+        conn = self.db._get_conn()
+        try:
+            # 非交易日无实时行情（get_realtime_quote 亦被日历挡），直接空帧
+            if not _is_trading_day(conn):
+                return out
+            _ensure_daily_snapshot(conn)
+            fund_df = pd.read_sql(
+                "SELECT * FROM unified_fund_list WHERE fund_code=?", conn, params=(code,))
+            if fund_df.empty:
+                return out
+            fund = fund_df.iloc[0]
+            category = str(fund.get('category') or '')
+            # 期货驱动基金（NK/AG0/M0 官方估值口径）无 ETF 双档，Safe/Peg 留空
+            if category in ('QDII日本', '白银', '商品'):
+                return out
+
+            # ── 2. 汇率口径（与主看板逐项一致：在岸价基金禁中间价兜底） ──
+            current_fx = _daily_snapshot.get('usd_cny_mid')
+            if code in EUR_FUND_CODES:
+                current_fx = _daily_snapshot.get('eur_cny_mid')
+            if code in _FUNDS_WITH_SPOT_RATE:
+                _spot_col = 'eur_cny_spot' if code in EUR_FUND_CODES else 'usd_cny_spot'
+                _spot = _daily_snapshot.get(_spot_col) or 0
+                current_fx = _spot if _spot > 0 else 0
+            if not current_fx or current_fx <= 0:
+                return out
+
+            # ── 3. 对冲腿组件：篮子优先，无篮子退 trade_etf（与主看板路由一致） ──
+            basket_df = pd.read_sql(
+                "SELECT underlying_symbol as symbol, weight FROM fund_basket_weights "
+                "WHERE fund_code=? AND date=(SELECT MAX(date) FROM fund_basket_weights WHERE fund_code=?)",
+                conn, params=(code, code))
+            if not basket_df.empty:
+                portfolio = basket_df.to_dict('records')
+            else:
+                trade_etf = _trade_etf_of(code)
+                if not trade_etf:
+                    return out
+                portfolio = [{'symbol': trade_etf, 'weight': 1.0}]
+
+            etfs_bid: Dict[str, float] = {}
+            etfs_ask: Dict[str, float] = {}
+            from arbcore.utils.market_calendar import symbol_to_exchange, is_trading_day as _cal_td
+            _now = datetime.now()
+            for item in portfolio:
+                raw = str(item.get('symbol') or '')
+                base = raw.replace('^', '')
+                for suf in ('-EU', '-JP', '-HK'):
+                    if base.endswith(suf):
+                        base = base[:-len(suf)]
+                        break
+                ex = symbol_to_exchange(raw)
+                if ex and not _cal_td(ex, _now.date()):
+                    continue
+                try:
+                    cq = self.market_data_service.get_realtime_quote(base)
+                except Exception:
+                    cq = None
+                if not cq:
+                    continue
+                _b = _scalar_level(cq.get('bid'))
+                _a = _scalar_level(cq.get('ask'))
+                _p = cq.get('price')
+                try:
+                    _bf = float(_b) if _b and float(_b) > 0 else 0.0
+                    _af = float(_a) if _a and float(_a) > 0 else 0.0
+                    _pf = float(_p) if _p and float(_p) > 0 else 0.0
+                except (TypeError, ValueError):
+                    continue
+                # Safe：买一（缺失退成交价，与主看板一致）；Peg：卖一（缺失退买一/成交价）
+                if _bf > 0:
+                    etfs_bid[base] = _bf
+                elif _pf > 0:
+                    etfs_bid[base] = _pf
+                if _af > 0:
+                    etfs_ask[base] = _af
+                elif _bf > 0:
+                    etfs_ask[base] = _bf
+                elif _pf > 0:
+                    etfs_ask[base] = _pf
+            if not etfs_bid or not etfs_ask:
+                return out
+
+            safe_v = peg_v = None
+            calculator = self._get_calculator()
+            if not basket_df.empty:
+                fund_cfg = {"code": code, "valuation_portfolio": portfolio}
+                res_b = calculator.calculate(fund_cfg, current_fx, etfs_bid)
+                res_a = calculator.calculate(fund_cfg, current_fx, etfs_ask)
+                safe_v = res_b.get('rt_val') if res_b else None
+                peg_v = res_a.get('rt_val') if res_a else None
+            else:
+                # 魔法公式（单 trade_etf，与主看板 trade_etf 备用路径同式）
+                bd = calculator.get_base_data(code)
+                if bd:
+                    nav = float(bd.get('nav', 0) or 0)
+                    hedge = float(bd.get('hedge', 0) or 0)
+                    pos = bd.get('position')
+                    if pos is None or pd.isna(pos):
+                        pos = float(fund.get('pos_ratio') or 0.95)
+                    if nav > 0 and hedge > 0:
+                        b0 = list(etfs_bid.values())[0]
+                        a0 = list(etfs_ask.values())[0]
+                        safe_v = nav * (1.0 - float(pos)) + (b0 * current_fx) / hedge
+                        peg_v = nav * (1.0 - float(pos)) + (a0 * current_fx) / hedge
+
+            if safe_v and float(safe_v) > 0:
+                out['safe'] = round(float(safe_v), 4)
+                if out['lof_ask1']:
+                    out['open_premium'] = round((out['lof_ask1'] / out['safe'] - 1) * 100, 3)
+            if peg_v and float(peg_v) > 0:
+                out['peg'] = round(float(peg_v), 4)
+                if out['lof_bid1']:
+                    out['close_premium'] = round((out['lof_bid1'] / out['peg'] - 1) * 100, 3)
+            return out
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def get_unified_dashboard_data(self, watchlist: List[str] = None, category: str = None) -> List[Dict[str, Any]]:
         """
         [V8.1] 性能大修：SQL 级过滤 + 5秒缓存 + 批量历史查询

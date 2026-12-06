@@ -35,6 +35,17 @@
           </div>
         </div>
 
+        <!-- [2026-12-06 东哥拍板] 实时折价曲线（砸单口径）：3 条线 = LOF价格 / 砸单开仓(卖一/Safe−1) / 砸单平仓(买一/Peg−1)。
+             无 Smart 线（Smart 两条在 8001 实盘页）。弹窗打开期间 15s 轮询，关窗即停。 -->
+        <div class="hd-rt-curve">
+          <div class="hd-rt-head">
+            <span class="hd-rt-title">实时折价曲线（砸单口径）</span>
+            <span class="hd-rt-sub">开仓 = LOF卖一/Safe−1 · 平仓 = LOF买一/Peg−1 · 15s/点</span>
+          </div>
+          <v-chart v-if="rtTicks.length" class="hd-rt-chart" :option="rtChartOption" autoresize />
+          <div v-else class="hd-rt-empty">等待数据（盘中 15s 刷新，盘后/休市无实时点）</div>
+        </div>
+
         <!-- 持仓实时估值（2026-10-08 东哥拍板：替换原「估值明细」表）
              数据源 = useValuationCalculator.holdingRows（valuation_meta 现成字段，含 realtime_quotes），
              表格 = 共享组件 RtHoldingTable，与「实时估值」页那张表**同一个组件**（格式/配色永不走偏）。
@@ -102,12 +113,19 @@ import { ref, computed, watch, onUnmounted, h } from 'vue'
 import { storeToRefs } from 'pinia'
 import { NModal, NTabs, NTabPane, NDataTable, NPagination, NButton, NCollapse, NCollapseItem, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
+import { use } from 'echarts/core'
+import { CanvasRenderer } from 'echarts/renderers'
+import { LineChart } from 'echarts/charts'
+import { TooltipComponent, GridComponent, LegendComponent } from 'echarts/components'
+import VChart from 'vue-echarts'
 import { useFundStore } from '../store'
 import { formatPrice, formatValuation, formatPremium, formatVolume, priceColor, shortDate } from '../utils'
-import { reconcileStaticVal } from '../api'
+import { reconcileStaticVal, getRtPremiumTick } from '../api'
 import { useValuationCalculator } from '../composables/useValuationCalculator'
 // [AI-2026-10-08] 持仓实时价表 = 与「实时估值」页同一个组件（格式/配色/排版唯一来源）
 import { RtHoldingTable } from './shared'
+
+use([CanvasRenderer, LineChart, TooltipComponent, GridComponent, LegendComponent])
 
 const props = defineProps<{
   show: boolean
@@ -404,11 +422,88 @@ const fxRows = computed<any[]>(() => {
   }).filter(Boolean) as any[]
 })
 
+// ── 实时折价曲线（砸单口径，2026-12-06 东哥拍板）──
+// 3 条线：LOF价格 / 砸单开仓(LOF卖一/Safe−1) / 砸单平仓(LOF买一/Peg−1)，无 Smart 线（那两条在 8001）。
+// 弹窗打开期间 15s 轮询 /rt_premium_tick，关窗即停；点值变化才推点（盘后不动就不堆重复点），
+// localStorage 按基金+日期持久化，刷新页面曲线不丢。
+interface RtTick { t: string; price: number | null; open: number | null; close: number | null }
+const rtTicks = ref<RtTick[]>([])
+let rtTimer: ReturnType<typeof setInterval> | null = null
+let rtLastPushAt = 0
+const RT_LS_KEY = 'lofarb_rt_prem_curve_v1'
+const RT_MAX_TICKS = 1200
+
+const _todayStr = () => {
+  const d = new Date()
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+const rtSaveLS = () => {
+  try {
+    localStorage.setItem(RT_LS_KEY, JSON.stringify({ code: props.fundCode, date: _todayStr(), ticks: rtTicks.value.slice(-RT_MAX_TICKS) }))
+  } catch {}
+}
+const rtLoadLS = () => {
+  rtTicks.value = []
+  rtLastPushAt = 0
+  try {
+    const raw = localStorage.getItem(RT_LS_KEY)
+    if (!raw) return
+    const obj = JSON.parse(raw)
+    if (obj?.code === props.fundCode && obj?.date === _todayStr() && Array.isArray(obj.ticks)) {
+      rtTicks.value = obj.ticks.slice(-RT_MAX_TICKS)
+      if (rtTicks.value.length) rtLastPushAt = Date.now()
+    }
+  } catch {}
+}
+const rtFetch = async () => {
+  if (!props.fundCode) return
+  try {
+    const res = await getRtPremiumTick(props.fundCode)
+    const d = res.data?.data
+    if (!d) return
+    if (d.fund_code && d.fund_code !== props.fundCode) return // 切换基金竞态：旧请求丢弃
+    if (d.lof_price == null && d.open_premium == null && d.close_premium == null) return // 空帧不推点
+    const last = rtTicks.value[rtTicks.value.length - 1]
+    const changed = !last || last.price !== d.lof_price || last.open !== d.open_premium || last.close !== d.close_premium
+    if (changed || Date.now() - rtLastPushAt > 120000) {
+      rtTicks.value.push({ t: d.time, price: d.lof_price, open: d.open_premium, close: d.close_premium })
+      rtLastPushAt = Date.now()
+      if (rtTicks.value.length > RT_MAX_TICKS) rtTicks.value.splice(0, rtTicks.value.length - RT_MAX_TICKS)
+      rtSaveLS()
+    }
+  } catch {}
+}
+const rtStop = () => { if (rtTimer) { clearInterval(rtTimer); rtTimer = null } }
+const rtStart = () => {
+  rtStop()
+  rtLoadLS()
+  rtFetch()
+  rtTimer = setInterval(rtFetch, 15000)
+}
+
+const rtChartOption = computed(() => ({
+  grid: { left: 56, right: 56, top: 28, bottom: 24 },
+  legend: { top: 0, left: 56, itemWidth: 14, itemHeight: 2, textStyle: { fontSize: 11, color: '#4b5d52' } },
+  tooltip: { trigger: 'axis', textStyle: { fontSize: 11 } },
+  xAxis: { type: 'category', data: rtTicks.value.map(p => p.t), axisLabel: { fontSize: 10, color: '#6b7d70' }, axisLine: { lineStyle: { color: '#cfd8d2' } } },
+  yAxis: [
+    { type: 'value', scale: true, axisLabel: { fontSize: 10, color: '#6b7d70' }, splitLine: { lineStyle: { color: '#eef2ef' } } },
+    { type: 'value', scale: true, position: 'right', axisLabel: { fontSize: 10, color: '#6b7d70', formatter: (v: number) => v.toFixed(2) + '%' }, splitLine: { show: false } },
+  ],
+  series: [
+    { name: 'LOF价格', type: 'line', yAxisIndex: 0, data: rtTicks.value.map(p => p.price), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#3b82f6' }, itemStyle: { color: '#3b82f6' } },
+    { name: '砸单开仓线', type: 'line', yAxisIndex: 1, data: rtTicks.value.map(p => p.open), showSymbol: false, connectNulls: false, lineStyle: { width: 1.4, type: 'dashed', color: '#ef4444' }, itemStyle: { color: '#ef4444' } },
+    { name: '砸单平仓线', type: 'line', yAxisIndex: 1, data: rtTicks.value.map(p => p.close), showSymbol: false, connectNulls: false, lineStyle: { width: 1.4, type: 'dashed', color: '#22c55e' }, itemStyle: { color: '#22c55e' } },
+  ],
+}))
+
 // 弹窗打开/切换基金：重置视图 + 拉历史；切换 fundCode 也重拉，避免沿用上一支基金的持仓/汇率（串显）
 watch([() => props.show, () => props.fundCode], ([v]) => {
   if (!v) {
     // 弹窗关闭：停轮询（否则定时器泄漏 + 后台白刷 valuation_meta）
     vc.stopPolling()
+    rtStop()
     return
   }
   historyView.value = 'detail'
@@ -421,11 +516,12 @@ watch([() => props.show, () => props.fundCode], ([v]) => {
     vc.fundCode.value = props.fundCode
     vc.fetchValuationMeta()
     vc.startPolling()
+    rtStart()   // [2026-12-06] 实时折价曲线 15s 轮询随弹窗开关
   }
 })
 
 // 组件卸载兜底停轮询
-onUnmounted(() => vc.stopPolling())
+onUnmounted(() => { vc.stopPolling(); rtStop() })
 
 // [AI-2026-08-04] 单基金「核对静态估值」：补采该基金近10日历史价格/净值
 // （级联底层ETF如VGT日价）并重算静态估值，仅影响当前基金。
@@ -498,6 +594,16 @@ const reconcileStaticValHandler = async () => {
 .hd-fx-chg { font-size: var(--co-fs-xs); font-weight: 600; font-variant-numeric: tabular-nums; }
 /* [AI-2026-10-08] .hd-hold-title 已随持仓表迁到共享组件 RtHoldingTable 内（其 .rt-hold-head） */
 .hd-note { font-size: var(--co-fs-xs); color: var(--co-text-3); margin-top: 8px; }
+/* [2026-12-06] 实时折价曲线（砸单口径）区块 */
+.hd-rt-curve {
+  background: var(--co-surface-2); border: 1px solid var(--co-border); border-radius: var(--co-radius);
+  padding: 8px 10px 4px; margin-bottom: 8px;
+}
+.hd-rt-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 2px; }
+.hd-rt-title { font-size: var(--co-fs-sm); font-weight: 700; color: var(--co-text); }
+.hd-rt-sub { font-size: var(--co-fs-xs); color: var(--co-text-3); }
+.hd-rt-chart { width: 100%; height: 200px; }
+.hd-rt-empty { height: 60px; display: flex; align-items: center; justify-content: center; font-size: var(--co-fs-sm); color: var(--co-text-3); }
 .hd-error-foot {
   display: flex; align-items: center; gap: 12px;
   margin-top: 8px; flex-wrap: wrap;
