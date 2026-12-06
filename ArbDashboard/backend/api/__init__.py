@@ -1,3 +1,23 @@
-"""
-API Router — 按领域拆分，在 main.py 中组合
-"""
+from fastapi import FastAPI
+
+from api.db_admin import router as db_admin_router
+from api.tokyo import router as tokyo_router
+from api.penetration import router as penetration_router
+from api.etf_silver import router as etf_silver_router
+from api.config import router as config_router
+from api.dashboard import router as dashboard_router
+from api.fund import router as fund_router
+from api.commodity import router as commodity_router
+from api.system_broker import router as system_broker_router
+
+
+def register_all_routers(app: FastAPI) -> None:
+    app.include_router(db_admin_router)
+    app.include_router(tokyo_router)
+    app.include_router(penetration_router)
+    app.include_router(etf_silver_router)
+    app.include_router(config_router)
+    app.include_router(dashboard_router)
+    app.include_router(fund_router)
+    app.include_router(commodity_router)
+    app.include_router(system_broker_router)

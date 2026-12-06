@@ -1,0 +1,378 @@
+import asyncio
+import json
+import traceback
+import logging
+import os
+import sqlite3
+import time
+from datetime import datetime
+from fastapi import APIRouter, Body, Query, Request
+from fastapi.responses import JSONResponse
+from core.container import get_container
+from services.runtime_helpers import (
+    OIL_RT_FUNDS,
+    _OIL_RT_LAST_GOOD,
+    _OIL_RT_MAX_JUMP,
+    HOLDING_RT_FUNDS,
+    refresh_holding_rt_funds as _refresh_holding_rt_funds,
+    holding_kind_of_fund as _holding_kind_of_fund,
+)
+from core.arm_proxy import arm_api_via_ssh as _arm_api_via_ssh, is_arm as _is_arm
+
+logger = logging.getLogger("ArbTest")
+router = APIRouter()
+
+
+@router.get("/api/fund/{code}/history")
+async def get_fund_history(code: str):
+    data = get_container().fund_service.get_fund_history(code)
+    # [AI-2026-10-09 方案A·东哥拍板] 附带锚点信号：today=服务器当天日期、trading_today=A股日历判定
+    # （market_calendar.is_trading_day，与 daily_updater/盘后兜底同口径，可判任意日期、不依赖爬虫落库时点）。
+    # 前端据此校验 fundHistory rows[0] 是否为当日行：今天是交易日但缺行 ⇒ T-x 标签降级显真实日期、不冒充。
+    from datetime import date as _d
+    _today = _d.today()
+    try:
+        from arbcore.utils.market_calendar import is_trading_day as _is_cn_td
+        _trading = bool(_is_cn_td('A_SHARE', _today))
+    except Exception as _e:
+        logger.warning(f"[fund-history] 交易日判定失败，按交易日处理(锚点校验保守): {_e}")
+        _trading = True
+    return {"status": "ok", "data": data,
+            "today": _today.strftime('%Y-%m-%d'), "trading_today": _trading}
+
+
+@router.get("/api/fund/{code}/rt_premium_tick")
+async def get_rt_premium_tick(code: str):
+    try:
+        return {"status": "ok", "data": get_container().fund_service.get_rt_premium_snapshot(code)}
+    except Exception as e:
+        logger.error(f"[rt_premium_tick] {code} 快照失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.post("/api/fund/{code}/reconcile_static_val")
+async def reconcile_static_val(code: str, days: int = 10):
+    try:
+        from services.fund_reconcile import reconcile_fund_static_val
+        result = reconcile_fund_static_val(code, days)
+        return {"status": "ok" if result.get("ok") else "error", "data": result}
+    except Exception as e:
+        import traceback
+        logger.error(f"reconcile_static_val {code} failed: {e}\n{traceback.format_exc()}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/{code}/intraday")
+def get_fund_intraday(code: str, date: str = None, days: int = 1):
+    """获取基金的分时数据（曲线图用，支持多日）
+    - days: 向前回溯的【交易日】个数（1/5/10/20），默认1；与套利雷达 5/10/20 同口径。
+      取库里最近 N 个有采样日期，缺采样日留空、不占窗口（2026-11-29 东哥定）。
+    """
+    # [2026-11-13] 同步等待：原 fire-and-forget 会先返回旧数据，用户点开看不到最新分钟。
+    # [2026-12-04 东哥定] 改为一次性历史就绪判断：FLAG 已置或交易时段直接秒回，零 ssh。
+    #   本端点是同步 def（FastAPI 放线程池执行），不阻塞事件循环。
+    try:
+        from services.intraday.arm_sync_service import ensure_history_ready
+        ensure_history_ready()
+    except Exception as e:
+        logger.warning(f"ARM 历史就绪判断失败(忽略): {e}")
+    data = get_container().fund_service.get_fund_intraday(code, date, days)
+    return {"status": "ok", "data": data}
+
+
+@router.get("/api/fund/{code}/basket")
+async def get_fund_basket(code: str):
+    data = get_container().fund_service.get_fund_basket(code)
+    return {"status": "ok", "data": data}
+
+
+@router.get("/api/fund/{code}/holding-periods")
+async def get_fund_holding_periods(code: str):
+    """基金季报持仓分析：可用报告期列表"""
+    try:
+        data = get_container().holding_service.get_periods(code)
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"Error getting holding periods for {code}: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/{code}/holdings")
+async def get_fund_holdings(code: str, period: str):
+    """基金季报持仓分析：某报告期持仓明细、地区分布、变动"""
+    try:
+        data = get_container().holding_service.get_holdings(code, period)
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"Error getting holdings for {code}/{period}: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/{code}/holding-valuation")
+async def get_fund_holding_valuation(code: str, period: str):
+    """基金季报持仓分析：季报持仓法实时估值"""
+    try:
+        data = get_container().holding_service.get_valuation(code, period)
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"Error getting holding valuation for {code}/{period}: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/{code}/holding-recalc")
+async def get_fund_holding_recalc(code: str, period: str = "2026H1", start: str = "2026-07-01"):
+    """[AI-2026-09-23 B方案·本地缓存读取] 持仓静态估值核心列（date/official_nav/holding_static_val/err）。
+
+    本机与 ARM 各读各自库的 unified_fund_history.holding_static_val（ARM 自算、本地经
+    pull_oil_static_from_arm 日更拉回），**展示时不再 SSH 代理 ARM**。
+    诊断细节（etf_prices/fill_warning/note）由前端弹窗按需调 /holding-recalc-detail 取全量。
+    """
+    try:
+        data = get_container().holding_service.get_local_static_valuation_rows(code, start)
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"holding-recalc 失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/{code}/holding-recalc-detail")
+def get_fund_holding_recalc_detail(code: str, period: str = "2026H1", start: str = "2026-07-01"):
+    """[AI-2026-09-23 B方案] 持仓静态估值全量诊断（含 etf_prices/fill_warning/note）。
+
+    本机运行→SSH 代理 ARM 现算（该端点只读、无写，符合"不新增公网写接口"红线）；
+    ARM 运行→本地现算。仅供持仓静态估值弹窗按需展开诊断，不在页面加载时调用。
+    """
+    try:
+        # [AI-2026-09-30] 同步 `def` 端点 → FastAPI 自动丢线程池。本机分支 _arm_api_via_ssh 是同步
+        # ssh 子进程（默认 60s 超时），ARM 分支 get_recalc_history 是本地现算（读冻结价+算全期）。
+        # 写成 async 会焊死单 worker 事件循环 —— 与 /sync-oil-static 同款事故（客户端 30s 超时 → Network Error）。
+        if _is_arm():
+            data = get_container().holding_service.get_recalc_history(code, period, start)
+            return {"status": "ok", "data": data}
+        return _arm_api_via_ssh(
+            "GET", f"/api/fund/{code}/holding-recalc-detail",
+            query={"period": period, "start": start})
+    except Exception as e:
+        logger.error(f"holding-recalc-detail 失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.post("/api/fund/{code}/sync-oil-static")
+async def sync_oil_static_api(code: str):
+    """[AI-2026-09-23 B方案] 手动触发 本地←ARM 拉取原油三基金 holding_static_val（pull_oil_static_from_arm）。
+
+    仅本地运行有意义（ARM 上即从自身拉自身，冗余）；前端"同步静态持仓估值"按键调用。
+    拉回后前端刷新本地缓存读取，使 最新净值 / 持仓静态估值 卡片反映最新。
+    """
+    try:
+        if _is_arm():
+            return {"status": "ok", "data": {"updated": 0, "message": "ARM 端无需同步（持仓静态估值由本机自算自存）"}}
+        # [AI-2026-09-26] pull_oil_static_from_arm 内含阻塞式 ssh 子进程；async 处理器里直接调会卡死
+        # 整个事件循环（单 worker），ARM 慢/不可达时请求被拖到客户端 30s 超时 → axios 报 "Network Error"。
+        # 第一性原理：把阻塞调用丢到线程池，事件循环始终可服务其他请求；SSH 失败也以 JSON 返回而非挂死。
+        r = await asyncio.to_thread(get_container().holding_service.pull_oil_static_from_arm)
+        return {"status": r.get("status", "ok"), "data": r}
+    except Exception as e:
+        logger.error(f"sync-oil-static 失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/{code}/holding-realtime")
+def get_fund_holding_realtime(code: str):
+    """基金季报持仓分析：持仓实时估值（hrv，季报持仓法 + CL 期货实时价）。
+
+    [AI-2026-09-30] 刻意用同步 `def`：get_realtime_valuation 内部同步 urlopen 抓 CL 实时价
+    （timeout=8 × 最多 3 次重试），写成 async 会焊死单 worker 事件循环 → 交给 FastAPI 丢线程池。
+
+    分母读本地 futures_freeze_prices（需先经 /api/fund/sync-freeze 从 ARM 拉取）；
+    分子现抓 CL(WTI) 实时价。分母缺失返回 error/freeze_incomplete，不兜底。
+    """
+    try:
+        # [2026-11-28 东哥定] 按 holding_kind 分支HRV 算法：
+        #   india → GIFT Nifty 快照；其余（oil/未标注）→ 原新浪 CL 期货口径，行为不变。
+        _kind = _holding_kind_of_fund(code)
+        if _kind == "india":
+            data = get_container().holding_service.get_realtime_valuation_india(code)
+        else:
+            data = get_container().holding_service.get_realtime_valuation(code)
+        # [AI-2026-11-25 东哥需求] 本机 base_date 落后时后台自愈（从 ARM 补拉 hsv）。
+        # 放在估值之后：先出数（哪怕 T-2），再让前端知道这个数是旧的、正在补。
+        # 印度同样适用（都走 ARM 自算 + 本机拉回这条链），故不再限三原油。
+        try:
+            data["staleness"] = get_container().holding_service.oil_static_staleness(data.get("base_date"))
+        except Exception as _e_st:  # noqa: BLE001 — 诊断字段绝不拖垮估值
+            logger.warning(f"staleness 附加失败 {code}: {_e_st}")
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"Error getting holding realtime for {code}: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/{code}/holding_rt_tick")
+def get_fund_holding_rt_tick(code: str, contract: str = ""):
+    try:
+        kind = _holding_kind_of_fund(code)
+        data = get_container().holding_service.get_holding_rt_tick(code, contract=contract, kind=kind)
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"[holding_rt_tick] {code} 快照失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/{code}/hedge-exposure")
+async def get_fund_hedge_exposure(code: str):
+    """对冲穿透：底层 ETF 实际持有合约月 + 归一化 CL 对冲分布（对冲页表1/表2）。
+
+    数据来自 etf_contract_exposure 配置表（人工按月维护；指数每月滚动，as_of 为快照日期）。
+    静态估值用 ETC 市价即可，但对冲做空的是期货本身，月份必须穿透匹配——两个独立问题。
+    """
+    try:
+        data = get_container().holding_service.get_hedge_exposure(code)
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"Error getting hedge exposure for {code}: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+
+
+
+
+@router.post("/api/fund/sync-freeze")
+async def sync_futures_freeze_api():
+    """从 ARM 拉 CL 三时点冻结价到本地（每天上午盘前调一次即可）。
+
+    复用 ssh arm 查询通道，仅拉 futures_freeze_prices 小表，不 scp 全库、不碰 ARM 部署。
+    后台线程执行，不阻塞事件循环。
+    """
+    try:
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(
+            None, lambda: get_container().holding_service.sync_futures_freeze_from_arm())
+        return {"status": result.get("status", "error"), "data": result}
+    except Exception as e:
+        logger.error(f"同步 CL 冻结价失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.post("/api/fund/sync-usa-etf")
+async def sync_usa_etf_from_arm_api():
+    """从 ARM 拉美股/伦敦/港股 ETF 日 K（usa_etf_daily_prices）全表到本地。
+
+    本地程序非每日运行，ARM 上 usa-etf-history.timer 每日增量累积（截至昨日北京时间），
+    本接口仅在用户手动点按钮时把 ARM 整张表拉回本地，因此"停用 N 天后点一次"会补齐
+    这 N 天（及此前任何缺失）的全部历史。后台线程执行，不阻塞事件循环。
+    """
+    try:
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(
+            None, lambda: get_container().holding_service.sync_usa_etf_from_arm())
+        return {"status": result.get("status", "error"), "data": result}
+    except Exception as e:
+        logger.error(f"同步美股 ETF 日 K 失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/oil-price-freshness")
+async def get_oil_price_freshness():
+    """只读检测：ARM 是否已抓到「新浪口径的美股最新已收盘交易日」。
+
+    供本机「季报持仓分析」页提示「新浪未抓到凌晨收盘价」+ 一键重抓按钮的判据。
+    口径见 get_container().holding_service.get_us_price_freshness（与 us_clock 拦截严格一致）。
+    仅本机可调（ARM 上调会 SSH 回自己，无 arm 别名必失败）。
+    """
+    try:
+        if _is_arm():
+            return {"status": "error", "message": "该检测仅在本机执行"}
+        loop = asyncio.get_event_loop()
+        data = await loop.run_in_executor(None, get_container().holding_service.get_us_price_freshness)
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"美股价新鲜度检测失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.post("/api/fund/oil-refetch-prices")
+async def refetch_oil_prices():
+    """[AI-2026-09-24 东哥需求] 一键闭环：本地重抓 → 推 ARM → ARM 重算 → 拉回本地。
+
+    触发场景：ARM 07:30 采集时数据源尚未更新 T-1 收盘价 → ARM 缺价 →
+    静态估值不起新行（"宁缺毋假"）。本机直连数据源补抓后推 ARM，
+    再驱动 ARM 自算落库，最后拉回本地缓存。全程 SSH/localhost，不经公网写端点。
+    [AI-2026-09-26] 补抓源扩为四路：美股/伦敦/港股→新浪/腾讯，JP/CH（OILUSA/1671/1699）
+    → sampler 的 SIX 官方 CSV / 雅虎日本（_fallback_fill_missing_etf 统一路由）。
+    仅本机可调（ARM 上调会 SSH 回自己，无 arm 别名必失败）。
+    """
+    try:
+        if _is_arm():
+            return {"status": "error", "message": "该操作仅在本机执行"}
+
+        def _job():
+            out: dict = {}
+            # ① 本地直连新浪/腾讯补抓「最新已收盘交易日」缺价标的（本地为权威）
+            out["local_fill"] = get_container().holding_service.refetch_usa_etf_from_source()
+            # ② 本机 → ARM 推价格（增量 INSERT OR REPLACE，绝不删）
+            out["push"] = get_container().holding_service.push_usa_etf_to_arm()
+            # ③ 驱动 ARM 自算（holding-recalc-detail 现算并落 ARM 库）
+            recalc: dict = {}
+            if out["push"].get("status") == "ok":
+                for code in ("160723", "161129", "501018"):
+                    recalc[code] = _arm_api_via_ssh(
+                        "GET", f"/api/fund/{code}/holding-recalc-detail",
+                        query={"start": "2026-01-01"}, timeout=600)
+            out["arm_recalc"] = recalc
+            # ④ ARM 自算值拉回本地缓存（页面读本地 holding_static_val）
+            out["pull"] = get_container().holding_service.pull_oil_static_from_arm()
+            return out
+
+        loop = asyncio.get_event_loop()
+        data = await loop.run_in_executor(None, _job)
+
+        fill = data.get("local_fill") or {}
+        push = data.get("push") or {}
+        recalc = data.get("arm_recalc") or {}
+        pull = data.get("pull") or {}
+        n_recalc_ok = sum(1 for v in recalc.values() if (v or {}).get("status") == "ok")
+        n_recalc = len(recalc)
+        ok = (push.get("status") == "ok" and pull.get("status") == "ok"
+              and n_recalc == 3 and n_recalc_ok == 3)
+
+        parts = []
+        filled = fill.get("filled") or {}
+        ref_d = fill.get("reference_date") or "-"
+        if filled:
+            parts.append(f"本机从源补抓 {len(filled)} 只（{ref_d}）")
+        else:
+            parts.append(f"本机源无新价可补（参考日 {ref_d}）")
+        if fill.get("still_missing"):
+            parts.append(f"仍缺: {'、'.join(fill['still_missing'])}")
+        if fill.get("error"):
+            parts.append(f"补抓失败({fill['error']})")
+        parts.append(push.get("message") or "推送未执行")
+        parts.append(f"ARM 重算 {n_recalc_ok}/{n_recalc} 只")
+        parts.append(pull.get("message") or "拉回未执行")
+        data["summary"] = "；".join(parts)
+        return {"status": "ok" if ok else "error", "data": data}
+    except Exception as e:
+        logger.error(f"重抓美股价并推 ARM 失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+@router.get("/api/fund/hedge_multipliers")
+async def get_hedge_multipliers():
+    """获取所有期货乘数配置（前端沙盘可调用）"""
+    from arbcore.config.futures_multipliers import list_all_multipliers
+    return {"status": "ok", "data": list_all_multipliers()}
+
+
+@router.get("/api/fund/{code}/valuation_meta")
+def get_fund_valuation_meta(code: str):
+    """估值元数据 — 委托 get_container().fund_service.get_valuation_meta() [AI-2026-07-16 消除代码重复]"""
+    try:
+        return get_container().fund_service.get_valuation_meta(code)
+    except Exception as e:
+        logger.error(f"Error getting valuation meta for {code}: {e}")
+        import traceback
+        logger.error(traceback.format_exc())
+        return {"status": "error", "message": str(e)}
+

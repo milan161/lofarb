@@ -1,0 +1,1 @@
+"""Modularized fund service subpackage."""
