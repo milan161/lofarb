@@ -11,11 +11,17 @@
         </div>
       </template>
 
-      <p style="font-size: 12px; color: #6b7d70; margin: 0 0 12px 0;">
-        比价公式: (AG_settle ÷ 1000 × 31.1035 ÷ USDCNY) ÷ SI_close &nbsp;|&nbsp;
-        31.1035 = 金衡盎司/克转换系数 &nbsp;|&nbsp;
-        汇率：在岸价 (USDCNY)，同步 Woody 算法
-      </p>
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px 0;">
+        <p style="font-size: 12px; color: #6b7d70; margin: 0;">
+          比价公式: (AG_settle ÷ 1000 × 31.1035 ÷ USDCNY) ÷ SI_close &nbsp;|&nbsp;
+          31.1035 = 金衡盎司/克转换系数 &nbsp;|&nbsp;
+          汇率：在岸价 (USDCNY)，同步 Woody 算法
+        </p>
+        <!-- [AI-2026-12-06] 表格按需展开：默认只看比价曲线，点此按钮才显示历史比价数据表（覆盖图表） -->
+        <n-button size="small" secondary type="primary" @click="toggleTable" style="flex-shrink: 0;">
+          {{ showTable ? '收起数据' : '历史比价数据' }}
+        </n-button>
+      </div>
 
       <div v-if="silverRatioLoading" style="text-align: center; padding: 40px; color: #8f9d90;">
         <n-spin size="small" />
@@ -23,13 +29,13 @@
       </div>
 
       <template v-else>
-        <!-- 比价趋势图 -->
-        <div v-if="chartData.dates.length > 0" style="height: 300px; margin-bottom: 16px;">
+        <!-- 比价趋势图：[AI-2026-12-06] 与表格互斥——点「历史比价数据」后表格覆盖此图 -->
+        <div v-if="!showTable && chartData.dates.length > 0" style="height: calc(85vh - 190px); min-height: 280px;">
           <v-chart :option="chartOption" autoresize style="height: 100%; width: 100%;" />
         </div>
 
-        <!-- 数据表格 -->
-        <div style="overflow-x: auto; max-height: 400px; overflow-y: auto;">
+        <!-- 数据表格：[AI-2026-12-06] 点击按钮后覆盖图表位置，撑满弹窗高度 -->
+        <div v-if="showTable" style="overflow-x: auto; height: calc(85vh - 190px); min-height: 280px; overflow-y: auto;">
           <n-empty v-if="silverRatioData.length === 0" description="暂无比价数据" />
           <!-- [AI-2026-10-12 重做 表头统一蓝底/字体token] 表头行背景 #fbf8f1→#efeae0、表头文字→#2f5d7a（tr 上设 color 继承给全部 th）；内联裸 monospace 字体 → var(--co-font-mono)；padding 6px 8px 不变 -->
           <!-- [AI-2026-10-12 重做] 旧 dist 形态：tr 去掉 color 继承，7 个 th 各自内联表头蓝（「比价」列保留 color+bold） -->
@@ -68,7 +74,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
-import { NCard, NTag, NIcon, NEmpty, NSpin } from 'naive-ui'
+import { NCard, NTag, NIcon, NEmpty, NSpin, NButton } from 'naive-ui'
 import { TrendingUp } from 'lucide-vue-next'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
@@ -81,6 +87,9 @@ use([CanvasRenderer, LineChart, TitleComponent, TooltipComponent, GridComponent,
 
 const silverRatioData = ref<any[]>([])
 const silverRatioLoading = ref(false)
+// [AI-2026-12-06] 历史数据表按需展开：默认只看比价曲线，点右上角按钮才显示表格
+const showTable = ref(false)
+const toggleTable = () => { showTable.value = !showTable.value }
 
 const chartData = computed(() => {
   const dates: string[] = []
@@ -114,18 +123,19 @@ const chartOption = computed(() => ({
       for (const p of params) {
         html += `${p.marker} ${p.seriesName}: ${p.value}`
         if (p.seriesName === '比价') html += 'x'
-        if (p.seriesName === 'SI') html += '$'
+        if (p.seriesName.startsWith('SI')) html += '$'
         html += '<br/>'
       }
       return html
     }
   },
   legend: {
-    data: ['比价', 'AG(¥/kg)', 'SI($/oz)'],
+    // [AI-2026-12-06] 只留比价+SI 两条线（AG 绝对价~15000 与另两者量级差万倍，叠图难读）
+    data: ['比价', 'SI($/oz)'],
     top: 0,
     textStyle: { fontSize: 11 }
   },
-  grid: { left: 50, right: 20, top: 30, bottom: 30 },
+  grid: { left: 50, right: 55, top: 30, bottom: 30 },
   xAxis: {
     type: 'category',
     data: chartData.value.dates,
@@ -140,11 +150,15 @@ const chartOption = computed(() => ({
       splitLine: { lineStyle: { type: 'dashed', color: '#e2dac7' } }
     },
     {
+      // [AI-2026-12-06] SI 独立右轴：SI≈40~70 自适应量级，黑色实线，与左轴比价各自清晰
       type: 'value',
-      name: '价格',
-      nameTextStyle: { fontSize: 10 },
-      axisLabel: { fontSize: 10 },
-      splitLine: { show: false }
+      name: 'SI($/oz)',
+      position: 'right',
+      nameTextStyle: { fontSize: 10, color: '#000' },
+      axisLabel: { fontSize: 10, color: '#000' },
+      axisLine: { show: true, lineStyle: { color: '#000' } },
+      splitLine: { show: false },
+      scale: true
     }
   ],
   dataZoom: [
@@ -169,22 +183,12 @@ const chartOption = computed(() => ({
     {
       name: 'SI($/oz)',
       type: 'line',
-      yAxisIndex: 1,
+      yAxisIndex: 1,  // [AI-2026-12-06] 独立 SI 右轴，黑色实线；AG 曲线已删（量级差万倍叠图难读）
       data: chartData.value.siPrices,
       smooth: true,
       symbol: 'none',
-      lineStyle: { width: 1, color: '#3d7f9e', type: 'dashed' },
-      itemStyle: { color: '#3d7f9e' }
-    },
-    {
-      name: 'AG(¥/kg)',
-      type: 'line',
-      yAxisIndex: 1,
-      data: chartData.value.agPrices,
-      smooth: true,
-      symbol: 'none',
-      lineStyle: { width: 1, color: '#10b981', type: 'dashed' },
-      itemStyle: { color: '#10b981' }
+      lineStyle: { width: 1.5, color: '#000000', type: 'solid' },
+      itemStyle: { color: '#000000' }
     }
   ]
 }))

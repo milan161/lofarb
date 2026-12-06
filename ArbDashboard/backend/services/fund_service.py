@@ -2443,9 +2443,15 @@ class FundService:
                                 metrics['static_val'] = None
 
                         # [SI 实时估值] 基于 COMEX 白银期货的实时估值（和 Woody GetRealtimeNetValue 一致）
-                        # [AI-2026-08-03] 仅在 SHFE 交易时段内计算：午休/休市已丢弃 AG0 价（见上守卫），此时不计算 SI 估值，
-                        #              避免对"昨结算价为0"的误报警（非 Bug，是设计上非交易时段不出 AG0 衍生估值，与 rt_val 列一致）
-                        if _ag_session_open and self.market_data_service:
+                        # [AI-2026-12-06 修复] 解绑 _ag_session_open 守卫：
+                        #   SI 估值 = NAV × (SI折算RMB / AG0昨结算)，分子是 COMEX SI（近乎 24h 交易），
+                        #   分母是【昨结算价】（静态真值，休市也保留，见 2339 行 ag0_settlement）。
+                        #   它【不依赖 AG0 实时价】，因此不应被 SHFE 交易时段守卫挡掉——Woody 在周末/
+                        #   盘后照样算出 1.12（其截图 16:59 的 SI 估值），本程序此前用 _ag_session_open
+                        #   一刀切，导致午休/盘后/周末 si_val 恒 '-'，与 Woody 不一致，是"一直算不出"的主因。
+                        #   新守卫：只要拿到昨结算真值(>0)就算；拿不到则 get_si_based_valuation 内部
+                        #   仍以 ag0_prev_settle<=0 拒绝，绝不静默用旧值兜底（东哥第一原则）。
+                        if settlement_price > 0 and self.market_data_service:
                             try:
                                 si_result = self.market_data_service.get_si_based_valuation(
                                     nav_t1=nav_home,
@@ -3006,8 +3012,13 @@ class FundService:
                     metrics['static_premium'] = (cp / sv - 1) * 100
                 if rt_p and rt_p > 0 and metrics.get('rt_val') and metrics['rt_val'] > 0:
                     metrics['rt_premium'] = round((rt_p / metrics['rt_val'] - 1) * 100, 3)
-                if rt_p and rt_p > 0 and metrics.get('si_val') and metrics['si_val'] > 0:
-                    metrics['si_premium'] = round((rt_p / metrics['si_val'] - 1) * 100, 3)
+                # [AI-2026-12-06 修复] si_premium 实时溢价(SI) 休市空白：
+                #   原写法只用 realtime_price 作分子，但周末/盘后 quotes_dict 无实时价 ⇒ realtime_price=None
+                #   ⇒ si_val 虽已算出 1.0997，si_premium 仍恒 None（主看板「实时溢价(SI)」列显 '-'）。
+                #   与 rt_premium 口径对齐：优先 realtime_price，缺失时回退 DB 官方收盘价 cp（price）。
+                _si_p = rt_p if (rt_p and rt_p > 0) else (cp if cp > 0 else None)
+                if _si_p and metrics.get('si_val') and metrics['si_val'] > 0:
+                    metrics['si_premium'] = round((_si_p / metrics['si_val'] - 1) * 100, 3)
 
                 # 4. [V4.0] 精度规范：现价3位、溢价率3位、涨跌幅2位
                 # 先创建 fund_dict 用于存储基金数据

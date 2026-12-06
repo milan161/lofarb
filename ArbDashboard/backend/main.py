@@ -438,12 +438,14 @@ async def lifespan(app: FastAPI):
         _refresh_holding_rt_funds()
     except Exception as e:
         logger.warning(f"[holding_rt] 启动刷新失败(忽略): {e}")
-    # [2026-08-27] 启动即后台同步当日分时（本地不采，ARM/AMD 采后回传；关注基金 162411/164701/161116）
+    # [2026-08-27] 启动即后台判断历史分时是否就绪（本地不采，ARM/AMD 采后回传）
+    # [2026-12-04 东哥定] 改为一次性历史就绪判断：本地已有非今天分钟行 → 设FLAG永不再连ARM；
+    #   只有本地完全没有历史才补一次。当天曲线纯本机3s tick，交易时段零 ssh。
     try:
-        from services.intraday.arm_sync_service import ensure_synced_today
-        threading.Thread(target=ensure_synced_today, daemon=True).start()
+        from services.intraday.arm_sync_service import ensure_history_ready
+        threading.Thread(target=ensure_history_ready, daemon=True).start()
     except Exception as e:
-        logger.warning(f"启动 ARM 分时同步线程启动失败(忽略): {e}")
+        logger.warning(f"启动 ARM 历史就绪判断线程启动失败(忽略): {e}")
     try:
         # 1. [核心策略] 启动即运行一次 011 数据更新（异步，不需要通达信）
         # 011只读取历史数据并写入数据库，与通达信实时行情不冲突
@@ -1638,14 +1640,14 @@ def get_fund_intraday(code: str, date: str = None, days: int = 1):
     - days: 向前回溯的【交易日】个数（1/5/10/20），默认1；与套利雷达 5/10/20 同口径。
       取库里最近 N 个有采样日期，缺采样日留空、不占窗口（2026-11-29 东哥定）。
     """
-    # [2026-11-13] 改为**同步等待**同步：原 fire-and-forget 会先返回旧数据，用户点开看不到最新分钟。
-    # 本端点是同步 def（FastAPI 放线程池执行），不阻塞事件循环（符合"async 端点禁同步阻塞"铁律）。
-    # TTL 60s 内秒回；超出才真跑一次 ssh（≈1s）；失败退避 5 分钟，避免反复卡超时。
+    # [2026-11-13] 同步等待：原 fire-and-forget 会先返回旧数据，用户点开看不到最新分钟。
+    # [2026-12-04 东哥定] 改为一次性历史就绪判断：FLAG 已置或交易时段直接秒回，零 ssh。
+    #   本端点是同步 def（FastAPI 放线程池执行），不阻塞事件循环。
     try:
-        from services.intraday.arm_sync_service import ensure_synced_today
-        ensure_synced_today()
+        from services.intraday.arm_sync_service import ensure_history_ready
+        ensure_history_ready()
     except Exception as e:
-        logger.warning(f"同步 ARM 分时失败(忽略): {e}")
+        logger.warning(f"ARM 历史就绪判断失败(忽略): {e}")
     data = fund_service.get_fund_intraday(code, date, days)
     return {"status": "ok", "data": data}
 
@@ -3495,7 +3497,13 @@ def get_silver_ratio():
                 ag0_raw = market_data_service.data_fetcher.fetch_ag0_from_sina()
                 if ag0_raw:
                     ag_close = ag0_raw.get('price')
-                    ag_settle = ag0_raw.get('settle') or ag_close  # settle = parts[9] (今日结算价)
+                    # [AI-2026-12-06 修复] 今日行 ag_settle 口径对齐 Woody：
+                    #   新浪 nf_AG0 的 parts[9]（settle=今日结算价）盘中/休市恒为 0（见 docs/004_4 §4.2），
+                    #   旧代码 `settle or ag_close` 会退化成"最新价当结算价"（周末 10920），比价算成 1.0959，
+                    #   而 Woody 用的是最近结算价 10827（比价 1.0864）。
+                    #   正确口径：今日无可用的当日结算价时，用昨结算 parts[10]（prev_settle，跨时段恒定的真值），
+                    #   与"昨结算价休市也保留显示"一致，严禁拿最新价/旧值兜底冒充结算价。
+                    ag_settle = ag0_raw.get('settle') or ag0_raw.get('prev_settle') or 0
                     ag_volume = ag0_raw.get('volume')
                     ratio = None
                     if ag_settle and today_si > 0 and today_spot > 0:

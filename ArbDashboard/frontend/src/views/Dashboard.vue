@@ -777,8 +777,15 @@ const columns = computed<DataTableColumns<any>>(() => {
       // [AI-2026-10-09 东哥拍板] 白银比价弹窗记录为待修项。
       //   本列是**列级独立交互**，整行点击上线后必须 stopPropagation，
       //   否则点它会同时弹「白银比价」+「基金详情」两个窗（叠在一起）。
-      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时估值'), h('div', { style: 'font-size: 10px; color: #6b7d70;' }, '(SI)')]), key: 'si_val', width: 100, align: 'center', render(row: any) { return h('span', { class: 'num-cell clickable-cell', style: { cursor: 'pointer', color: '#2f6f8f' }, onClick: (e: MouseEvent) => { e.stopPropagation(); showSilverRatioModal.value = true } }, row.si_val != null ? row.si_val.toFixed(4) : '-') } },
-      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时溢价'), h('div', { style: 'font-size: 10px; color: #6b7d70;' }, '(SI)')]), key: 'si_premium', width: 95, align: 'center', render(row: any) { const v = row.si_premium; if (v == null) return '-'; return h('span', { class: 'num-cell', style: { color: priceColor(v) } }, formatPremium(v)) } }
+      // [AI-2026-12-06] 「(SI)」= COMEX 白银专有口径，豆粕(159985)不适用 → 显示 N/A（区别于无数据的 '-'），且不响应比价弹窗点击
+      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时估值'), h('div', { style: 'font-size: 10px; color: #6b7d70;' }, '(SI)')]), key: 'si_val', width: 100, align: 'center', render(row: any) {
+        if (String(row.fund_code) === '159985') return h('span', { class: 'num-cell muted' }, 'N/A')
+        return h('span', { class: 'num-cell clickable-cell', style: { cursor: 'pointer', color: '#2f6f8f' }, onClick: (e: MouseEvent) => { e.stopPropagation(); showSilverRatioModal.value = true } }, row.si_val != null ? row.si_val.toFixed(4) : '-')
+      } },
+      { title: () => h('div', { style: 'line-height: 1.3; text-align: center;' }, [h('div', {}, '实时溢价'), h('div', { style: 'font-size: 10px; color: #6b7d70;' }, '(SI)')]), key: 'si_premium', width: 95, align: 'center', render(row: any) {
+        if (String(row.fund_code) === '159985') return h('span', { class: 'num-cell muted' }, 'N/A')
+        const v = row.si_premium; if (v == null) return '-'; return h('span', { class: 'num-cell', style: { color: priceColor(v) } }, formatPremium(v))
+      } }
     )
   }
 

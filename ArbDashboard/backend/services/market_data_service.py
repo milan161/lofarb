@@ -780,20 +780,48 @@ class MarketDataService:
             dict { 'nav', 'si_usd_oz', 'si_cny_per_kg', 'cnh_rate', 'ag0_prev_settle', 'position', 'source' } 或 None
         """
         try:
-            # 1. 获取 SI 实时价格（美元/盎司）
-            si_data = self.data_fetcher.fetch_si_from_sina()
-            if not si_data or si_data['price'] <= 0:
-                logger.warning("SI 实时价格获取失败")
+            # [AI-2026-12-06] 取数改造：SI/CNH 走 sina_cache 合并批量链路（与 nf_AG0、
+            # 指数等共用一次 GET + 3s TTL 缓存），消除原"独立直连 GET + 全局节流锁"在
+            # 7 条快照循环并发下被挤掉/超时 → "SI 实时价格获取失败"的历史性 bug（11-19 单日 86 次）。
+            # 失败仍回退原直连函数（保留双保险，绝不静默用旧值兜底）。
+            from arbcore.utils.sina_cache import get_sina_quotes
+            _quotes = get_sina_quotes(['hf_SI', 'fx_susdcnh'])
+
+            si_usd_oz = 0.0
+            cnh_rate = 0.0
+            _si_raw = _quotes.get('hf_SI', '')
+            if _si_raw:
+                try:
+                    _p = _si_raw.split(',')
+                    if len(_p) >= 13 and float(_p[0]) > 0:
+                        si_usd_oz = float(_p[0])   # ar[0] = 最新价（美元/盎司）
+                except (ValueError, IndexError):
+                    pass
+            _cnh_raw = _quotes.get('fx_susdcnh', '')
+            if _cnh_raw:
+                try:
+                    _p = _cnh_raw.split(',')
+                    if len(_p) >= 18 and float(_p[1]) > 0:
+                        cnh_rate = float(_p[1])    # ar[1] = 实时离岸价
+                except (ValueError, IndexError):
+                    pass
+
+            # 回退：合并缓存未命中（罕见：批量请求窗口内该 symbol 无行情）→ 原直连函数
+            if si_usd_oz <= 0:
+                si_data = self.data_fetcher.fetch_si_from_sina()
+                if si_data and si_data['price'] > 0:
+                    si_usd_oz = si_data['price']
+            if cnh_rate <= 0:
+                cnh_data = self.data_fetcher.fetch_cnh_from_sina()
+                if cnh_data and cnh_data['rate'] > 0:
+                    cnh_rate = cnh_data['rate']
+
+            if si_usd_oz <= 0:
+                logger.warning("SI 实时价格获取失败（合并缓存+直连均未取到）")
                 return None
-            
-            si_usd_oz = si_data['price']
-            
-            # 2. 获取 CNH 离岸汇率（和 Woody fx_susdcnh 一致）
-            cnh_data = self.data_fetcher.fetch_cnh_from_sina()
-            if not cnh_data or cnh_data['rate'] <= 0:
-                logger.warning("CNH 汇率获取失败")
+            if cnh_rate <= 0:
+                logger.warning("CNH 汇率获取失败（合并缓存+直连均未取到）")
                 return None
-            cnh_rate = cnh_data['rate']
             
             # 3. 需要 AG0 昨结算价做比值基准
             if ag0_prev_settle <= 0:
