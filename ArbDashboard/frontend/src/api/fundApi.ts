@@ -21,6 +21,11 @@ export function getRtPremiumTick(code: string) {
   return client.get(`/api/fund/${code}/rt_premium_tick`)
 }
 
+/** [2026-12-06 东哥拍板] 持仓穿透页实时折价曲线单帧快照：砸单口径、分母=HRV（新浪 CL 批量取价） */
+export function getHoldingRtTick(code: string, contract: string = '') {
+  return client.get(`/api/fund/${code}/holding_rt_tick${contract ? `?contract=${contract}` : ''}`)
+}
+
 /** [AI-2026-08-04] 单基金「核对静态估值」：补采近 days 个交易日价格/净值（级联底层ETF日价）并重算静态估值 */
 export function reconcileStaticVal(code: string, days: number = 10) {
   return client.post(`/api/fund/${code}/reconcile_static_val?days=${days}`)

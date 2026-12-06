@@ -1842,6 +1842,21 @@ def get_fund_holding_realtime(code: str):
         return {"status": "error", "message": str(e)}
 
 
+# [2026-12-06 东哥拍板] 持仓穿透页「实时折价曲线」单帧快照（砸单口径，分母=HRV）：
+#   open_premium = LOF卖一/HRV − 1（砸单开仓）、close_premium = LOF买一/HRV − 1（砸单平仓）；
+#   期货腿 CL 成交价≈买一≈卖一 ⇒ 单一 HRV 分母。曲线取价走新浪 hf_CL 批量（10s TTL），
+#   不接 IB MCL；卡片/交易/账本链路不变。前端 15s 轮询，页面卸载即停。
+@app.get("/api/fund/{code}/holding_rt_tick")
+def get_fund_holding_rt_tick(code: str, contract: str = ""):
+    try:
+        kind = _holding_kind_of_fund(code)
+        data = holding_service.get_holding_rt_tick(code, contract=contract, kind=kind)
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"[holding_rt_tick] {code} 快照失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
 @app.get("/api/fund/{code}/hedge-exposure")
 async def get_fund_hedge_exposure(code: str):
     """对冲穿透：底层 ETF 实际持有合约月 + 归一化 CL 对冲分布（对冲页表1/表2）。
