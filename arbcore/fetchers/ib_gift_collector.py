@@ -65,6 +65,29 @@ COLLECT_INTERVAL_SEC = 300  # 5 分钟，与旧 NiftyTrader cron 同频（延迟
 _DAEMON_LOCK = threading.Lock()
 _DAEMON_STARTED = False
 
+# [2026-12-06 降噪] IB 网关未开告警抑制：首次失败打一条 + 恢复打一条 + 持续静默。
+# 与 holding_service._ib_mcl_levels 同款状态翻转口径，避免开盘时段每 5 分钟刷 WARN。
+_CONN_DOWN = False
+_CONN_LOCK = threading.Lock()
+
+
+def _log_conn_failed(msg: str) -> None:
+    global _CONN_DOWN
+    with _CONN_LOCK:
+        was_down = _CONN_DOWN
+        _CONN_DOWN = True
+    if not was_down:
+        logger.warning("[gift-ib] %s（后续同类静默，恢复会通知）", msg)
+
+
+def _log_conn_recovered() -> None:
+    global _CONN_DOWN
+    with _CONN_LOCK:
+        was_down = _CONN_DOWN
+        _CONN_DOWN = False
+    if was_down:
+        logger.info("[gift-ib] IB 网关已恢复，GIFT 采集继续")
+
 
 def resolve_db(explicit: str | None = None) -> str:
     if explicit:
@@ -76,9 +99,23 @@ def resolve_db(explicit: str | None = None) -> str:
 
 
 def is_session_open_bj(now: datetime | None = None) -> bool:
-    """NSE IX S1 05:15-15:40 IST / S2 16:05-02:45 IST = 北京 07:45-18:10 / 18:35-05:15。"""
+    """NSE IX S1 05:15-15:40 IST / S2 16:05-02:45 IST = 北京 07:45-18:10 / 18:35-05:15。
+
+    [2026-12-06 周末空转修复] 原实现只看小时窗口、不看星期：北京周日 16:12
+    落在 07:45-18:10 内被误判开盘 → 每 5 分钟连一次本机 IB 网关，连不上就刷
+    WARN（8001 日志面板里 16:12/16:17/16:22 三连）。NSE IX 周末休市窗口按
+    北京时间 = 周六 05:15（周五 S2 结束）→ 周一 07:45（周一 S1 开始），
+    期间直接跳过采集：不连 IB、不刷日志。
+    """
     now = now or datetime.now(BJ)
+    wd = now.weekday()          # 0=周一 ... 5=周六 6=周日
     hm = now.hour * 60 + now.minute
+    if wd == 5 and hm >= 5 * 60 + 15:    # 周六 05:15 起 = 周五夜盘已收
+        return False
+    if wd == 6:                           # 周日全天休市
+        return False
+    if wd == 0 and hm < 7 * 60 + 45:      # 周一 07:45 前尚未开盘
+        return False
     return ((7 * 60 + 45) <= hm <= (18 * 60 + 10)
             or (18 * 60 + 35) <= hm < (24 * 60)
             or hm < (5 * 60 + 15))
@@ -296,7 +333,10 @@ def collect_once(db: str | None = None, wait_sec: float = 5.0,
     app = connect_collector()
     if app is None:
         result["error"] = "连不上本机 IB 网关（4001/4002/7496/7497）"
+        result["conn_error"] = True          # 已由状态翻转抑制打过，守护线程不再重复打
+        _log_conn_failed(result["error"])
         return result
+    _log_conn_recovered()                    # 连上即视为恢复（首次/恢复各打一条）
     try:
         q = fetch_once(app, wait_sec=wait_sec)
         result["quote"] = q
@@ -341,7 +381,8 @@ def _daemon_loop(db: str | None, interval_sec: int, stop_event: threading.Event)
                             round(((r["quote"] or {}).get("price", 0) or 0)
                                   / ((r["quote"] or {}).get("prev_close", 1) or 1) * 100 - 100, 4),
                             r["rows"], (r["quote"] or {}).get("mode"))
-            else:
+            elif not r.get("conn_error"):
+                # 连接失败已由 _log_conn_failed 状态翻转打过（首次一条），这里只报其他失败
                 logger.warning("[gift-ib] 采集失败: %s", r["error"])
         except Exception:
             logger.exception("[gift-ib] 守护线程未捕获异常（已继续）")
