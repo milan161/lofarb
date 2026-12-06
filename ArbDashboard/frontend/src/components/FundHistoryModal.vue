@@ -5,8 +5,8 @@
     <div class="history-modal-body">
       <n-tabs v-model:value="historyView" type="segment" size="small" style="margin-bottom: 10px;">
         <!-- [AI-2026-10-08 东哥拍板] TAB 名随内容改：表已换成带实时价的持仓表 -->
-        <!-- [AI-2026-10-12 重做] tab 文案「持仓估值」→「模拟持仓估值」（旧 dist 逐字） -->
-        <n-tab-pane name="detail" tab="模拟持仓估值" />
+        <!-- [AI-2026-10-12 重做] tab 文案「持仓估值」→「模拟持仓估值」；[2026-12-06 东哥拍板] →「woody估值」（与持仓穿透页区分，避免歧义） -->
+        <n-tab-pane name="detail" tab="woody估值" />
         <n-tab-pane name="error" tab="历史误差" />
       </n-tabs>
 
@@ -46,13 +46,14 @@
           <div v-else class="hd-rt-empty">等待数据（盘中 15s 刷新，盘后/休市无实时点）</div>
         </div>
 
-        <!-- 持仓实时估值（2026-10-08 东哥拍板：替换原「估值明细」表）
+        <!-- woody实时估值（2026-10-08 东哥拍板：替换原「估值明细」表；[2026-12-06 东哥拍板] 标题「持仓实时估值」→「woody实时估值」，
+             本页两处称呼统一指向 woody 范畴（表1 套利看板），与持仓穿透页的季报持仓实时估值划清界限。
              数据源 = useValuationCalculator.holdingRows（valuation_meta 现成字段，含 realtime_quotes），
              表格 = 共享组件 RtHoldingTable，与「实时估值」页那张表**同一个组件**（格式/配色永不走偏）。
              [AI-2026-10-12 重做] hint 分子「实时价」→「实时成交价」（旧 dist 逐字，与组件默认一致）。 -->
         <RtHoldingTable
           :rows="rtHoldingRows"
-          title="持仓实时估值"
+          title="woody实时估值"
           hint="盘中涨跌 = 实时成交价 ÷ T-1收盘 − 1 · 估值影响 = 占比 × 盘中涨跌"
           show-empty
         />
