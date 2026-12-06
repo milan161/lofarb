@@ -2141,6 +2141,14 @@ class FundService:
                         # 现价列回退 DB「上一交易日收盘价」（规则②），绝不显空、绝不用陈旧实时价。
                         if trading_day and is_a_share_session() and not _price_is_today:
                             metrics['price'] = round(float(p), 4)
+                    # [2026-12-06 东哥拍板] rt_premium 改砸单开仓口径：分子=LOF卖一（吃卖一立刻买），
+                    #   不再用腾讯最新成交价。A股源 ask 为5档list → _scalar_level 取卖一标量；
+                    #   卖一缺失 → None（前端'-'，宁缺毋假，禁回退成交价）。
+                    _ask1 = _scalar_level(rt.get('ask'))
+                    try:
+                        metrics['lof_ask1'] = float(_ask1) if _ask1 and float(_ask1) > 0 else None
+                    except (TypeError, ValueError):
+                        metrics['lof_ask1'] = None
                     if rt.get('amount'):
                         metrics['volume'] = rt['amount']  # 成交额（万元），主面板「成交额」列显示
                     # [2026-07-30] 实时成交量（股）→ 手；换手率 = 成交量(手) / 份额(万)，与 woody 对齐
@@ -2157,6 +2165,12 @@ class FundService:
                             # 盘中今日未落库 → 现价列用实时价覆盖（方案A + 休市守卫，规则②）
                             if trading_day and is_a_share_session() and not _price_is_today:
                                 metrics['price'] = round(float(rt['price']), 4)
+                            # [2026-12-06 东哥拍板] 同上：rt_premium 分子=LOF卖一（砸单口径）
+                            _ask1 = _scalar_level(rt.get('ask'))
+                            try:
+                                metrics['lof_ask1'] = float(_ask1) if _ask1 and float(_ask1) > 0 else None
+                            except (TypeError, ValueError):
+                                metrics['lof_ask1'] = None
                             if rt.get('amount'):
                                 metrics['volume'] = rt['amount']  # 成交额（万元）
                             if rt.get('volume'):
@@ -2214,8 +2228,8 @@ class FundService:
                                     )
                                     if rt_val is not None:
                                         metrics['rt_val'] = round(rt_val, 4)
-                                        if metrics.get('price', 0) > 0:
-                                            metrics['rt_premium'] = round((metrics['price'] / rt_val - 1) * 100, 3)
+                                        if metrics.get('lof_ask1'):
+                                            metrics['rt_premium'] = round((metrics['lof_ask1'] / rt_val - 1) * 100, 3)
                         else:
                             nk_quote = self.market_data_service.get_realtime_quote('NK') if self.market_data_service else None
                             nk_current = float(nk_quote.get('price', 0) or 0) if nk_quote else 0.0
@@ -2242,8 +2256,8 @@ class FundService:
                                     )
                                     if rt_val is not None:
                                         metrics['rt_val'] = round(rt_val, 4)
-                                        if metrics.get('price', 0) > 0:
-                                            metrics['rt_premium'] = round((metrics['price'] / rt_val - 1) * 100, 3)
+                                        if metrics.get('lof_ask1'):
+                                            metrics['rt_premium'] = round((metrics['lof_ask1'] / rt_val - 1) * 100, 3)
                     except Exception as e:
                         logger.error(f"[QDII日本] 实时估值计算失败 {code}: {e}")
 
@@ -2403,8 +2417,8 @@ class FundService:
                                             pass  # 取不到则维持 settlement_price
                                         _rt = nav_home * (_close / _denom)
                                         metrics['rt_val'] = round(_rt, 4)
-                                        if metrics.get('price', 0) > 0:
-                                            metrics['rt_premium'] = round((metrics['price'] / _rt - 1) * 100, 3)
+                                        if metrics.get('lof_ask1'):
+                                            metrics['rt_premium'] = round((metrics['lof_ask1'] / _rt - 1) * 100, 3)
                                         metrics['static_val'] = round(nav_home * (_settle / _denom), 4)
                                         # [AI-2026-10-11 东哥口径] 「实时成交价」列收盘后显示"实盘价"（官方收盘）
                                         metrics['ag0_price'] = _close
@@ -2426,8 +2440,8 @@ class FundService:
                             # 参考估值 (rt_val) = 昨天净值 * (实时成交价 / 昨结算价)
                             rt_val = nav_home * (ag_future_price / settlement_price)
                             metrics['rt_val'] = round(rt_val, 4)
-                            if metrics.get('price', 0) > 0:
-                                metrics['rt_premium'] = round((metrics['price'] / rt_val - 1) * 100, 3)
+                            if metrics.get('lof_ask1'):
+                                metrics['rt_premium'] = round((metrics['lof_ask1'] / rt_val - 1) * 100, 3)
 
                             # 🚀 官方估值 (static_val) = 昨天净值 × (今日结算价 / 昨结算价)
                             # [AI-2026-10-09 东哥拍板口径] 分母=昨结算(parts[10])，分子=今日结算价：
@@ -2545,8 +2559,8 @@ class FundService:
                             metrics['m0_price'] = m_future_price
                             _rt = nav_home * (m_future_price / m_settlement)
                             metrics['rt_val'] = round(_rt, 4)
-                            if metrics.get('price', 0) > 0:
-                                metrics['rt_premium'] = round((metrics['price'] / _rt - 1) * 100, 3)
+                            if metrics.get('lof_ask1'):
+                                metrics['rt_premium'] = round((metrics['lof_ask1'] / _rt - 1) * 100, 3)
                         # ── 官方估值 static_val（与 161226 对称，东哥 10-09 拍板）──
                         # 分母 = M 昨结算(parts[10])；分子 = M 今日结算价（盘中用 VWAP parts[9] 替身，
                         # 盘后 parts[9] 即官方结算价）。盘前/盘中/盘后同一公式，分子直接取 m_vwap。
@@ -2618,8 +2632,8 @@ class FundService:
                                             pass
                                         _rt_m = nav_home * (_m_close / _denom_m)
                                         metrics['rt_val'] = round(_rt_m, 4)
-                                        if metrics.get('price', 0) > 0:
-                                            metrics['rt_premium'] = round((metrics['price'] / _rt_m - 1) * 100, 3)
+                                        if metrics.get('lof_ask1'):
+                                            metrics['rt_premium'] = round((metrics['lof_ask1'] / _rt_m - 1) * 100, 3)
                                         metrics['static_val'] = round(nav_home * (_m_settle / _denom_m), 4)
                                         # [AI-2026-10-11 东哥口径] 「实时成交价」列收盘后显示"实盘价"（官方收盘）
                                         metrics['m0_price'] = _m_close
@@ -2668,8 +2682,8 @@ class FundService:
                                 pos = float(fund.get('pos_ratio') or 0.95)
                                 rt_val = nav_home * (1.0 + pos * (pct / 100.0))
                                 metrics['rt_val'] = round(rt_val, 4)
-                                if metrics.get('price', 0) > 0:
-                                    metrics['rt_premium'] = round((metrics['price'] / rt_val - 1) * 100, 3)
+                                if metrics.get('lof_ask1'):
+                                    metrics['rt_premium'] = round((metrics['lof_ask1'] / rt_val - 1) * 100, 3)
 
                     # 3.3 【美股原油/黄金等高价值一篮子基金】 - 保持原有基于 lof_config.yaml 的矩阵公式推演
                     calculator = self._get_calculator() if not metrics.get('rt_val') else None
@@ -2796,8 +2810,8 @@ class FundService:
                                     if val_res and val_res > 0:
                                         metrics['rt_val'] = round(val_res, 4)
                                         # 重新计算溢价率
-                                        if metrics.get('price', 0) > 0:
-                                            metrics['rt_premium'] = round((metrics['price'] / metrics['rt_val'] - 1) * 100, 3)
+                                        if metrics.get('lof_ask1'):
+                                            metrics['rt_premium'] = round((metrics['lof_ask1'] / metrics['rt_val'] - 1) * 100, 3)
 
                             # [AI-2026-07-23] QDII日本基金：用 NK 期货 + 在岸价 做实时估值（Woody 公式）
                             # [AI-2026-10-11] 按驱动指数分派：日经225(N225)→NK 期货；东证TOPIX→新浪 znb_TOPIX 现货
@@ -2834,8 +2848,8 @@ class FundService:
                                             )
                                             if rt_val is not None:
                                                 metrics['rt_val'] = round(rt_val, 4)
-                                                if metrics.get('price', 0) > 0:
-                                                    metrics['rt_premium'] = round((metrics['price'] / rt_val - 1) * 100, 3)
+                                                if metrics.get('lof_ask1'):
+                                                    metrics['rt_premium'] = round((metrics['lof_ask1'] / rt_val - 1) * 100, 3)
                                                 logger.debug(f"[{code}] TOPIX实时估值(备用源): tp={tp_current}, jpy={jpy_spot}, rt_val={rt_val:.4f}")
                                     else:
                                         # 日经225：NK 期货实时价（hf_NK）
@@ -2857,8 +2871,8 @@ class FundService:
                                             )
                                             if rt_val is not None:
                                                 metrics['rt_val'] = round(rt_val, 4)
-                                                if metrics.get('price', 0) > 0:
-                                                    metrics['rt_premium'] = round((metrics['price'] / rt_val - 1) * 100, 3)
+                                                if metrics.get('lof_ask1'):
+                                                    metrics['rt_premium'] = round((metrics['lof_ask1'] / rt_val - 1) * 100, 3)
                                                 logger.debug(f"[{code}] NK实时估值(备用源): nk={nk_price}, jpy={jpy_spot}, rt_val={rt_val:.4f}")
                                 except Exception as e:
                                     logger.warning(f"[{code}] 实时估值失败: {e}")
@@ -2884,8 +2898,8 @@ class FundService:
                                             )
                                             if rt_val is not None:
                                                 metrics['rt_val'] = round(rt_val, 4)
-                                                if metrics.get('price', 0) > 0:
-                                                    metrics['rt_premium'] = round((metrics['price'] / rt_val - 1) * 100, 3)
+                                                if metrics.get('lof_ask1'):
+                                                    metrics['rt_premium'] = round((metrics['lof_ask1'] / rt_val - 1) * 100, 3)
                                                 logger.debug(
                                                     f"[{code}] 欧系期货实时估值: {comp['symbol']} "
                                                     f"{comp['base_price']}→{comp['current_price']} "
@@ -2945,8 +2959,8 @@ class FundService:
                                                         val_res = b_nav * (1.0 - b_position) + (etf_price * fx) / b_hedge
                                                         if val_res > 0:
                                                             metrics['rt_val'] = round(val_res, 4)
-                                                            if metrics.get('price', 0) > 0:
-                                                                metrics['rt_premium'] = round((metrics['price'] / metrics['rt_val'] - 1) * 100, 3)
+                                                            if metrics.get('lof_ask1'):
+                                                                metrics['rt_premium'] = round((metrics['lof_ask1'] / metrics['rt_val'] - 1) * 100, 3)
                                         except Exception as e:
                                             logger.warning(f"{code} trade_etf({trade_etf}) 实时行情获取失败: {e}")
                 except Exception as e:
@@ -3003,15 +3017,19 @@ class FundService:
                     metrics['price_change'] = None
 
                 # [AI-2026-08-21 FIX] static_premium 用 DB 官方收盘价(cp) 作分子，
-                #   与 rt_premium(用 realtime_price) 区分，避免分母错位：
+                #   与 rt_premium 区分，避免分母错位：
                 #   - static_premium = cp / static_val - 1（官方收盘 vs 官方估值）✅
-                #   - rt_premium = rt_p / rt_val - 1（实时价 vs 实时估值）✅
+                #   - rt_premium = LOF卖一 / rt_val - 1（砸单口径）✅
                 #   原错误写法用 realtime_price 作 static_premium 分子，导致盘中错乱、盘后为 None。
                 rt_p = metrics.get('realtime_price')
                 if cp > 0 and sv > 0:
                     metrics['static_premium'] = (cp / sv - 1) * 100
-                if rt_p and rt_p > 0 and metrics.get('rt_val') and metrics['rt_val'] > 0:
-                    metrics['rt_premium'] = round((rt_p / metrics['rt_val'] - 1) * 100, 3)
+                # [2026-12-06 东哥拍板·最终覆盖点] rt_premium = 砸单开仓口径：
+                #   分子 = LOF卖一（吃卖一立刻买），不再用 realtime_price（腾讯最新成交价）。
+                #   卖一缺失 → 保持 None（前端'-'，宁缺毋假，禁回退成交价）。
+                #   si_premium 等其余列仍用 realtime_price 口径，不变。
+                if metrics.get('lof_ask1') and metrics.get('rt_val') and metrics['rt_val'] > 0:
+                    metrics['rt_premium'] = round((metrics['lof_ask1'] / metrics['rt_val'] - 1) * 100, 3)
                 # [AI-2026-12-06 修复] si_premium 实时溢价(SI) 休市空白：
                 #   原写法只用 realtime_price 作分子，但周末/盘后 quotes_dict 无实时价 ⇒ realtime_price=None
                 #   ⇒ si_val 虽已算出 1.0997，si_premium 仍恒 None（主看板「实时溢价(SI)」列显 '-'）。
