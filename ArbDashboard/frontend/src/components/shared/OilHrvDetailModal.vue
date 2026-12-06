@@ -22,14 +22,14 @@
 
     <div v-if="valuation" style="font-size: 13px;">
       <div style="font-size: 13px; font-weight: bold; margin: 4px 0 6px;">实时估值 · 溢价 · 反算对比（全 CL 合约同屏）</div>
-      <div style="display: flex; align-items: flex-start; gap: 12px; margin-bottom: 8px;">
-        <div>
-          <div style="font-size: 12px; color: #6b7d70;">做空 MCL 手数（统一用于下方反算）</div>
-          <NInputNumber v-model:value="mclLots" :min="0" :step="1" size="small" style="width: 120px;" />
-        </div>
-        <div style="font-size: 11px; color: #8f9d90; align-self: flex-end; padding-bottom: 2px;">
-          合约按 YYMM 排（2611/2612/2701）；Brent 同月敞口以同月 CL 价跨品种对冲，并入对应 CL 行（标「Brent同月」）。弹窗打开期间每 20 秒自动刷新，关闭即停。
-        </div>
+      <!-- [2026-12-06 东哥定] 手数行压成一行：标签不换行 + 输入框紧跟 + 说明文字左侧起排不换行（节约纵向空间） -->
+      <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: nowrap;">
+        <span style="font-size: 12px; color: #6b7d70; white-space: nowrap; flex: 0 0 auto;">做空 MCL 手数（统一用于下方反算）</span>
+        <NInputNumber v-model:value="mclLots" :min="0" :step="1" size="small" style="width: 110px; flex: 0 0 auto;" />
+        <span
+          style="font-size: 11px; color: #8f9d90; flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
+          title="合约按 YYMM 排（如 2611/2612/2701）；Brent 同月敞口以同月 CL 价跨品种对冲，并入对应 CL 行（标「Brent同月」）。弹窗打开期间每 20 秒自动刷新，关闭即停。"
+        >合约按 YYMM 排序；Brent 同月以同月 CL 跨品种对冲（标「Brent同月」）；每 20 秒自动刷新，关闭即停。</span>
       </div>
 
       <!-- 基础数据条：β/基准日/基准静态估值 对所有合约相同，只显示一次 -->
