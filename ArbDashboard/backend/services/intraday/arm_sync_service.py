@@ -55,8 +55,13 @@ _INTRADAY_COLS = [
 ]
 # 数值列索引（CSV 文本化后需转回 float，None/空串 → None）
 _NUMERIC_IDX = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12}  # +off_val
-# ssh 取数超时：仅拉当日5只几十 KB，秒回，留足余量（远小于原 SCP 仍会失败的量级）
-_SSH_TIMEOUT = 25
+# ssh 取数超时：
+# [2026-12-04 根因修复] 原 25s 按「5只几十KB秒回」设定，但关注基金已扩到 12 只
+#   （新增 161226/159985/164824/161127/160723/161129/501018），当日约 2500 行 CSV。
+#   实测跨境 ssh 全量取数需 28~36s，25s 超时 ⇒ 自动同步每次超时失败 ⇒ 退避 300s ⇒
+#   循环失败，本地库永远停在最后一次成功点（12-04 卡在 14:16，ARM 源库一直采到实时）。
+#   提到 60s 覆盖实际链路耗时（仍远小于原 SCP 整库 30s+ 静默失败的量级）。
+_SSH_TIMEOUT = 60
 
 _sync_lock = threading.Lock()
 # [2026-11-13] 由「当天一次」改为 TTL 刷新：分时是每分钟 1 条，TTL 也取 60s；
@@ -65,6 +70,75 @@ _last_ok_ts = 0.0          # 上次成功同步的 monotonic 时间戳（0 = 从
 _fail_until_ts = 0.0       # 失败退避截止（monotonic）
 _SYNC_TTL_SEC = 60
 _RETRY_BACKOFF_SEC = 300
+
+# [2026-12-04 东哥定] 历史分钟数据就绪 FLAG：
+#   进程启动时判断一次本地是否已有「非今天」的分钟行，有则设 FLAG 后永不再连 ARM。
+#   当天曲线纯本机 3s tick，不依赖 ARM 分钟；故交易时段零 ssh、零同步、零告警。
+_history_ready = False
+
+
+def _has_local_history() -> bool:
+    """本地库是否已有非今天的历史分钟行（东哥：有历史即认为已同步，不再连 ARM）。"""
+    try:
+        today = datetime.now().strftime('%Y-%m-%d')
+        conn = sqlite3.connect(LOCAL_DB)
+        row = conn.execute(
+            "SELECT 1 FROM fund_intraday_quotes WHERE date < ? LIMIT 1", (today,)
+        ).fetchone()
+        conn.close()
+        return bool(row)
+    except Exception:
+        return False
+
+
+def _is_a_share_session() -> bool:
+    """A股交易时段 9:15-15:00（工作日，含午休）：零 ssh、零同步。"""
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return False
+    m = now.hour * 60 + now.minute
+    return 9 * 60 + 15 <= m < 15 * 60
+
+
+def _arm_latest_history_date() -> str:
+    """ssh 查 ARM 最近一个有分钟数据的历史日期（非今天），供本地无历史时补一次。"""
+    today = datetime.now().strftime('%Y-%m-%d')
+    remote = (
+        "python3 -c 'import sqlite3;"
+        'c=sqlite3.connect("' + ARM_REMOTE_DB + '");'
+        'print(c.execute("SELECT MAX(date) FROM fund_intraday_quotes WHERE date<?",("' + today + '",)).fetchone()[0] or "")' + "'"
+    )
+    proc = subprocess.run(['ssh', 'arm', remote], capture_output=True, text=True, timeout=_SSH_TIMEOUT)
+    if proc.returncode != 0:
+        raise RuntimeError(f'ARM 查历史日失败: {proc.stderr.strip()[:200]}')
+    return proc.stdout.strip()
+
+
+def _arm_history_dates():
+    """[2026-12-04 东哥定] ssh 查 ARM 端所有「非今天」有分钟数据的日期（升序）。
+    供本地无历史时补齐「缺失日期」用——只补本地缺的，不是补全量、也不是只补最近一天。"""
+    today = datetime.now().strftime('%Y-%m-%d')
+    remote = (
+        "python3 -c 'import sqlite3;"
+        'c=sqlite3.connect("' + ARM_REMOTE_DB + '");'
+        'print(chr(10).join(r[0] for r in c.execute('
+        '"SELECT DISTINCT date FROM fund_intraday_quotes WHERE date<? ORDER BY date",("' + today + '",))))' + "'"
+    )
+    proc = subprocess.run(['ssh', 'arm', remote], capture_output=True, text=True, timeout=_SSH_TIMEOUT)
+    if proc.returncode != 0:
+        raise RuntimeError(f'ARM 查历史日期列表失败: {proc.stderr.strip()[:200]}')
+    return [d.strip() for d in proc.stdout.splitlines() if d.strip()]
+
+
+def _local_dates():
+    """[2026-12-04 东哥定] 本地库已有分钟数据的日期集合，用于与 ARM 取差集。"""
+    try:
+        conn = sqlite3.connect(LOCAL_DB)
+        dates = {r[0] for r in conn.execute('SELECT DISTINCT date FROM fund_intraday_quotes')}
+        conn.close()
+        return dates
+    except Exception:
+        return set()
 
 
 def _fetch_from_arm(fund_codes, date):
@@ -110,6 +184,83 @@ def _fetch_from_arm(fund_codes, date):
     return rows
 
 
+def _fetch_from_arm_multi(fund_codes, dates):
+    """[2026-12-04] ssh 一次拉回「多个历史日期」的关注基金分钟线（CSV 流式）。
+    与 _fetch_from_arm 同款，只是 date=? 改成 date IN (?...)，一次 ssh 补齐所有缺失日期，
+    避免逐日 ssh 的 N 次往返。返回 list[list]（13 列），失败抛 RuntimeError。"""
+    dates = list(dates)
+    codes_arg = ','.join(fund_codes)
+    dates_arg = ','.join(dates)
+    cols = ','.join(_INTRADAY_COLS)
+    remote_py = (
+        "python3 -c '"
+        "import sys,sqlite3,csv;"
+        'codes="' + codes_arg + '".split(",");'
+        'ds="' + dates_arg + '".split(",");'
+        'c=sqlite3.connect("' + ARM_REMOTE_DB + '");'
+        'ph=",".join("?"*len(codes));'
+        'dph=",".join("?"*len(ds));'
+        'q="SELECT ' + cols + ' FROM fund_intraday_quotes WHERE date IN ("+dph+") AND fund_code IN ("+ph+") ORDER BY rowid";'
+        'w=csv.writer(sys.stdout);'
+        '[w.writerow(["" if v is None else v for v in r]) for r in c.execute(q,ds+codes)]'
+        "'"
+    )
+    try:
+        proc = subprocess.run(
+            ['ssh', 'arm', remote_py],
+            capture_output=True, text=True, timeout=_SSH_TIMEOUT
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f'ssh 补历史日期超时（>{_SSH_TIMEOUT}s，{len(dates)} 天）')
+    if proc.returncode != 0:
+        raise RuntimeError(f'ARM 补历史日期失败: {proc.stderr.strip()[:300]}')
+    rows = []
+    for line in csv.reader(io.StringIO(proc.stdout)):
+        if len(line) < len(_INTRADAY_COLS):
+            continue
+        row = []
+        for i, val in enumerate(line):
+            row.append(None if val == '' else float(val) if i in _NUMERIC_IDX else val)
+        rows.append(row)
+    return rows
+
+
+def sync_missing_history_dates(fund_codes=None):
+    """[2026-12-04 东哥定] 只补「本地缺失日期」的分钟线，不补全量、不删本地已有行。
+
+    用于「本地完全无历史」兜底：ssh 查 ARM 全部历史日期 → 与本地日期取差集 →
+    一次 ssh 拉回缺失日期数据 → INSERT OR IGNORE 写入（幂等，已有行不覆盖）。
+    返回 dict(status, updated, dates, message)。失败不抛异常。"""
+    fund_codes = fund_codes or ARM_SYNC_FUNDS
+    try:
+        arm_dates = _arm_history_dates()
+        local_dates = _local_dates()
+        missing = [d for d in arm_dates if d not in local_dates]
+        if not missing:
+            return {'status': 'ok', 'updated': 0, 'dates': [], 'message': '本地历史日期无缺失'}
+        rows = _fetch_from_arm_multi(fund_codes, missing)
+        if not rows:
+            return {'status': 'ok', 'updated': 0, 'dates': missing, 'message': 'ARM 缺失日期无数据，跳过'}
+        conn = sqlite3.connect(LOCAL_DB)
+        cur = conn.cursor()
+        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        updated = 0
+        for row in rows:
+            cur.execute('''
+                INSERT OR IGNORE INTO fund_intraday_quotes
+                (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
+                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (*row, now))
+            updated += max(0, cur.rowcount)
+        conn.commit()
+        conn.close()
+        return {'status': 'ok', 'updated': updated, 'dates': missing,
+                'message': f'补 {len(missing)} 个缺失日期 {updated} 条'}
+    except Exception as e:
+        return {'status': 'error', 'message': str(e)}
+
+
 def sync_arm_intraday_to_local(fund_codes=None, date=None):
     """执行一次同步：ssh 在 ARM 端直连主库拉取当日关注基金分时 → 合并到本地。
     返回 dict(status, updated, message)。失败不抛异常。"""
@@ -146,33 +297,46 @@ def sync_arm_intraday_to_local(fund_codes=None, date=None):
         return {'status': 'error', 'message': str(e)}
 
 
-def ensure_synced_today():
-    """TTL 幂等同步：距上次**成功**同步 < _SYNC_TTL_SEC 秒则跳过，否则重新同步。
+def ensure_history_ready(force: bool = False):
+    """[2026-12-04 东哥定 架构级重构] 一次性「历史就绪」判断，取代原每 60s 反复同步当天。
 
-    2026-11-13 改：原实现在首次成功后把 _synced_date 置为今天，此后整日 skipped，
-    导致下午打开页面时曲线停在上午最后一次同步点（实测 162411 停在 11:30）。
-    分时是每分钟 1 条，因此 TTL 也取 60s —— 页面每次打开都可能拿到最新分钟。
+    东哥口径（原话）：
+    - 当天行情全部来自本机 3s tick，A股交易时段根本不需要 ARM 的当天分钟线；
+    - 每天第一次启动时判断本地库是否已有基金的「历史（非今天）」分钟行情（=是否已从 ARM 同步过）：
+      有 → 设 FLAG，永不再连 ARM；没有 → 从 ARM 补一次历史；
+    - 确保 A股交易期间不会从 ARM 同步、不会报警影响交易。
 
-    失败不置位成功时间戳，改为退避 _RETRY_BACKOFF_SEC，避免 ssh 不通时反复卡超时。
+    实现：
+    - _history_ready FLAG 进程内一次置位（重启后重新判断），置位后所有调用秒回 skipped。
+    - 交易时段（9:15-15:00 工作日）即使 FLAG 未置也直接跳过，零 ssh。
+    - 本地已有任意非今天分钟行 → 直接置位（东哥选「本地有历史行即算已同步」）。
+    - 本地完全无历史 → [2026-12-04 东哥补] ssh 查 ARM 全部历史日期，与本地取差集，
+      只补本地缺失的那些日期（不补全量、不删本地已有行），一次 ssh 拉回缺失日期。
+    - force=True 仅供手动「同步ARM」按钮绕过 FLAG 补数（此时已是人工确认，非自动行为）。
     """
-    global _last_ok_ts, _fail_until_ts
-    now = time.monotonic()
-    if _last_ok_ts and now - _last_ok_ts < _SYNC_TTL_SEC:
-        return {'status': 'skipped', 'message': f'{_SYNC_TTL_SEC}s 内已同步'}
-    if now < _fail_until_ts:
-        return {'status': 'skipped', 'message': '上次同步失败，退避中'}
+    global _history_ready
     with _sync_lock:
-        now = time.monotonic()
-        if _last_ok_ts and now - _last_ok_ts < _SYNC_TTL_SEC:
-            return {'status': 'skipped', 'message': f'{_SYNC_TTL_SEC}s 内已同步'}
-        if now < _fail_until_ts:
-            return {'status': 'skipped', 'message': '上次同步失败，退避中'}
-        res = sync_arm_intraday_to_local()
-        if res.get('status') == 'ok':
-            _last_ok_ts = time.monotonic()
-        else:
+        if _history_ready and not force:
+            return {'status': 'skipped', 'message': '本地历史已就绪(FLAG)，不再连ARM'}
+        if _is_a_share_session() and not force:
+            return {'status': 'skipped', 'message': 'A股交易时段不连ARM（当天用本机3s tick）'}
+        if _has_local_history() and not force:
+            _history_ready = True
+            return {'status': 'ok', 'message': '本地已有历史分钟数据，设FLAG不再同步'}
+        try:
+            # [2026-12-04 东哥定] 不再补「最近一天全量」，改为只补本地缺失日期的差集
+            res = sync_missing_history_dates()
+        except Exception as e:
             _fail_until_ts = time.monotonic() + _RETRY_BACKOFF_SEC
+            return {'status': 'error', 'message': str(e)}
+        if res.get('status') == 'ok':
+            _history_ready = True
         return res
+
+
+def ensure_synced_today():
+    """[兼容别名] 旧调用点仍指向此函数；语义已改为一次性历史就绪判断。"""
+    return ensure_history_ready()
 
 
 def trigger_sync_async(fund_codes=None):

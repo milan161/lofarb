@@ -677,9 +677,12 @@ async def lifespan(app: FastAPI):
                 await asyncio.sleep(300)
                 now = datetime.now()
                 today = now.strftime("%Y-%m-%d")
-                if now.weekday() in (5, 6):
-                    _nav_slot_done.clear()
-                    continue
+                # [2026-12-06 东哥定·周末净值空窗修复] 原周末 continue 直接不发 --nav-only，
+                #   是三道周末停摆的第一道。现配合 daily_updater._weekend_vps_pull_only()
+                #   已加入 step4_fetch_lof_market()（LOF净值采集）一起放行：
+                #   · 周六 18/19:30/21:00 触发 → 门控周六路径 → 周末补拉含 step4 → QDII T+1 净值补上；
+                #   · 周日触发 → 门控 `now.weekday()!=5 return` 直接停跑，无害（周六已补一次足够）。
+                #   QDII 东财补位自带「每基金每天≤1次 + 21:00 时点」限频，不会频繁打外站。
                 if today != _nav_scheduled_today_date:
                     _nav_scheduled_today_date = today
                     _nav_slot_done.clear()
@@ -1453,6 +1456,17 @@ def _build_freshness_report(db_path: str) -> dict:
     return out
 
 
+# [2026-12-06 东哥定·A方案] H5(ARM) 报告 SSH 偶发超时根治：重试 + 成功快照缓存回退。
+#   背景：原实现单次 SSH，"banner exchange timed out" 一抖就 return None ⇒ h5 整列 null
+#         ⇒ 健康页所有行被前端判成「部分缺失」（实测 5 次里 1 次复现，与真实数据无关）。
+#   策略：① 最多 3 次尝试（每次间隔 1s），任一次成功即刷新缓存并返回；
+#         ② 三次全失败 ⇒ 回退最近一次成功快照，绝不让整列塌成 null；
+#         ③ 缓存带 fetched_at 时间戳，回退时写入 h5_stale/h5_stale_at 标记，
+#            前端/接口 consumer 能识别「这是旧快照」而非当前值（不假装新鲜，SUPREME 铁律）。
+#   注：只在「本机非 ARM」路径生效（ARM 自身直接复用 local，本就不走 SSH）。
+_H5_REPORT_CACHE: dict = {"report": None, "fetched_at": None}
+
+
 def _fetch_h5_report_via_ssh() -> tuple:
     """通过 ssh arm 查询 ARM(H5) 库。返回 (report_dict_or_None, error_or_None)。
 
@@ -1466,17 +1480,35 @@ def _fetch_h5_report_via_ssh() -> tuple:
     改为 input=<str> + encoding="utf-8"（subprocess 按该编码写 stdin），与本文件
     _arm_api_via_ssh() 已验证过的正确做法一致；同时不再留临时文件。
     """
-    try:
-        cmd = 'ssh -o ConnectTimeout=8 -o StrictHostKeyChecking=no -o BatchMode=yes arm "python3 -"'
-        proc = subprocess.run(cmd, shell=True, input=_REMOTE_FRESHNESS_SCRIPT,
-                              capture_output=True, encoding="utf-8", errors="replace", timeout=25)
-        if proc.returncode == 0 and (proc.stdout or "").strip():
-            return json.loads((proc.stdout or "").strip().splitlines()[-1]), None
-        return None, (proc.stderr or proc.stdout or "no output").strip()[:400]
-    except subprocess.TimeoutExpired:
-        return None, "SSH 超时（arm 不可达 / 网络中断 / 不在可访问 arm 的网络）"
-    except Exception as e:
-        return None, str(e)[:400]
+    cmd = 'ssh -o ConnectTimeout=8 -o StrictHostKeyChecking=no -o BatchMode=yes arm "python3 -"'
+    last_err = None
+    for attempt in range(3):  # 最多 3 次，任一次成功即返回；失败间隔 1s 再试
+        try:
+            proc = subprocess.run(cmd, shell=True, input=_REMOTE_FRESHNESS_SCRIPT,
+                                  capture_output=True, encoding="utf-8", errors="replace", timeout=25)
+            if proc.returncode == 0 and (proc.stdout or "").strip():
+                report = json.loads((proc.stdout or "").strip().splitlines()[-1])
+                _H5_REPORT_CACHE["report"] = report
+                _H5_REPORT_CACHE["fetched_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                _H5_REPORT_CACHE["stale"] = False
+                return report, None
+            last_err = (proc.stderr or proc.stdout or "no output").strip()[:400]
+        except subprocess.TimeoutExpired:
+            last_err = "SSH 超时（arm 不可达 / 网络中断 / 不在可访问 arm 的网络）"
+        except Exception as e:
+            last_err = str(e)[:400]
+        if attempt < 2:
+            time.sleep(1)
+
+    # 三次全失败：回退最近一次成功快照（绝不返回 None 让整列塌掉），但打 stale 标记不假装新鲜
+    cached = _H5_REPORT_CACHE.get("report")
+    if cached is not None:
+        stale = dict(cached)
+        stale["h5_stale"] = True
+        stale["h5_stale_at"] = _H5_REPORT_CACHE.get("fetched_at")
+        stale["h5_error"] = last_err
+        return stale, last_err
+    return None, last_err
 
 
 def _arm_api_via_ssh(method: str, path: str, query: dict = None, json_body: dict = None, timeout: int = 60) -> dict:
@@ -1599,6 +1631,10 @@ async def get_maintenance_report():
             "local": local,
             "h5": h5,
             "h5_error": h5_error,
+            # [2026-12-06 A方案] 缓存回退标记：h5 有值但非本次实拉（SSH 全失败回退快照）。
+            #   True 时前端应提示「ARM 暂不可达，显示 HH:MM:SS 快照」，不可当实时值看待。
+            "h5_stale": bool(h5 and h5.get("h5_stale")),
+            "h5_stale_at": h5.get("h5_stale_at") if h5 else None,
             "alignment": alignment,
         }
     except Exception as e:

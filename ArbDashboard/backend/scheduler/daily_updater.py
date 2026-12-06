@@ -3111,8 +3111,13 @@ class DailyUpdater(BaseApp):
         静态重算口径与清晨刷新分支一致：ARM 自算（权威）落库；本机只从 ARM 拉回，不在本机算。
         每步独立 try/except，单步失败（VPS 不可达等）不中断；重复跑安全（幂等）。
         """
-        self.logger.info("🛰️ [周末轻量补拉] step5(美股/指数) + step5b(指数) + step5c(ETF净值) + 静态重算...")
-        for name, fn in (("step5", lambda: self.step5_fetch_usa_market_data(weekend_mode=True)),
+        # [2026-12-06 东哥定·周末净值空窗根修] 补入 step4(LOF净值采集)：
+        #   纳斯达克等 QDII欧美 T+1 净值周五深夜/周六才出；VPS 周六 skip、本机门控原不含 step4，
+        #   ⇒ 12-03 净值空到周一 ⇒ step11 无 nav 基准 ⇒ 静态估值缺 44 只。
+        #   step4 内东财补位有「每基金每天≤1次 + QDII 21:00 时点」限频，周末补不会频繁请求。
+        self.logger.info("🛰️ [周末轻量补拉] step4(LOF净值) + step5(美股/指数) + step5b(指数) + step5c(ETF净值) + 静态重算...")
+        for name, fn in (("step4", self.step4_fetch_lof_market),
+                         ("step5", lambda: self.step5_fetch_usa_market_data(weekend_mode=True)),
                          ("step5b", self.step5b_sync_vps_index_data),
                          ("step5c", self.step5c_sync_vps_etf_nav)):
             try:

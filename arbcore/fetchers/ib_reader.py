@@ -836,17 +836,17 @@ class IBReader(EWrapper, EClient):
         # 🛡️ 智能追加 Primary Exchange (主交易所)
         # 直接路由时，如果没有 primaryExchange，极易被系统当作歧义合约而瞬间拒单 (Error 201)
         primary_map = {"QQQ": "NASDAQ", "SPY": "ARCA", "GLD": "ARCA", "USO": "ARCA", "XOP": "ARCA", "XBI": "ARCA", "SLV": "ARCA"}
-        # 🛡️ 核心修复：夜盘直连 OVERNIGHT 必须移除 primaryExchange，否则 Gateway 的 Sec-def 断连时极易导致 201 废单
-        if symbol in primary_map and not self.is_us_night_session():
+        # [AI-2026-12-04] 23×5 路由切换：夜盘由 OVERNIGHT(直路由) 改为 SMART(智能路由)，
+        # primaryExchange 恢复对全部时段设置——19.4 实证手机 APP 走 SMART(带主交易所)能成交。
+        if symbol in primary_map:
             contract.primaryExchange = primary_map[symbol]
-            
-        # 智能判断交易所 (根据测试脚本的成功经验，统一使用 OVERNIGHT)
-        if self.is_us_night_session():
-            contract.exchange = "OVERNIGHT"
-            print("[IBReader] 智能路由: 检测到夜盘时段，订单交易所切换为 OVERNIGHT")
-        else:
-            contract.exchange = "SMART"
-            print("[IBReader] 智能路由: 非夜盘时段，订单交易所使用 SMART")
+
+        # [AI-2026-12-04] 12-06 23×5：OVERNIGHT 交易所 02:00 ET 后停用，统一改 SMART。
+        # 官方正解 = SMART + includeEarly=True（覆盖 EARLY+extended 全天）；
+        # 单用 exchange="EARLY" 只覆盖 20:00-21:00 ET 1 小时，覆盖不到 extended 段会漏对冲→裸多敞口。
+        # includeEarly 在下方 order 构造处按夜盘设置；outsideRth=True 保留（覆盖 extended）。
+        contract.exchange = "SMART"
+        print("[IBReader] 智能路由: 统一使用 SMART（12-06 23×5，夜盘配 includeEarly）")
         contract.currency = "USD"
         
         order = Order()
@@ -860,7 +860,12 @@ class IBReader(EWrapper, EClient):
         order.totalQuantity = float(quantity)
         order.lmtPrice = float(price)
         order.tif = "DAY"
-        order.outsideRth = True # 与测试脚本保持100%一致，允许盘外交易
+        order.outsideRth = True # 允许盘外交易（extended 段仍需；官方仅禁"直接 exchange=EARLY"单带此标志，我们走 SMART 不受限）
+        # [AI-2026-12-04] 23×5：夜盘(北京 9:00-16:50 = 美东 20:00 起)开 includeEarly，
+        # 使 SMART 单覆盖 EARLY(20:00-21:00 ET) + extended(21:00-20:00 T+1)，完整包住 A 股 9:30-15:00 对冲窗口。
+        # 非夜盘(常规盘)不开——SMART 原本就覆盖 RTH，无需 EARLY 段。
+        if self.is_us_night_session():
+            order.includeEarly = True
         # [AI-2026-07-02] 显式清零 EtradeOnly，防部分 TWS/Gateway 版本拒单 (Error 10268)
         order.eTradeOnly = False
         order.firmQuoteOnly = False
