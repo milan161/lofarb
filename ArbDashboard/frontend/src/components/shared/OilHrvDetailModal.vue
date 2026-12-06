@@ -110,14 +110,19 @@
         公式：每手份数 = 100桶 × CL实时价 × 中间价(usd_cny_mid) ÷ (实时估值 × β)；N手 = 每手 × 手数。Brent 同月行与对应 WTI 行 CL 价/估值相同（同月跨品种对冲），仅对冲用途不同；Brent 2701 需 2701 冻结价（今夜 ARM 采样后生效，落地前该格显 -）。
       </div>
 
-      <!-- CL 冻结价（ARM 采样，分母）矩阵 -->
-      <div style="font-size: 13px; font-weight: bold; margin: 8px 0 6px;">CL 冻结价（ARM 采样，分母）</div>
+      <!-- CL / BZ 冻结价（ARM 采样，分母）矩阵 -->
+      <div style="font-size: 13px; font-weight: bold; margin: 8px 0 6px;">CL / BZ 冻结价（ARM 采样，分母）</div>
       <div style="font-size: 11px; color: #8f9d90; margin-bottom: 6px;">
         0230 = 东京 TSE 收盘（15:30 JST，仅 501018 日本腿用）；1130 = LSE 收盘；1430 = CME 结算；1600 = NYSE 收盘。
+        BZ = Brent 近月连续（新浪 hf_OIL），<b>不分合约月</b>，仅 Brent 腿（BNO/BRNT/BRNG）的 HRV 分母用（对应静态表「HRV@CL+BZ」列）；CL 各列口径不变。
       </div>
       <NTable :single-line="false" size="small" style="margin-bottom: 8px;">
         <thead>
-          <tr><th>时点(NY)</th><th v-for="k in contractKeys" :key="k">CL {{ k }}（{{ contractMonthLabel(k) }}）</th></tr>
+          <tr>
+            <th>时点(NY)</th>
+            <th v-for="k in contractKeys" :key="k">CL {{ k }}（{{ contractMonthLabel(k) }}）</th>
+            <th v-if="showBzColumn" style="color: #993c1d;">BZ（Brent 近月）</th>
+          </tr>
         </thead>
         <tbody>
           <tr v-for="pt in ['0230', '1130', '1430', '1600']" :key="pt">
@@ -126,9 +131,19 @@
               <div>{{ cData(k)?.freeze_points?.[pt]?.price ?? '-' }}</div>
               <div style="font-size: 10px; color: #8f9d90;">{{ cData(k)?.freeze_points?.[pt]?.trade_date || '' }}</div>
             </td>
+            <td v-if="showBzColumn">
+              <div style="color: #993c1d;">{{ bzPoints?.[pt]?.price ?? '-' }}</div>
+              <div style="font-size: 10px; color: #8f9d90;">{{ bzPoints?.[pt]?.trade_date || '' }}</div>
+            </td>
           </tr>
         </tbody>
       </NTable>
+      <div v-if="showBzColumn && !bzPoints" style="font-size: 11px; color: #b45309; margin-bottom: 8px;">
+        ⚠️ BZ 冻点缺失，三种可能：①本机 <code>brent_freeze_prices</code> 未同步（进 8000 基金详情页会自动从 ARM 拉一次/天，
+        与 CL 冻点同一次 <code>/api/fund/sync-freeze</code>）；②基准日 <b>{{ firstContract?.base_date }}</b> 早于 BZ 采样启用日
+        2026-11-30（ARM 独立线）；③刚更新代码但 <b>8000 后端未重启</b>（旧进程不返回该字段）。
+        此处显 - <b>不代填 CL</b>（宁缺毋假）。
+      </div>
 
       <!-- FX 实时 -->
       <div style="font-size: 12px; color: #6b7d70; margin-bottom: 10px;">
@@ -326,6 +341,10 @@ const isIndia = computed(() => valuation.value?.valuation_kind === 'india')
 const contractKeys = computed(() => contractKeysOf(valuation.value))
 const cData = (k: string): HrvContract | null => cDataOf(valuation.value, isIndia.value, k)
 const firstContract = computed(() => firstContractOf(valuation.value, isIndia.value))
+// [2026-12-06 东哥需求] BZ（Brent 近月连续）冻点：后端按基准日取，三只原油基金篮子均含
+// Brent 腿（BNO/BRNT/BRNG）故恒显示该列；无数据显 -，不代填 CL。印度基金不显示。
+const bzPoints = computed(() => firstContract.value?.bz_freeze_points || null)
+const showBzColumn = computed(() => !isIndia.value && contractKeys.value.length > 0)
 const staleness = computed(() => valuation.value?.staleness || null)
 const brentMonthSet = computed(() => brentMonthSetOf(hedgeExposure.value))
 const modalPriceSeg = computed(() => modalPriceSegOf(firstContract.value))

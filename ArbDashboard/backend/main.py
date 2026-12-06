@@ -1258,6 +1258,9 @@ try:
         _oil_maxes = [mx("SELECT MAX(date) FROM usa_etf_daily_prices WHERE symbol='%s'" % s) for s in _oil_syms]
         out["oil7"] = min([m if m else "0000-00-00" for m in _oil_maxes])
         out["cl_freeze"] = mx("SELECT MAX(trade_date) FROM futures_freeze_prices")
+        # [2026-12-06 东哥拍板] Brent 独立线冻点（brent_freeze_sampler，11-30 起采，全年保留）。
+        #   独立表 brent_freeze_prices，绝不与 futures_freeze_prices 混；表不存在时 mx 返回 None。
+        out["brent_freeze"] = mx("SELECT MAX(trade_date) FROM brent_freeze_prices")
         out["eu_futures"] = mx("SELECT MAX(trade_date) FROM eu_futures_quotes")
         out["shares"] = mx("SELECT MAX(date) FROM unified_fund_history WHERE shares IS NOT NULL")
         # [2026-11-10 东哥拍板] 补 2 类 VPS 采集项（与前端 SOURCE_ORDER / docs/002_1 §十二 同口径）：
@@ -1379,6 +1382,9 @@ def _build_freshness_report(db_path: str) -> dict:
         _oil_maxes = [mx("SELECT MAX(date) FROM usa_etf_daily_prices WHERE symbol='%s'" % s) for s in _oil_syms]
         out["oil7"] = min([m if m else "0000-00-00" for m in _oil_maxes])
         out["cl_freeze"] = mx("SELECT MAX(trade_date) FROM futures_freeze_prices")
+        # [2026-12-06 东哥拍板] Brent 独立线冻点（brent_freeze_sampler，11-30 起采，全年保留）。
+        #   独立表 brent_freeze_prices，绝不与 futures_freeze_prices 混；表不存在时 mx 返回 None。
+        out["brent_freeze"] = mx("SELECT MAX(trade_date) FROM brent_freeze_prices")
         out["eu_futures"] = mx("SELECT MAX(trade_date) FROM eu_futures_quotes")
         out["shares"] = mx("SELECT MAX(date) FROM unified_fund_history WHERE shares IS NOT NULL")
         # [2026-11-10 东哥拍板] 补 2 类 VPS 采集项（与前端 SOURCE_ORDER / docs/002_1 §十二 同口径）：

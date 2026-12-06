@@ -30,6 +30,11 @@ export interface HrvContract {
   base_nav?: number | null
   cl_time?: string | null
   freeze_points?: Record<string, { price?: number | string; trade_date?: string }> | null
+  /** BZ（Brent 近月连续）冻点：不分合约月，仅 Brent 腿（BNO/BRNT/BRNG）HRV 分母用；
+   *  本机未同步 / 基准日早于 BZ 采样启用（2026-11-30）时为 null，前端显 - 不代填 CL */
+  bz_freeze_points?: Record<string, { price?: number | string; trade_date?: string }> | null
+  bz_symbol?: string | null
+  bz_note?: string | null
   [k: string]: any
 }
 

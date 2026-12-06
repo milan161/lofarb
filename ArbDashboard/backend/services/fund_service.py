@@ -648,6 +648,46 @@ def _is_trading_day(conn) -> bool:
         logger.info("[REALTIME] 今日非交易日（汇率中间价未公布），整体跳过实时估值计算")
     return _trading_day_cache['value']
 
+
+# ── 报价日期守卫（2026-12-06 东哥拍板：QDII日本实时估值走「数据驱动」而非时间门禁）──
+def _sina_field(raw, idx):
+    """从新浪 raw 串按位取字段（去空白）；越界/异常返回 ''。"""
+    try:
+        parts = (raw or '').split(',')
+        return parts[idx].strip() if len(parts) > idx else ''
+    except Exception:
+        return ''
+
+
+def _nk_quote_date():
+    """NK(日经225期货) 的报价日期：新浪 hf_NK 第 12 位（YYYY-MM-DD）。取不到返回 ''。"""
+    try:
+        from arbcore.utils.sina_cache import get_sina_quotes
+        return _sina_field((get_sina_quotes(['hf_NK']) or {}).get('hf_NK') or '', 12)
+    except Exception:
+        return ''
+
+
+def _quote_newer_than_base(quote_date, base_date, code, tag):
+    """报价日期必须**严格晚于**基准净值日，才允许算实时估值。
+
+    为什么必须严格大于（2026-12-06 实证，513800）：
+      周末/节假日报价停在上一交易日，恰好等于「最新有净值的那一天」⇒ 公式会把这一天的
+      涨跌算两遍。活例：用 12-04 净值 1.7686 × (12-04 TOPIX ÷ 12-03 TOPIX) 把周五 −1.73%
+      重复计入，1.7686 被算成 1.7449，实时溢价从 −0.20% 翻成 +1.15%。
+      同一天的两条腿不能互为基准 —— 净值本身已经包含当日行情。
+    取不到报价日期时同样不出值：无法证明是实时，宁缺毋假（前端显 '-'）。
+    与 161226 沪银「休市不采信 AG0」同一纪律（见本文件 2430 行注释）。
+    """
+    qd, bd = str(quote_date or '')[:10], str(base_date or '')[:10]
+    if not qd or not bd:
+        logger.debug(f"[{code}] {tag} 报价日期/基准日缺失(q={qd or '-'}, b={bd or '-'})，不出实时估值")
+        return False
+    if qd <= bd:
+        logger.debug(f"[{code}] {tag} 报价日 {qd} 未晚于基准净值日 {bd}（休市或同一交易日），不出实时估值")
+        return False
+    return True
+
 # [AI-2026-07-09] 分类已简化为：数据库 category 值与主看板 TAB 名一一对应，无子分类映射。
 # 传入的 category 直接作为 SQL 过滤值使用。
 
@@ -2374,7 +2414,8 @@ class FundService:
                             tp_current = float(_tp[1]) if len(_tp) > 1 and _tp[1] else 0.0
                             tp_prev = float(_tp[9]) if len(_tp) > 9 and _tp[9] else (
                                 (tp_current - float(_tp[2])) if len(_tp) > 2 and _tp[2] else 0.0)
-                            if tp_current > 0 and tp_prev > 0 and t1_row:
+                            if tp_current > 0 and tp_prev > 0 and t1_row and _quote_newer_than_base(
+                                    _sina_field(_raw_tp, 6), t1_row[0], code, 'TOPIX'):
                                 base_date = t1_row[0]
                                 nav_base = float(t1_row[1])
                                 fx_base = float(t1_row[2])
@@ -2394,7 +2435,10 @@ class FundService:
                         else:
                             nk_quote = self.market_data_service.get_realtime_quote('NK') if self.market_data_service else None
                             nk_current = float(nk_quote.get('price', 0) or 0) if nk_quote else 0.0
-                            if nk_current > 0 and t1_row:
+                            # 报价日期守卫：只在拿到价后才去取日期（周末 nk_current=0，零额外开销）
+                            _nk_date = _nk_quote_date() if nk_current > 0 else ''
+                            if nk_current > 0 and t1_row and _quote_newer_than_base(
+                                    _nk_date, t1_row[0], code, 'NK'):
                                 base_date = t1_row[0]
                                 nav_base = float(t1_row[1])
                                 fx_base = float(t1_row[2])
@@ -2997,7 +3041,8 @@ class FundService:
                                         tp_current = float(_tp[1]) if len(_tp) > 1 and _tp[1] else 0.0
                                         tp_prev = float(_tp[9]) if len(_tp) > 9 and _tp[9] else (
                                             (tp_current - float(_tp[2])) if len(_tp) > 2 and _tp[2] else 0.0)
-                                        if tp_current > 0 and tp_prev > 0 and jpy_spot > 0 and t1_row:
+                                        if tp_current > 0 and tp_prev > 0 and jpy_spot > 0 and t1_row and _quote_newer_than_base(
+                                                _sina_field(_raw_tp, 6), t1_row[0], code, 'TOPIX'):
                                             nav_base = float(t1_row[1])
                                             fx_base = float(t1_row[2])
                                             pos = float(fund.get('pos_ratio', 0.95))
@@ -3016,10 +3061,13 @@ class FundService:
                                         # 日经225：NK 期货实时价（hf_NK）
                                         nk_quote = self.market_data_service.get_realtime_quote('NK') if self.market_data_service else None
                                         nk_price = nk_quote.get('bid') or nk_quote.get('price') if nk_quote else 0
+                                        # 报价日期守卫（同主分支口径）：报价日必须严格晚于基准净值日
+                                        _nk_date2 = _nk_quote_date() if nk_price > 0 else ''
                                         nk_base_row = conn.execute(
                                             "SELECT settle_price FROM futures_daily WHERE symbol='NK' AND settle_price > 0 ORDER BY date DESC LIMIT 1"
                                         ).fetchone()
-                                        if nk_price > 0 and jpy_spot > 0 and t1_row and nk_base_row:
+                                        if (nk_price > 0 and jpy_spot > 0 and t1_row and nk_base_row
+                                                and _quote_newer_than_base(_nk_date2, t1_row[0], code, 'NK')):
                                             nav_base = float(t1_row[1])
                                             fx_base = float(t1_row[2])
                                             nk_base = float(nk_base_row[0])
