@@ -55,7 +55,9 @@ except ImportError:
 # ibapi 内部 EReader 线程(_readerthread) 用 utf-8 解码失败抛 UnicodeDecodeError，该异常未捕获会导致
 # 后端进程崩溃(后台 task 判定 failed)。此处注册全局线程异常钩子，仅拦截该已知协议杂音，触发 IBReader
 # 自愈重连(断开并置 connected=False，由 _polling_loop 重连)，且不向 stderr 抛 traceback，避免进程被判失败。
-# 严守 AGENTS.md TOP1 红线：绝不动 exchange="OVERNIGHT"、绝不加快史快照备用源。
+# [AI-2026-12-07 口径更新] 旧 TOP1 红线「绝不动 OVERNIGHT」已作废：API 228+(1053) 硬拒 OVERNIGHT(10375)。
+# 经东哥授权，行情订阅 :297/:506 已改 EARLY/SMART（详见文档 207_a §23.6）；订单路由 12-04 已改 SMART+includeEarly。
+# 本钩子只做协议层容错，与 exchange 口径无关。
 _IB_READER_INSTANCE = None
 _ORIG_THREAD_EXCEPTHOOK = None
 
@@ -209,6 +211,17 @@ class IBReader(EWrapper, EClient):
         is_weekday = 0 <= now.weekday() <= 4
         return is_weekday and (night_start <= current_time < night_end)
 
+    def _pick_mkt_exchange(self):
+        """[AI-2026-12-07] 行情订阅按时段选 exchange（API 228+/1053 起 OVERNIGHT 被 10375 硬拒）。
+        EARLY = 美东 20:00-21:00：冬令时=北京 09:00-10:00，夏令时=北京 08:00-09:00。
+        此时只有 exchange=EARLY 能拿真盘口；EARLY 交易所关闭后必须切 SMART，写死任一都会哑火。
+        与订单路由的 SMART+includeEarly 是两套机制，勿混。
+        """
+        now = datetime.now()
+        # 夏令时 3-11 月：美东 UTC-4，EARLY(20:00 ET)=北京 08:00；冬令时差 13h=北京 09:00
+        early_hour = 8 if 3 <= now.month <= 11 else 9
+        return "EARLY" if now.hour == early_hour else "SMART"
+
     def _get_next_req_id(self):
         self.req_id_counter += 1
         return self.req_id_counter
@@ -293,8 +306,10 @@ class IBReader(EWrapper, EClient):
             c_prev = Contract()
             c_prev.symbol = sym
             c_prev.secType = "IND" if sym == "VIX" else "STK"
-            # [AI-2026-08-03] 铁律 TOP1：夜盘任何情况禁止 SMART/ISLAND/ARCA。前收盘备用源抓取改走 OVERNIGHT。
-            c_prev.exchange = "CBOE" if sym == "VIX" else "OVERNIGHT"
+            # [AI-2026-12-07 口径更新] API 228+(1053) 起 OVERNIGHT 被 10375 硬拒（历史订阅同样哑火）。
+            # 实测历史快照用 EARLY：拿到最新昨收 344.22(date=12-06) 无错误；SMART/ARCA 报 2188 需额外订阅且返回 12-04 老数据。
+            # 历史请求不受时段开关限制（EARLY 交易所盘后仍能答历史 bar），故固定 EARLY。
+            c_prev.exchange = "CBOE" if sym == "VIX" else "EARLY"
             c_prev.currency = "USD"
             self.req_events[req_id_prev] = threading.Event()
             self.reqHistoricalData(req_id_prev, c_prev, "", "1 D", "1 day", "TRADES", 1, 1, False, [])
@@ -503,7 +518,9 @@ class IBReader(EWrapper, EClient):
                     c = Contract()
                     c.symbol = sym
                     c.secType = "IND" if sym == "VIX" else "STK"
-                    c.exchange = "CBOE" if sym == "VIX" else "OVERNIGHT"
+                    # [AI-2026-12-07 口径更新] 实时订阅按时段切：EARLY 段(北京09-10)用 EARLY，其余用 SMART。
+                    # 实测 OVERNIGHT→10375 硬拒零 tick；EARLY 段 SMART/ARCA→10089 需额外订阅；只有 EARLY 拿真盘口。
+                    c.exchange = "CBOE" if sym == "VIX" else self._pick_mkt_exchange()
                     c.currency = "USD"
                     # snapshot=False 开启持续长连接推送
                     self.reqMktData(req_id, c, "", False, False, [])
@@ -946,21 +963,39 @@ class IBReader(EWrapper, EClient):
             logger.info(f"[IBReader] ✅ 历史成交查询结束 reqId={reqId} (共 {len(self._history_buffer)} 笔)")
 
     def commissionReport(self, commissionReport):
-        """手续费回执：按 execId 关联回填到历史成交 buffer。"""
+        """手续费回执（老版 ibapi）：按 execId 关联回填到历史成交 buffer。"""
+        self._apply_commission_report(
+            getattr(commissionReport, 'execId', None),
+            getattr(commissionReport, 'commission', 0),
+            getattr(commissionReport, 'currency', None),
+        )
+
+    def commissionAndFeesReport(self, commissionAndFeesReport):
+        """[2026-12-07] ibapi 1053.1 的 EWrapper 已改回调名：
+          · 老 commissionReport(report.commission)  → 新 commissionAndFeesReport(report.commissionAndFees)
+          · decoder.py:1190/1206 只调新方法，老方法永远不被触发
+        补这个入口，金额字段归一后走同一套回填逻辑。两条路径互不调用，避免重复归集。"""
+        self._apply_commission_report(
+            getattr(commissionAndFeesReport, 'execId', None),
+            getattr(commissionAndFeesReport, 'commissionAndFees', 0),
+            getattr(commissionAndFeesReport, 'currency', None),
+        )
+
+    def _apply_commission_report(self, eid, comm, currency=None):
+        """佣金回填共用实现（历史成交 buffer + 日志）。金额字段由两个入口归一后传入。"""
         try:
-            eid = getattr(commissionReport, 'execId', None)
-            comm = float(getattr(commissionReport, 'commission', 0) or 0)
+            comm = float(comm or 0)
             if not eid:
                 return
             for rec in getattr(self, '_history_buffer', []):
                 if rec.get('exec_id') == eid:
                     rec['commission'] = comm
-                    rec['currency'] = getattr(commissionReport, 'currency', None)
+                    rec['currency'] = currency
                     break
             else:
                 # 回执晚于 execDetailsEnd 到达：暂存，fetch_executions 收尾时合并
                 self._history_commissions[eid] = comm
-            logger.info(f"[IBReader] 💰 commissionReport: execId={eid} commission={comm} {getattr(commissionReport, 'currency', '')}")
+            logger.info(f"[IBReader] 💰 commissionReport: execId={eid} commission={comm} {currency or ''}")
         except Exception as e:
             logger.warning(f"[IBReader] commissionReport 解析异常: {e}")
 
