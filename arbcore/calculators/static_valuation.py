@@ -8,6 +8,7 @@ from typing import Dict, List, Any, Optional
 # [AI-2026-07-27] 统一估值核心 + 数据引擎（采集与计算分离）
 from .unified_valuation import basket_valuation
 from .valuation_data_engine import assemble_static_components
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -142,8 +143,8 @@ class StaticValuationCalculator:
                 if gap_days > 5:
                     logger.info(f"  ⏭️ [{code}] {row['date']} 距基准日 {base_row['date']} 跨越 {gap_days} 天（长假），跳过静态估值")
                     continue
-            except:
-                pass
+            except BaseException as e:
+                silent_failures.note('arbcore.calculators.static_valuation._calculate_history', e)
             
             # 计算逻辑
             val = self._deduce_valuation(row, base_row, portfolio, primary_sym, fund_config)

@@ -17,6 +17,7 @@ requests.packages.urllib3.disable_warnings()
 import pandas as pd
 from io import StringIO
 from datetime import datetime, timedelta
+from arbcore.utils import silent_failures
 # [AI-2026-07-25] bs4 改为可选 import：Woody 网页爬虫为备用数据源，非核心路径。
 # 缺 bs4 时 BeautifulSoup 调用即抛 RuntimeError，由上层 try/except 降级，避免模块 import 失败拖垮后端启动。
 try:
@@ -236,8 +237,8 @@ class WoodyWebCrawler:
                                             print(f"  [OK] {name}校准值: {calib_value} (日期: {date_value})")
                                             found = True
                                             break
-                                        except ValueError:
-                                            pass
+                                        except ValueError as e:
+                                            silent_failures.note('arbcore.fetchers.woody_web_crawler.get_future_calibration_values', e)
                             if found:
                                 break
                     
@@ -335,8 +336,8 @@ class WoodyWebCrawler:
                             try:
                                 fund_data['calibration'] = float(str(row[calib_c]).replace(',', ''))
                                 break
-                            except (ValueError, TypeError):
-                                pass
+                            except (ValueError, TypeError) as e:
+                                silent_failures.note('arbcore.fetchers.woody_web_crawler.get_woody_backup_data', e)
                         break
 
                 # --- 对冲值 ---
@@ -344,8 +345,8 @@ class WoodyWebCrawler:
                 if hedge_element and hedge_element.next_sibling:
                     try:
                         fund_data['hedge'] = float(hedge_element.next_sibling.text.strip())
-                    except ValueError:
-                        pass
+                    except ValueError as e:
+                        silent_failures.note('arbcore.fetchers.woody_web_crawler.get_woody_backup_data', e)
 
                 # --- ETF 价格：参考数据表（代码/价格/涨幅/日期/时间/名称）---
                 for t in all_tables:
@@ -843,8 +844,8 @@ class WoodyWebCrawler:
                                     lof_calibration_values[code] = float(calibration_value_clean)
                                     print(f"  [OK] {name}校准值: {calibration_value}")
                                     break
-                                except ValueError:
-                                    pass  # 跳过无法转换的值
+                                except ValueError as e:
+                                    silent_failures.note('arbcore.fetchers.woody_web_crawler.get_lof_calibration_values', e)
                     else:
                         print(f"  [ERROR] 未找到校准记录表格")
                 else:
@@ -905,8 +906,8 @@ class WoodyWebCrawler:
                                         'name': name
                                     }
                                     print(f"  [OK] 在岸人民币(USDCNY): {price} (时间: {time})")
-                                except ValueError:
-                                    pass
+                                except ValueError as e:
+                                    silent_failures.note('arbcore.fetchers.woody_web_crawler.get_woody_exchange_rates', e)
                             elif code == 'USCNY':
                                 try:
                                     exchange_rates['USCNY'] = {
@@ -915,8 +916,8 @@ class WoodyWebCrawler:
                                         'name': name
                                     }
                                     print(f"  [OK] 人民币中间价(USCNY): {price} (时间: {time})")
-                                except ValueError:
-                                    pass
+                                except ValueError as e:
+                                    silent_failures.note('arbcore.fetchers.woody_web_crawler.get_woody_exchange_rates', e)
                 
                 if exchange_rates:
                     return exchange_rates

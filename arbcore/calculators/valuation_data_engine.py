@@ -16,6 +16,7 @@
 
 from typing import Optional, List, Dict, Any
 import os
+from arbcore.utils import silent_failures
 
 # 区域后缀：^USO-EU / ^GLD-JP / ^HSI-HK 去掉后缀得到基础代码
 _REGION_SUFFIXES = ('-EU', '-JP', '-HK')
@@ -65,8 +66,8 @@ def load_valuation_routing() -> Dict[str, Any]:
                 'methods': {str(k): dict(v) for k, v in r['methods'].items() if isinstance(v, dict)},
                 'category_fallback': dict(r.get('category_fallback') or {}),
             }
-    except Exception:
-        pass  # yaml 不可读时静默用默认表（默认表与 yaml 内容一致）
+    except Exception as e:
+        silent_failures.note('arbcore.calculators.valuation_data_engine.load_valuation_routing', e)
     _routing_cache = routing
     return routing
 
@@ -98,8 +99,8 @@ def _clean_float(value, fallback=None):
         f = float(value)
         if f == f:  # NaN != NaN
             return f
-    except (TypeError, ValueError):
-        pass
+    except (TypeError, ValueError) as e:
+        silent_failures.note('arbcore.calculators.valuation_data_engine._clean_float', e)
     return fallback
 
 

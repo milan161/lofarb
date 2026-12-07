@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from core.container import get_container
 from core.arm_proxy import is_arm as _is_arm
 from services.system_status_service import system_status
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger("ArbTest")
 router = APIRouter()
@@ -210,8 +211,8 @@ async def get_status():
                     with open(cand) as fh:
                         last_push = fh.read().strip()
                     break
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('api.dashboard.get_status', e)
         return {
             "status": "ok",
             "mode": "get_container().dashboard_mode" if get_container().dashboard_mode else "full",

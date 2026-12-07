@@ -27,6 +27,7 @@ import time
 import threading
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Any
+from arbcore.utils import silent_failures
 
 # [AI-2026-08-21] 新浪请求节流：15秒间隔防封IP
 try:
@@ -412,8 +413,8 @@ class BondETFValuation:
                         'prev_close': q['prev_close'],
                         'pct_change': round(pct, 3),
                     }
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('services.bond_etf_valuation._get_treasury_index_data', e)
 
         if result:
             with self._cache_lock:

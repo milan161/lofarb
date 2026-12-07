@@ -16,6 +16,7 @@ import requests
 import sqlite3
 from datetime import datetime, timedelta
 from typing import List, Optional
+from arbcore.utils import silent_failures
 
 # [AI-2026-08-21] 新浪请求节流：15秒间隔防封IP
 try:
@@ -211,8 +212,8 @@ def _fetch_sina_a_share(symbol: str, market: str, days: int = 30) -> list:
             if day and close:
                 try:
                     result.append((day, float(close)))
-                except ValueError:
-                    pass
+                except ValueError as e:
+                    silent_failures.note('services.index_repair_service._fetch_sina_a_share', e)
         return sorted(result, key=lambda x: x[0])
     except Exception as e:
         logger.warning(f"[Sina] 获取 {market}{symbol} 失败: {e}")
@@ -248,8 +249,8 @@ def _fetch_qq_hk_index(symbol: str, days: int = 30) -> list:
                 close = item[4]
                 try:
                     result.append((date_str, float(close)))
-                except (ValueError, IndexError):
-                    pass
+                except (ValueError, IndexError) as e:
+                    silent_failures.note('services.index_repair_service._fetch_qq_hk_index', e)
         return sorted(result, key=lambda x: x[0])
     except Exception as e:
         logger.warning(f"[QQ] 获取 hk{symbol} 失败({e})，试东财兜底")
@@ -295,8 +296,8 @@ def _fetch_qq_a_share(symbol: str, market: str, days: int = 30) -> list:
                 close = item[4]
                 try:
                     result.append((date_str, float(close)))
-                except (ValueError, IndexError):
-                    pass
+                except (ValueError, IndexError) as e:
+                    silent_failures.note('services.index_repair_service._fetch_qq_a_share', e)
         return sorted(result, key=lambda x: x[0])
     except Exception as e:
         logger.warning(f"[QQ] 获取 {market}{symbol} 失败({e})，试新浪兜底")
@@ -356,8 +357,8 @@ def _fetch_sina_global_index(symbol: str, days: int = 30) -> list:
                         if date_str and close:
                             try:
                                 result.append((date_str, float(close)))
-                            except (ValueError, TypeError):
-                                pass
+                            except (ValueError, TypeError) as e:
+                                silent_failures.note('services.index_repair_service._fetch_sina_global_index', e)
                     if result:
                         logger.info(f"[SINA-GLOBAL] {symbol} 通过 US_MinKService({alt_sym}) 获取到 {len(result)} 条历史数据")
                         return sorted(result, key=lambda x: x[0])

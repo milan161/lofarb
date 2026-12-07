@@ -5,6 +5,7 @@ import logging
 import json
 from typing import List, Dict, Optional, Any
 from .base import BaseRealtimeFetcher
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -136,8 +137,8 @@ class GalaxyQmtFetcher(BaseRealtimeFetcher):
         if msg == "OK":
             try:
                 self._ack_queue.put_nowait(True)
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('arbcore.fetchers.realtime.galaxy._process_message', e)
             return
         if msg.startswith("TICK,"):
             parts = msg.split(',')
@@ -258,8 +259,8 @@ class GalaxyQmtFetcher(BaseRealtimeFetcher):
         if self.sock:
             try:
                 self.sock.close()
-            except:
-                pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.realtime.galaxy.disconnect', e)
             self.sock = None
         self.is_connected = False
         logger.info("🔌 银河QMT Socket 已断开")

@@ -21,6 +21,7 @@ import requests
 import socket
 from requests.adapters import HTTPAdapter
 from arbcore.utils.sina_throttle import throttle_sina_request as _throttle_sina_request_mds
+from arbcore.utils import silent_failures
 
 class _ForceIPv4Adapter(HTTPAdapter):
     def send(self, request, **kwargs):
@@ -885,16 +886,16 @@ class MarketDataService:
                     _p = _si_raw.split(',')
                     if len(_p) >= 13 and float(_p[0]) > 0:
                         si_usd_oz = float(_p[0])   # ar[0] = 最新价（美元/盎司）
-                except (ValueError, IndexError):
-                    pass
+                except (ValueError, IndexError) as e:
+                    silent_failures.note('services.market_data_service.get_si_based_valuation', e)
             _cnh_raw = _quotes.get('fx_susdcnh', '')
             if _cnh_raw:
                 try:
                     _p = _cnh_raw.split(',')
                     if len(_p) >= 18 and float(_p[1]) > 0:
                         cnh_rate = float(_p[1])    # ar[1] = 实时离岸价
-                except (ValueError, IndexError):
-                    pass
+                except (ValueError, IndexError) as e:
+                    silent_failures.note('services.market_data_service.get_si_based_valuation', e)
 
             # 回退：合并缓存未命中（罕见：批量请求窗口内该 symbol 无行情）→ 原直连函数
             if si_usd_oz <= 0:

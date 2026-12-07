@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from arbcore.utils.market_calendar import is_a_share_session  # [AI-2026-08-16] 交易时段门禁
+from arbcore.utils import silent_failures
 
 
 logger = logging.getLogger(__name__)
@@ -113,8 +114,8 @@ class DashboardSnapshotService:
         for task in self._tasks:
             try:
                 await task
-            except asyncio.CancelledError:
-                pass
+            except asyncio.CancelledError as e:
+                silent_failures.note('services.dashboard_snapshot_service.stop', e)
         self._tasks.clear()
         logger.info("Dashboard snapshot service stopped")
 

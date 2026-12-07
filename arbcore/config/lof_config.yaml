@@ -148,80 +148,6 @@ funds:
     source_priority:
     - IB
     - FUTU
-- code: '161129'
-  name: 易方达原油
-  category: 黄金原油
-  holdings:
-    equity_ratio: 82.15
-    cash_ratio: 17.85
-  holdings_portfolio:
-  - symbol: CRUD.L
-    weight: 18.52
-    currency: USD
-    exchange: LSE
-    name: WisdomTree WTI Crude Oil
-  - symbol: BRNB.L
-    weight: 18.35
-    currency: USD
-    exchange: LSE
-    name: WisdomTree Brent Crude Oil
-  - symbol: DBO
-    weight: 17.57
-    currency: JPY
-    exchange: TSEJ
-    name: Investco DB OIL fund
-  - symbol: 1671.T
-    weight: 16.51
-    currency: JPY
-    exchange: TSEJ
-    name: Simplex WTI ETF
-  - symbol: 1699.T
-    weight: 16.11
-    currency: USD
-    exchange: LSE
-    name: NEXT FUNDS NOMURA Crude OilL
-  - symbol: 03175.HK
-    weight: 5.72
-    currency: USD
-    exchange: LSE
-    name: samsung SP GSCI crude OIL  future
-  future_hedging:
-  - symbol: MCL
-    delivery_month: '2604'
-    weight: 100.0
-    currency: USD
-    exchange: SMART
-    name: 微原油期货
-  valuation_portfolio:
-  - symbol: ^USO-EU
-    weight: 55.14
-    anchor: EU
-  - symbol: USO
-    weight: 39.84
-    anchor: US
-  - symbol: ^USO-HK
-    weight: 5.02
-    anchor: HK
-  trade_etf: USO
-  trade_future: MCL
-  position: 82.15
-  sub_category: 原油
-  woody_supported: true
-  data_source: woody
-  related_index: USO
-  valuation_method: basket
-  static_valuation:
-    basis: basket_price
-    symbol: ^USO-EU
-    source_priority:
-    - woody
-    - IB
-  dynamic_valuation:
-    basis: basket_price
-    symbol: ^USO-EU
-    source_priority:
-    - IB
-    - FUTU
 - code: '160216'
   name: 国泰大宗商品
   category: 黄金原油
@@ -1630,19 +1556,19 @@ funds:
   - symbol: SNDK
     weight: 13.48
     anchor: US
-  - symbol: '01888'
+  - symbol: 01888
     weight: 13.3
     anchor: US
-  - symbol: '00992'
+  - symbol: 00992
     weight: 11.96
     anchor: US
-  - symbol: '00148'
+  - symbol: 00148
     weight: 11.41
     anchor: US
-  - symbol: '03690'
+  - symbol: 03690
     weight: 9.25
     anchor: US
-  - symbol: '09988'
+  - symbol: 09988
     weight: 8.79
     anchor: US
   - symbol: NVDA
@@ -1817,10 +1743,6 @@ funds:
     - guojin
     - tencent
     - sina
-# [AI-2026-10-10] 补 159985 豆粕ETF华夏（铁律15：DB已有，YAML同步）：
-# DB unified_fund_list: category=商品/related_index空/pos_ratio 0.95/target_type=ETF；
-# 驱动=大商所豆粕期货M（新浪 nf_M0，fund_service.py:2019 硬编码分支）；
-# 与 161226 AG0 对称镜像（futures 模板），无篮子权重/fund_daily_factors。
 - code: '159985'
   name: 豆粕ETF华夏
   category: 商品
@@ -2132,6 +2054,7 @@ funds:
     source_priority:
     - IB
     - FUTU
+- {}
 last_update_date: '2026-04-07'
 future_gold_calibration: .nan
 future_oil_calibration: .nan
@@ -2229,13 +2152,13 @@ symbol_sources:
   '510900': TDX
   '159915': TDX
   '00700': FUTU
-  '09988': FUTU
-  '01810': FUTU
-  '09618': FUTU
-  '00941': FUTU
-  '01398': FUTU
-  '02318': FUTU
-  '00883': FUTU
+  09988: FUTU
+  01810: FUTU
+  09618: FUTU
+  00941: FUTU
+  01398: FUTU
+  02318: FUTU
+  00883: FUTU
   TSM: FUTU
   NVDA: FUTU
   SNDK: FUTU
@@ -2304,7 +2227,7 @@ symbol_sources:
   .SZSC: SINA
   .CSI300: SINA
   .SH000300: SINA
-  '000905': TENCENT
+  000905: TENCENT
   '000300': TENCENT
   '000001': TENCENT
   '399001': TENCENT
@@ -2329,13 +2252,13 @@ symbol_sources:
   ^INDA-HK: WOODY
   ^INDA-JP: WOODY
   AUUSI.SW: TDX
-  '03690': FUTU
+  03690: FUTU
   '399417': TDX
-  '000979': TDX
-  '01888': FUTU
+  000979: TDX
+  01888: FUTU
   1699.T: TDX
   930720.CSI: TDX
-  '000961': TDX
+  000961: TDX
   '399807': TDX
   '399707': TDX
   1671.T: TDX
@@ -2347,18 +2270,18 @@ symbol_sources:
   GC: FUTU
   CES300: TDX
   AAAU: FUTU
-  '000903': TDX
-  '000922': TDX
+  000903: TDX
+  000922: TDX
   '399989': TDX
   H30094.CSI: TDX
   '399986': TDX
-  '000869': TDX
+  000869: TDX
   HKHSCI: FUTU
   GLDM: FUTU
   950090.CSI: TDX
   HKTOP: FUTU
   '930997': TDX
-  '00148': FUTU
+  00148: FUTU
   AMD: FUTU
   BRNT.L: TDX
   VNQ: FUTU
@@ -2366,7 +2289,7 @@ symbol_sources:
   '399975': TDX
   RSPH: FUTU
   NKY: SINA
-  '000852': TDX
+  000852: TDX
   03175.HK: FUTU
   '03175': FUTU
   930875.CSI: TDX
@@ -2376,7 +2299,7 @@ symbol_sources:
   VGT: IB
   '399363': TDX
   '399987': TDX
-  '00992': FUTU
+  00992: FUTU
   '399809': TDX
   DAX: SINA
   CAC: SINA
@@ -2501,8 +2424,6 @@ symbol_sources:
   PSI: FUTU
   SOXQ: FUTU
   2644.T: FUTU
-  # [AI-2026-10-12] 补齐 DB unified_fund_list 有而 YAML 缺失的 14 只 QDII欧美 ETF（东哥拍板同步）
-  # 全部为 A 股上市跨境 ETF，走 TDX（RealtimeMarketManager 回退链 tdx→guojin→galaxy→sina→tencent）
   '159501': TDX
   '159513': TDX
   '159612': TDX
@@ -2530,29 +2451,10 @@ ib_core_symbols:
 - XLE
 - XLY
 - KWEB
-# [AI-2026-11-29 东哥定] A股实时行情优先级：腾讯 → 新浪 → 通达信（国金退出实时链）。
-# 本机 8000 必开腾讯池（3s 稳定），新浪为纯 API 备用，通达信留作最后兜底（云端自动挂载）。
-# 与 data_source_config 种子（db_manager.py）及 RealtimeMarketManager fallback 三处必须一致。
 realtime_source_priority:
 - tencent
 - sina
 - tdx
-# =============================================================================
-# [AI-2026-11-24] 本段自 2026-11-24 起作废，仅作考古。代码已无调用方（全仓 grep 确认），
-#    保留原文是为了留下一份「错在哪」的反面教材，请勿再读、勿再手改。
-#
-#   穿透唯一真源 = DB 表 etf_contract_exposure：
-#     · 腿（contract_month / variety / inner_ratio）由换月程序维护（ARM arb-roll.timer）
-#     · futures_ratio 由官网持仓权重每日自动同步（fetch_etf_holdings.py --sync-weights，ARM 09:25）
-#     · 只认 in_book = 1 的腿；in_book = 0 是已弃用/换掉的旧腿，不参与穿透
-#
-#   🔴 下面 USO 的 `期货占比: 0.4386` 就是那个错值：它是「期货名义金额 ÷ 总资产」，
-#      错误在于把同样一笔合同金额又当成资产加进了分母，敞口被自己稀释掉一半。
-#      真实口径：futures_ratio = (期货 + 互换) 名义金额 ÷ 净资产 = 1.05（USO 官网 11-24 实测 104.60%）。
-#      `名义敞口倍数: 1.05` 这个字段当年写对了，但它躺在死配置里没人读。
-#
-#   口径与公式 → docs/013_2_b §8；穿透页「当期读 DB、历史期只到 ETF 层」的决策见同节。
-# =============================================================================
 penetration_rules:
   USO:
     类型: ETF (USCF)

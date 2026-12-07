@@ -5,6 +5,7 @@ import threading
 import time as _time
 from datetime import datetime
 import pandas as pd
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -377,7 +378,8 @@ class IntradaySamplerService:
         if self._task:
             self._task.cancel()
             try: await self._task
-            except asyncio.CancelledError: pass
+            except asyncio.CancelledError as e:
+                silent_failures.note('services.intraday.sampler_service.stop', e)
         logger.info("⏹️ 分时采样服务已停止")
 
     def is_market_open(self):

@@ -2,6 +2,7 @@ import logging
 import os
 from typing import Dict, Set
 import yaml
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger('services.fund_service')
 
@@ -113,8 +114,8 @@ def _ensure_trade_columns(db):
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('services.fund.yaml_registry._ensure_trade_columns', e)
 
 
 # ============================================================================

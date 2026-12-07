@@ -8,6 +8,7 @@ from .galaxy import GalaxyQmtFetcher
 from .sina import SinaRealtimeFetcher
 from .tdx import TdxRealtimeFetcher
 from .tencent import TencentRealtimeFetcher
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,8 @@ class RealtimeMarketManager:
                     if 'system_status_service' in name and hasattr(mod, 'system_status'):
                         self.system_status = mod.system_status
                         break
-            except: pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.realtime.manager.start', e)
 
         # 从数据库加载完整配置
         full_config = []
@@ -131,7 +133,8 @@ class RealtimeMarketManager:
             config_dict = {}
             try:
                 config_dict = json.loads(item.get('config_json', '{}'))
-            except: pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.realtime.manager.start', e)
 
             if source_name_key in self.fetcher_classes:
                 try:

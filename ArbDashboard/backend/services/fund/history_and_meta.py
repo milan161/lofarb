@@ -49,6 +49,7 @@ from services.fund.index_repo import (
     _classify_index_symbol, _build_index_daily_backup, prefetch_index_changes,
     _fetch_realtime_indices,
 )
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger('services.fund_service')
 
@@ -99,8 +100,8 @@ class HistoryAndMetaMixin:
                         is_jp_fund = True
                     if fund_code in EUR_FUND_CODES:
                         is_eur_fund = True
-            except:
-                pass
+            except BaseException as e:
+                silent_failures.note('services.fund.history_and_meta.get_fund_history', e)
 
             if is_hkd_fund and 'hkd_cny_mid' in df.columns:
                 df['usd_cny_mid'] = df['hkd_cny_mid']
@@ -122,8 +123,8 @@ class HistoryAndMetaMixin:
                 yf = next((f for f in (yaml_cfg.get('funds') or []) if str(f.get('code')) == str(fund_code)), None)
                 if yf:
                     vp_list = yf.get('valuation_portfolio') or yf.get('hedging_portfolio') or []
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('services.fund.history_and_meta.get_fund_history', e)
             if is_eur_fund:
                 fx_ccy = 'EUR'
             elif is_jp_fund:
@@ -370,8 +371,8 @@ class HistoryAndMetaMixin:
                                 real_index_map[d_curr] = {'close': idx_prices[d_curr], 'pct': round(chg, 4)}
                         if len(idx_dates) > 0:
                             real_index_map[idx_dates[-1]] = {'close': idx_prices[idx_dates[-1]], 'pct': None}
-                except:
-                    pass
+                except BaseException as e:
+                    silent_failures.note('services.fund.history_and_meta.get_fund_history', e)
 
             # [AI-2026-07-20] 从 usa_etf_daily_prices.netvalue 获取ETF真实NAV（XOP/GLD等）
             # real_index_map 为空说明 index_history 无该 ETF 数据，从 usa_etf_daily_prices 补充
@@ -543,7 +544,8 @@ class HistoryAndMetaMixin:
                             res["jpy_change"] = ((curr_val - prev_val) / prev_val) * 100
             count_df = pd.read_sql_query("SELECT count(*) as count FROM unified_fund_list", conn)
             res["stats"]["fund_count"] = int(count_df.iloc[0]['count']) if not count_df.empty else 0
-        except: pass
+        except BaseException as e:
+            silent_failures.note('services.fund.history_and_meta.get_market_overview', e)
         finally: conn.close()
         return res
 
@@ -663,8 +665,8 @@ class HistoryAndMetaMixin:
                     yaml_portfolio = _YAML_VALUATION_PORTFOLIO.get(code) or (self.config_service.get_fund_config(code).get('valuation_portfolio', None) if self.config_service else None)
                     if yaml_portfolio:
                         fund_cfg["valuation_portfolio"] = yaml_portfolio
-                except Exception:
-                    pass
+                except Exception as e:
+                    silent_failures.note('services.fund.history_and_meta.get_valuation_meta', e)
 
             # 获取底层的 calculator 基准数据
             calculator = self._get_calculator()
@@ -953,8 +955,8 @@ class HistoryAndMetaMixin:
                     ).fetchone()
                     if nk_settle_row:
                         formatted_base_data['nk_settle_price'] = float(nk_settle_row[0])
-                except Exception:
-                    pass
+                except Exception as e:
+                    silent_failures.note('services.fund.history_and_meta.get_valuation_meta', e)
 
             # [债券ETF] —— [AI-2026-10-11] 已随 bond_etf_valuation 一并移除（迁 ETFarb）。
             #   ⚠️ 本行必须保留：下方 result 字典用 `**bond_extra` 展开它。

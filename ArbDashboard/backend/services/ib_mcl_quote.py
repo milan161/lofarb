@@ -41,6 +41,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -246,8 +247,8 @@ class MCLQuoteService:
         if not c.ready.wait(timeout=CONNECT_WAIT_SEC):
             try:
                 c.disconnect()
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('services.ib_mcl_quote._connect', e)
             self._reconnect_interval = min(self._reconnect_interval * 2, self._MAX_RECONNECT)
             logger.debug("[mcl-quote] 连接握手超时")  # 降噪：IB 没开是常态，不再每次刷 warning
             return

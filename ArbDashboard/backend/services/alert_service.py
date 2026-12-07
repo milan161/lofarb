@@ -27,6 +27,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
+from arbcore.utils import silent_failures
 
 log = logging.getLogger("alert")
 
@@ -91,8 +92,8 @@ _pending_lock = None
 try:
     import threading as _threading
     _pending_lock = _threading.Lock()
-except Exception:
-    pass
+except Exception as e:
+    silent_failures.note('services.alert_service.<module>', e)
 
 
 def _load_secrets_module():
@@ -274,8 +275,8 @@ def send_alert(msg: str, level: str = "warn", key: str = None) -> bool:
         try:
             if _PENDING_FILE.exists():
                 flush_pending()
-        except Exception:
-            pass
+        except Exception as e:
+            silent_failures.note('services.alert_service.send_alert', e)
         return True
 
     _broken_until = time.time() + 300

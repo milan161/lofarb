@@ -25,6 +25,7 @@ import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -504,8 +505,9 @@ class IBFlexStore:
             # 增量加列（兼容已存在的旧库：CREATE TABLE IF NOT EXISTS 不会改已有表）
             try:
                 conn.execute("ALTER TABLE ib_flex_trades ADD COLUMN open_close_indicator TEXT")
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('services.ib_flex_service.ensure_tables', e)
         finally:
             conn.close()
 

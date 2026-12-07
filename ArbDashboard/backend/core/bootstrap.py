@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
+from arbcore.utils import silent_failures
 
 
 def require_project_venv(entry_file: str) -> None:
@@ -75,12 +76,12 @@ class _TeeStream:
                     self._buf = []
                     self._secondary.write(line)
                     self._secondary.flush()
-        except Exception:
-            pass
+        except Exception as e:
+            silent_failures.note('core.bootstrap.write', e)
         try:
             self._primary.write(data)
-        except (UnicodeEncodeError, OSError):
-            pass
+        except (UnicodeEncodeError, OSError) as e:
+            silent_failures.note('core.bootstrap.write', e)
         return len(data)
 
     def flush(self):
@@ -90,12 +91,12 @@ class _TeeStream:
                     self._secondary.write("".join(self._buf))
                     self._buf = []
                 self._secondary.flush()
-        except Exception:
-            pass
+        except Exception as e:
+            silent_failures.note('core.bootstrap.flush', e)
         try:
             self._primary.flush()
-        except Exception:
-            pass
+        except Exception as e:
+            silent_failures.note('core.bootstrap.flush', e)
 
     def __getattr__(self, item):
         return getattr(self._primary, item)
@@ -188,8 +189,8 @@ def kill_port_owner(port: int, logger: logging.Logger = None) -> None:
                     )
                     log.info(f"✅ [端口防护] 成功终止旧进程 {pid}，端口 {port} 已释放。")
                     time.sleep(1)
-    except subprocess.CalledProcessError:
-        pass
+    except subprocess.CalledProcessError as e:
+        silent_failures.note('core.bootstrap.kill_port_owner', e)
     except Exception as e:
         log.error(f"⚠️ [端口防护] 清理端口 {port} 残留进程失败: {e}")
 
@@ -227,8 +228,8 @@ def popen_script_once(cmd, cwd, script_name: str, logger: logging.Logger = None,
         if on_duplicate is not None:
             try:
                 on_duplicate(script_name)
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('core.bootstrap.popen_script_once', e)
         return False
     subprocess.Popen(cmd, cwd=cwd)
     return True

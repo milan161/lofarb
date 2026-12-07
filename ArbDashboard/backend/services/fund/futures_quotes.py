@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import requests
 from services.fund.http_clients import _sina_session, _throttle_sina_request
 from services.fund.cache_store import _futures_cache, _FUTURES_CACHE_TTL
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger('services.fund_service')
 
@@ -198,8 +199,8 @@ class SSEFuturesReader:
                                             if bid1 > 0 and ask1 > 0 and bid1 <= ask1:
                                                 self.ag0_bid = bid1
                                                 self.ag0_ask = ask1
-                                        except (ValueError, TypeError):
-                                            pass
+                                        except (ValueError, TypeError) as e:
+                                            silent_failures.note('services.fund.futures_quotes._listen_loop', e)
                                     if 'fzjsj' in d and d['fzjsj'] != '-':
                                         self.ag0_settlement = float(d['fzjsj'])
                                     elif 'rzjsj' in d and d['rzjsj'] != '-':
@@ -208,8 +209,8 @@ class SSEFuturesReader:
                                         self.ag0_vwap = d['cje'] / (d['vol'] * 15)
                                     elif 'av' in d and d['av'] != '-':
                                         self.ag0_vwap = float(d['av'])
-                                except Exception:
-                                    pass
+                                except Exception as e:
+                                    silent_failures.note('services.fund.futures_quotes._listen_loop', e)
                 res.close()
             except Exception as e:
                 logger.debug(f"[SSE] 白银长连接断开: {e}，{retry_delay:.0f}s后重连...")
@@ -275,8 +276,8 @@ def _get_ag0_future_quote():
                     quote['vwap'] = sina_vwap
                 if not sse_ok:
                     quote['source'] = '东财SSE+新浪' if sse_has_price else '新浪'
-    except Exception:
-        pass
+    except Exception as e:
+        silent_failures.note('services.fund.futures_quotes._get_ag0_future_quote', e)
     return quote
 
 
@@ -305,8 +306,8 @@ def _get_m0_future_quote():
                     'vwap': _extract_sina_vwap(parts),
                     'source': '新浪',
                 }
-    except Exception:
-        pass
+    except Exception as e:
+        silent_failures.note('services.fund.futures_quotes._get_m0_future_quote', e)
     return quote
 
 
@@ -352,8 +353,8 @@ def _futures_session_open(symbol: str) -> bool:
             return bool(is_shfe_open())
         if symbol == 'M0':
             return bool(is_dce_open())
-    except Exception:
-        pass
+    except Exception as e:
+        silent_failures.note('services.fund.futures_quotes._futures_session_open', e)
     return False
 
 

@@ -23,6 +23,7 @@ import threading
 import logging
 import faulthandler
 from datetime import datetime
+from arbcore.utils import silent_failures
 
 _CHECK_INTERVAL = 2.0     # 心跳投递间隔（秒）
 _STALL_THRESHOLD = 15.0   # 超过该时长无心跳 → 判定事件循环卡死（秒）
@@ -60,8 +61,8 @@ class _LoopWatchdog:
         except Exception as e:  # dump 本身绝不允许抛异常
             try:
                 self._logger.error(f"[loop-watchdog] dump 失败: {e}")
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('services.loop_watchdog._dump_stacks', e)
 
     def _run(self):
         while True:

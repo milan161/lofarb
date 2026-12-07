@@ -8,6 +8,7 @@ from typing import List, Dict, Any, Optional
 from .managers.fund_manager import FundManager
 from .managers.market_manager import MarketManager
 from .managers.system_manager import SystemManager
+from arbcore.utils import silent_failures
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -147,27 +148,43 @@ class DatabaseManager:
             # [AI-2026-07-25] 已删除 system_health 建表（表已废弃，零调用方死代码）
             conn.execute('''CREATE TABLE IF NOT EXISTS exchange_rate (date TEXT PRIMARY KEY, usd_cny_mid REAL, hkd_cny_mid REAL, usd_cnh REAL, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')))''')
             try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN hkd_cny_mid REAL')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN usd_cnh REAL')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             # [AI-2026-07-09] 新增 jpy_cny_mid 列支持日元汇率（QDII日本估值）
             try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN jpy_cny_mid REAL')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             # [AI-2026-10-07] 新增 eur_cny_mid / eur_cny_spot 列支持欧元汇率（QDII欧洲德/法ETF估值）
             try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN eur_cny_mid REAL')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN eur_cny_spot REAL')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             # [AI-2026-11-30] 补 usd/jpy 在岸价列：主库历史手工加过，但 init_db 从未同步 ⇒
             #   开源新库缺列，在岸价直连整条报 "no such column"（对方实测）。幂等 ALTER 自愈新旧库。
             try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN usd_cny_spot REAL')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             try: conn.execute('ALTER TABLE exchange_rate ADD COLUMN jpy_cny_spot REAL')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
 
             conn.execute('''CREATE TABLE IF NOT EXISTS usa_etf_daily_prices (date TEXT NOT NULL, symbol TEXT NOT NULL, price REAL, netvalue REAL, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')), PRIMARY KEY (date, symbol))''')
             try: conn.execute('ALTER TABLE usa_etf_daily_prices ADD COLUMN netvalue REAL')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
 
             # [AI-2026-12-03 东哥拍板·除息治本] 成分 ETF 分红表 —— DB 唯一权威（013_2_a §10.5 路径 B）。
             # OILK 每月首个交易日除息，usa_etf_daily_prices.price 是不复权真实收盘，
@@ -183,7 +200,9 @@ class DatabaseManager:
             conn.execute('''CREATE TABLE IF NOT EXISTS fund_basket_weights (date TEXT NOT NULL, fund_code TEXT NOT NULL, underlying_symbol TEXT NOT NULL, weight REAL, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')), PRIMARY KEY (date, fund_code, underlying_symbol))''')
             conn.execute('''CREATE TABLE IF NOT EXISTS fund_daily_factors (date TEXT NOT NULL, fund_code TEXT NOT NULL, calibration REAL, hedge REAL, position REAL, nav REAL, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')), PRIMARY KEY (date, fund_code))''')
             try: conn.execute('ALTER TABLE fund_daily_factors ADD COLUMN nav REAL')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
 
             conn.execute('''CREATE TABLE IF NOT EXISTS raw_api_data (date TEXT NOT NULL, source TEXT NOT NULL, raw_content TEXT, updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')), PRIMARY KEY (date, source))''')
             conn.execute('''CREATE TABLE IF NOT EXISTS access_sync_status (sync_date TEXT NOT NULL, access_source TEXT NOT NULL, sync_time TIMESTAMP DEFAULT (datetime('now', 'localtime')), PRIMARY KEY (sync_date, access_source))''')
@@ -223,8 +242,9 @@ class DatabaseManager:
             # 兼容旧表：如果 purchase_limit 列不存在则添加
             try:
                 conn.execute("ALTER TABLE fund_purchase_status ADD COLUMN purchase_limit REAL")
-            except:
-                pass
+            except BaseException as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             
             # 数据源配置中心 (VUE 控制台的核心)
             conn.execute('''
@@ -280,12 +300,18 @@ class DatabaseManager:
             # [AI-2026-07-25] 补齐 fund_watchlist：原代码从未建此表，全新环境会 no such table 导致"我的关注"报错。加 IF NOT EXISTS 保护。
             conn.execute('''CREATE TABLE IF NOT EXISTS fund_watchlist (fund_code TEXT PRIMARY KEY, added_at TIMESTAMP DEFAULT (datetime('now','localtime')))''')
             try: conn.execute('ALTER TABLE unified_fund_list ADD COLUMN target_type TEXT DEFAULT \'ETF\'')
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             # [V11.0] 补齐 idx_code / idx_name 列（兼容旧版分享数据库）
             try: conn.execute("ALTER TABLE unified_fund_list ADD COLUMN idx_code TEXT DEFAULT '-'")
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             try: conn.execute("ALTER TABLE unified_fund_list ADD COLUMN idx_name TEXT DEFAULT '-'")
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
             # [AI-2026-10-11 东哥定调] 新增 data_source 列：标记「数据源 / 估值办法」——
             #   'woody' = 采用 woody 估值办法、需从 woody API 取 position/hedge 等因子；
             #   'self'  = 用本项目自己的估值算法、不用 WOODY（东哥 2026-11-11 定义，权威 → 000_3 §7.15.7）；
@@ -295,7 +321,9 @@ class DatabaseManager:
             #   该信息原先只存 lof_config.yaml 的 data_source 字段，step1 抓取范围据此筛选；
             #   DB 权威化后，抓取范围改读本列（YAML 仅退化兜底），与 step5 的 symbol_master 同源手法。
             try: conn.execute("ALTER TABLE unified_fund_list ADD COLUMN data_source TEXT DEFAULT ''")
-            except sqlite3.OperationalError: pass
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
 
             # JSL Index history and realtime tables
             conn.execute('''CREATE TABLE IF NOT EXISTS index_history (symbol TEXT NOT NULL, date TEXT NOT NULL, close REAL, source TEXT, PRIMARY KEY (symbol, date))''')
@@ -339,7 +367,9 @@ class DatabaseManager:
                 'close REAL', 'source TEXT', 'fetched_at TEXT', 'writer TEXT',
             ):
                 try: conn.execute(f'ALTER TABLE unified_fund_history ADD COLUMN {_ufh_col}')
-                except sqlite3.OperationalError: pass
+                except sqlite3.OperationalError as e:
+                    if 'duplicate column' not in str(e).lower():
+                        silent_failures.note('arbcore.database.db_manager.init_db', e)
 
             # [AI-2026-11-30] 采集 symbol 清单（step5/holding 补抓读它，缺表则退化 YAML 并告警）。
             #   结构照主库实际表；空表不影响现有流程，仅消除 "no such table" 告警。

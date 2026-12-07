@@ -40,6 +40,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from . import eu_futures
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -157,8 +158,8 @@ def save_anchor(db_path, symbol, trade_date, price, ref_price=None,
                 "DELETE FROM eu_futures_quotes WHERE kind='anchor' AND trade_date < ?",
                 (cutoff,),
             )
-        except Exception:
-            pass
+        except Exception as e:
+            silent_failures.note('arbcore.fetchers.eu_futures_store.save_anchor', e)
         conn.commit()
         # 采样器冻结成功 ⇒ 解除该 (symbol, date) 的负缓存/去重日志键，下次估值即可正常取锚点
         _NEG.discard((symbol, str(trade_date)))

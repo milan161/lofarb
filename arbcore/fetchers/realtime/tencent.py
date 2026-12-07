@@ -4,6 +4,7 @@ import logging
 import threading
 from typing import List, Dict, Optional, Any
 from .base import BaseRealtimeFetcher
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +120,8 @@ class TencentRealtimeFetcher(BaseRealtimeFetcher):
                         quote["ask_vol"] = ask_vol
                         quote["bid_size"] = bid_vol[0]
                         quote["ask_size"] = ask_vol[0]
-                    except: pass
+                    except BaseException as e:
+                        silent_failures.note('arbcore.fetchers.realtime.tencent._process_response', e)
 
                     clean_code = code[2:] if len(code) > 2 and code[2:].isdigit() else code
                     self.quotes[clean_code] = quote

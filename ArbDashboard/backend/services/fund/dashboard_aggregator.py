@@ -49,6 +49,7 @@ from services.fund.index_repo import (
     _classify_index_symbol, _build_index_daily_backup, prefetch_index_changes,
     _fetch_realtime_indices,
 )
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger('services.fund_service')
 
@@ -328,8 +329,8 @@ class DashboardAggregatorMixin:
                     out['lof_bid1'] = float(_b)
                 if _a and float(_a) > 0:
                     out['lof_ask1'] = float(_a)
-            except (TypeError, ValueError):
-                pass
+            except (TypeError, ValueError) as e:
+                silent_failures.note('services.fund.dashboard_aggregator.get_rt_premium_snapshot', e)
 
         conn = self.db._get_conn()
         try:
@@ -449,8 +450,8 @@ class DashboardAggregatorMixin:
         finally:
             try:
                 conn.close()
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('services.fund.dashboard_aggregator.get_rt_premium_snapshot', e)
 
     def get_unified_dashboard_data(self, watchlist: List[str] = None, category: str = None) -> List[Dict[str, Any]]:
         """
@@ -549,8 +550,8 @@ class DashboardAggregatorMixin:
                 funds_with_basket = set(basket_codes_df['fund_code'].tolist())
                 for _, r in basket_codes_df.iterrows():
                     basket_symbols_by_fund.setdefault(r['fund_code'], set()).add(r['underlying_symbol'])
-            except:
-                pass
+            except BaseException as e:
+                silent_failures.note('services.fund.dashboard_aggregator.get_unified_dashboard_data', e)
             _prof['db_read'] = _t.perf_counter()  # [埋点A] DB读取段结束
 
             # [V9.1] 并发预取所有基金的实时行情（解决序列调用 get_realtime_quote ~5s 卡顿）
@@ -576,8 +577,8 @@ class DashboardAggregatorMixin:
                                 _norm = rt.get('symbol') or c
                                 if _norm != c:
                                     quotes_dict[_norm] = rt
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            silent_failures.note('services.fund.dashboard_aggregator.get_unified_dashboard_data', e)
             _prof['realtime_quotes'] = _t.perf_counter()  # [埋点A] 实时价线程池段结束
 
             result = []
@@ -905,8 +906,8 @@ class DashboardAggregatorMixin:
                                     ag_future_price = float(ag0.get('price', 0))
                                     settlement_price = float(ag0.get('settlement', 0))
                                     vwap = float(ag0.get('vwap', 0))
-                            except:
-                                pass
+                            except BaseException as e:
+                                silent_failures.note('services.fund.dashboard_aggregator.get_unified_dashboard_data', e)
                         
                         # [优先级3] 降级：新浪 nf_AG0 接口补充
                         if ag_future_price <= 0 or settlement_price <= 0:
@@ -924,8 +925,8 @@ class DashboardAggregatorMixin:
                                         # parts[28] 也会随档位漂移为 0；改用稳健扫描提取均价，
                                         # 否则 SSE/程序1 失效时 161226 官方估值/当日VWAP 也空白。
                                         vwap = _extract_sina_vwap(parts)
-                            except:
-                                pass
+                            except BaseException as e:
+                                silent_failures.note('services.fund.dashboard_aggregator.get_unified_dashboard_data', e)
 
                         # [AI-2026-08-31 东哥铁律] 删除原"优先级4：DB最新收盘价兜底实时价"。
                         # 历史收盘价不是实时价，拿它顶实时价=用旧值掩盖缺失（兜底），违反第一原则。
@@ -1030,8 +1031,8 @@ class DashboardAggregatorMixin:
                                             ).fetchone()
                                             if _pr and float(_pr[0]) > 0:
                                                 _denom = float(_pr[0])
-                                        except Exception:
-                                            pass  # 取不到则维持 settlement_price
+                                        except Exception as e:
+                                            silent_failures.note('services.fund.dashboard_aggregator.get_unified_dashboard_data', e)
                                         _rt = nav_home * (_close / _denom)
                                         metrics['rt_val'] = round(_rt, 4)
                                         if metrics.get('lof_ask1'):
@@ -1133,8 +1134,8 @@ class DashboardAggregatorMixin:
                                     m_future_price = float(m0.get('price', 0))
                                     m_settlement   = float(m0.get('settlement', 0))
                                     m_vwap         = float(m0.get('vwap', 0))
-                            except:
-                                pass
+                            except BaseException as e:
+                                silent_failures.note('services.fund.dashboard_aggregator.get_unified_dashboard_data', e)
 
                         # [优先级3] 降级：新浪 nf_M0 接口补充（稳健提取均价，避免 parts[9]/parts[28] 漂移为0）
                         if m_future_price <= 0 or m_settlement <= 0:
@@ -1245,8 +1246,8 @@ class DashboardAggregatorMixin:
                                             ).fetchone()
                                             if _prm and float(_prm[0]) > 0:
                                                 _denom_m = float(_prm[0])
-                                        except Exception:
-                                            pass
+                                        except Exception as e:
+                                            silent_failures.note('services.fund.dashboard_aggregator.get_unified_dashboard_data', e)
                                         _rt_m = nav_home * (_m_close / _denom_m)
                                         metrics['rt_val'] = round(_rt_m, 4)
                                         if metrics.get('lof_ask1'):
@@ -1335,8 +1336,8 @@ class DashboardAggregatorMixin:
                                 yaml_portfolio = _YAML_VALUATION_PORTFOLIO.get(code) or fund.get('valuation_portfolio') or fund.get('hedging_portfolio')
                                 if yaml_portfolio:
                                     fund_cfg["valuation_portfolio"] = yaml_portfolio
-                        except:
-                            pass
+                        except BaseException as e:
+                            silent_failures.note('services.fund.dashboard_aggregator.get_unified_dashboard_data', e)
                         
                         if fund_cfg and trading_day:
                             # 获取最新汇率

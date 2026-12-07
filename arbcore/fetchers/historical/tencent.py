@@ -5,6 +5,7 @@ import json
 from typing import List, Dict, Optional, Any
 from .base import BaseHistoricalFetcher
 from datetime import datetime
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,8 @@ class TencentHistoricalFetcher(BaseHistoricalFetcher):
             try:
                 delta = datetime.now() - datetime.strptime(start_date, '%Y-%m-%d')
                 days_to_fetch = max(100, delta.days + 5)
-            except: pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.historical.tencent.fetch_prices', e)
 
         url = f"https://ifzq.gtimg.cn/appstock/app/fqkline/get?_var=kline_dayqfq&param={tencent_code},day,,,{days_to_fetch},qfq&r=0.1"
         try:

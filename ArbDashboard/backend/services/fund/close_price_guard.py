@@ -49,6 +49,7 @@ from services.fund.index_repo import (
     _classify_index_symbol, _build_index_daily_backup, prefetch_index_changes,
     _fetch_realtime_indices,
 )
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger('services.fund_service')
 
@@ -106,8 +107,8 @@ class ClosePriceGuardMixin:
             finally:
                 try:
                     conn.close()
-                except:
-                    pass
+                except BaseException as e:
+                    silent_failures.note('services.fund.close_price_guard._ensure_today_close_price', e)
             _denied = 0
             try:
                 import json as _json

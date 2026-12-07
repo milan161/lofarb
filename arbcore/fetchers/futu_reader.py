@@ -9,6 +9,7 @@ futu_reader.py - 富途行情读取器模块
 import time
 import threading
 import logging
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -183,8 +184,8 @@ class FutuReader:
                     # 外层已超时，这个连接没被采用，立刻关闭回收，杜绝后台泄漏
                     try:
                         ctx.close()
-                    except:
-                        pass
+                    except BaseException as e:
+                        silent_failures.note('arbcore.fetchers.futu_reader._do_connect', e)
                     return
                 result[0] = ctx
             except Exception as e:
@@ -249,8 +250,8 @@ class FutuReader:
                 import futu
                 futu.SysConfig.set_all_thread_daemon(True)
                 futu.SysConfig.set_client_info('ArbDashboard', 1)
-            except:
-                pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.futu_reader._try_connect_silent', e)
             
             try:
                 # [AI-2026-09-21] 重连前先关闭旧 ctx，否则旧 socket 泄漏 → OpenD 侧 CLOSE-WAIT 堆积
@@ -261,8 +262,8 @@ class FutuReader:
                     try:
                         old_ctx.close()
                         logger.debug("[富途] 重连前已关闭旧 ctx（释放旧连接）")
-                    except:
-                        pass
+                    except BaseException as e:
+                        silent_failures.note('arbcore.fetchers.futu_reader._try_connect_silent', e)
                 self.ctx = FutuReader._connect_with_timeout(self.host, self.port, timeout=5)
                 self._order_book_subscribed = set()  # [AI-2026-08-06] 重建 ctx 必须同步清空 ORDER_BOOK 订阅集合，否则新连接无盘口订阅、_fetch_order_book 跳过订阅直取空盘口→bid/ask 永久为 None
                 logger.info(f"{'='*50}\n[富途] 连接成功 (第 {attempt} 次尝试)\n{'='*50}")
@@ -293,8 +294,8 @@ class FutuReader:
             if self.ctx is not None:
                 try:
                     self.ctx.close()
-                except:
-                    pass
+                except BaseException as e:
+                    silent_failures.note('arbcore.fetchers.futu_reader.reconnect', e)
                 self.ctx = None
             logger.info("[富途] 用户手动触发重连...")
             self.disabled = False
@@ -305,8 +306,8 @@ class FutuReader:
                 import futu
                 futu.SysConfig.set_all_thread_daemon(True)
                 futu.SysConfig.set_client_info('ArbDashboard', 1)
-            except:
-                pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.futu_reader.reconnect', e)
             
             try:
                 self.ctx = FutuReader._connect_with_timeout(self.host, self.port, timeout=5)
@@ -339,8 +340,8 @@ class FutuReader:
         if self.ctx:
             try:
                 self.ctx.close()
-            except:
-                pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.futu_reader.close', e)
             self.ctx = None
         self.connected = False  # [AI-2026-07-15] 与 IB 一致
         logger.info("[富途] 已关闭连接")
@@ -384,8 +385,8 @@ class FutuReader:
                             try:
                                 old_ctx.close()
                                 logger.debug("[富途] 懒重连前已关闭旧 ctx（释放旧连接）")
-                            except:
-                                pass
+                            except BaseException as e:
+                                silent_failures.note('arbcore.fetchers.futu_reader._get_prices_impl', e)
                         self.ctx = FutuReader._connect_with_timeout(self.host, self.port, timeout=5)
                         self._order_book_subscribed = set()  # [AI-2026-08-06] 懒重连建新 ctx 必须同步清空 ORDER_BOOK 订阅集合（同前），否则新连接盘口订阅丢失、bid/ask 永久 None
                         connected = True
@@ -502,8 +503,8 @@ class FutuReader:
             if old is not None:
                 try:
                     old.close()
-                except:
-                    pass
+                except BaseException as e:
+                    silent_failures.note('arbcore.fetchers.futu_reader._get_prices_impl', e)
             return False, f"富途接口异常: {err_msg}", self.prices
     
     def _rebuild_order_book_subscriptions(self):

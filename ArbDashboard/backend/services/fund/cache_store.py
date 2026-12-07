@@ -2,6 +2,7 @@ import logging
 import time
 import pandas as pd
 from typing import Dict, List, Optional
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger('services.fund_service')
 
@@ -84,8 +85,8 @@ def _ensure_daily_snapshot(conn):
             # [AI-2026-10-07] 加载欧元中间价（德/法 QDII 基金用）
             if not fx_df_all.empty and pd.notna(fx_df_all.iloc[0]['eur_cny_mid']) and fx_df_all.iloc[0]['eur_cny_mid'] > 0:
                 _daily_snapshot['eur_cny_mid'] = fx_df_all.iloc[0]['eur_cny_mid']
-        except Exception:
-            pass
+        except Exception as e:
+            silent_failures.note('services.fund.cache_store._ensure_daily_snapshot', e)
         # [AI-2026-07-23] 加载日元在岸价（实时估值用）
         _daily_snapshot['jpy_cny_spot'] = _get_realtime_jpy_spot_fx()
         # 加载实时在岸价（用于 spot rate 基金）

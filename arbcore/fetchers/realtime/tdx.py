@@ -23,6 +23,7 @@ import contextlib
 from typing import List, Dict, Optional, Any
 
 from .base import BaseRealtimeFetcher
+from arbcore.utils import silent_failures
 
 
 @contextlib.contextmanager
@@ -63,8 +64,8 @@ def _suppress_console_output():
             k32.SetStdHandle(STD_OUTPUT_HANDLE, nul_handle)
             k32.SetStdHandle(STD_ERROR_HANDLE, nul_handle)
             _win_handles = (k32, nul_handle, old_hout, old_herr)
-    except Exception:
-        pass
+    except Exception as e:
+        silent_failures.note('arbcore.fetchers.realtime.tdx._suppress_console_output', e)
     try:
         yield
     finally:
@@ -81,8 +82,8 @@ def _suppress_console_output():
                 k32.SetStdHandle(-11, old_hout)
                 k32.SetStdHandle(-12, old_herr)
                 k32.CloseHandle(nul_handle)
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('arbcore.fetchers.realtime.tdx._suppress_console_output', e)
 
 
 def _permanently_silence_tq_console():
@@ -98,8 +99,8 @@ def _permanently_silence_tq_console():
         os.dup2(nul_fd, 1)
         os.dup2(nul_fd, 2)
         os.close(nul_fd)
-    except OSError:
-        pass
+    except OSError as e:
+        silent_failures.note('arbcore.fetchers.realtime.tdx._permanently_silence_tq_console', e)
     try:
         # Windows 标准句柄层
         import ctypes
@@ -108,8 +109,8 @@ def _permanently_silence_tq_console():
         if nul_handle and nul_handle != -1:
             k32.SetStdHandle(-11, nul_handle)
             k32.SetStdHandle(-12, nul_handle)
-    except Exception:
-        pass
+    except Exception as e:
+        silent_failures.note('arbcore.fetchers.realtime.tdx._permanently_silence_tq_console', e)
 
 
 
@@ -267,8 +268,8 @@ class TdxRealtimeFetcher(BaseRealtimeFetcher):
                     tq._data_callback_transfer = _safe_cb
                     type(tq)._data_callback_transfer = _safe_cb
                     tq._cb_patched_by_tdx_fetcher = True
-                except:
-                    pass
+                except BaseException as e:
+                    silent_failures.note('arbcore.fetchers.realtime.tdx.connect', e)
 
 
             self.is_connected = True
@@ -378,7 +379,8 @@ class TdxRealtimeFetcher(BaseRealtimeFetcher):
 
 
 
-            except: pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.realtime.tdx.reconnect', e)
 
 
 
@@ -454,7 +456,8 @@ class TdxRealtimeFetcher(BaseRealtimeFetcher):
 
 
 
-        except: pass
+        except BaseException as e:
+            silent_failures.note('arbcore.fetchers.realtime.tdx.unsubscribe', e)
 
 
 
@@ -526,12 +529,12 @@ class TdxRealtimeFetcher(BaseRealtimeFetcher):
 
 
 
-        except:
+        except BaseException as e:
 
 
 
 
-            pass
+            silent_failures.note('arbcore.fetchers.realtime.tdx._internal_callback', e)
 
 
 
@@ -739,8 +742,8 @@ class TdxRealtimeFetcher(BaseRealtimeFetcher):
                         with self._lock:
                             self.quotes[clean_symbol] = quote
                         return quote
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('arbcore.fetchers.realtime.tdx.get_quote', e)
 
         # 通达信拉取失败时，降级使用缓存（不限时效）
         with self._lock:
@@ -807,8 +810,8 @@ class TdxRealtimeFetcher(BaseRealtimeFetcher):
         if self.tq:
             try:
                 self.tq.close()
-            except:
-                pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.realtime.tdx.disconnect', e)
         self.is_connected = False
         logger.info("🔌 通达信 已断开")
 

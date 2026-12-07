@@ -24,6 +24,7 @@ import json
 import os
 import sys
 import time
+from arbcore.utils import silent_failures
 
 DEFAULT_COOLDOWN = int(os.environ.get("LOFARB_ALERT_COOLDOWN", "21600"))  # 6 小时
 DEDUP_FILE = os.environ.get(
@@ -56,8 +57,8 @@ def _save(store: dict) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(store, f)
         os.replace(tmp, p)
-    except Exception:
-        pass  # 落盘失败不阻断主流程，仅退化为内存去重
+    except Exception as e:
+        silent_failures.note('services.alert_dedup._save', e)
 
 
 def dedup_key(provided_key: str = None, text: str = None) -> str:
@@ -102,8 +103,8 @@ def reset(key: str = None) -> None:
     if key is None:
         try:
             os.remove(store_path())
-        except Exception:
-            pass
+        except Exception as e:
+            silent_failures.note('services.alert_dedup.reset', e)
         _mem.clear()
     else:
         store = _load()

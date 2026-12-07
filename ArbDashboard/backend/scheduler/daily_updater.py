@@ -35,6 +35,7 @@ from arbcore.analysis.common import EUR_FUND_CODES
 # 原 step4 内两处「上一交易日」只跳周末 ⇒ 9-25(中秋) 被当成交易日，预期净值日长期落后、
 # 每次跑都白抓一次东财（当日日志 501018 出现 498 次即此）；收盘价齐全判定同病。
 from arbcore.utils.market_calendar import is_trading_day
+from arbcore.utils import silent_failures
 
 # [AI-2026-10-11 东哥拍板] 告警通道（Telegram）：VPS 硬故障立即报警、不做兜底。
 # 宽松导入：本机/ARM 均可用；导入失败则降级为「只记日志」，绝不影响流水线。
@@ -120,8 +121,8 @@ def _load_no_kline_denylist():
         if os.path.exists(NO_KLINE_DENYLIST_PATH):
             with open(NO_KLINE_DENYLIST_PATH, 'r', encoding='utf-8') as f:
                 return json.load(f)
-    except Exception:
-        pass
+    except Exception as e:
+        silent_failures.note('scheduler.daily_updater._load_no_kline_denylist', e)
     return {}
 
 def _save_no_kline_denylist(d):
@@ -129,8 +130,8 @@ def _save_no_kline_denylist(d):
         os.makedirs(os.path.dirname(NO_KLINE_DENYLIST_PATH), exist_ok=True)
         with open(NO_KLINE_DENYLIST_PATH, 'w', encoding='utf-8') as f:
             json.dump(d, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    except Exception as e:
+        silent_failures.note('scheduler.daily_updater._save_no_kline_denylist', e)
 
 def _is_arm_runtime() -> bool:
     """本进程是否跑在 ARM(H5) 部署机上 —— 与 backend/main.py 的 _is_arm 同口径（按库路径区分）。
@@ -721,8 +722,8 @@ class DailyUpdater(BaseApp):
                             s = '^' + s
                         try:
                             wmap[s] = float(w['weight'])
-                        except (ValueError, TypeError):
-                            pass
+                        except (ValueError, TypeError) as e:
+                            silent_failures.note('scheduler.daily_updater.step1_and_2_fetch_woody_api', e)
                     sh = fd.get('symbol_hedge', {}) or {}
                     # 填权重
                     for etf, info in sh.items():
@@ -735,8 +736,8 @@ class DailyUpdater(BaseApp):
                         if etf not in sh:
                             try:
                                 sh[etf] = {'price': 0.0, 'ratio': float(w)}
-                            except (ValueError, TypeError):
-                                pass
+                            except (ValueError, TypeError) as e:
+                                silent_failures.note('scheduler.daily_updater.step1_and_2_fetch_woody_api', e)
                     fd['symbol_hedge'] = sh
                     merged[fund_key] = fd
 
@@ -3241,8 +3242,8 @@ def prune_daily_logs(keep: int = DAILY_LOG_RETAIN, log_dir: str = None) -> int:
             try:
                 os.remove(os.path.join(log_dir, fn))
                 removed += 1
-            except FileNotFoundError:
-                pass
+            except FileNotFoundError as e:
+                silent_failures.note('scheduler.daily_updater.prune_daily_logs', e)
         return removed
     except Exception:
         return 0
@@ -3266,8 +3267,8 @@ if __name__ == "__main__":
         _n = _flush_pending()
         if _n:
             print(f"[ALERT] 开机补发本地待发告警 {_n} 条")
-    except Exception:
-        pass
+    except Exception as e:
+        silent_failures.note('scheduler.daily_updater.<module>', e)
 
     # 进程互斥锁（跨平台）：用 PID 文件防多实例
     lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "daily_updater.lock")
@@ -3317,5 +3318,5 @@ if __name__ == "__main__":
         if locked:
             try:
                 os.remove(lock_path)
-            except OSError:
-                pass
+            except OSError as e:
+                silent_failures.note('scheduler.daily_updater.<module>', e)

@@ -9,6 +9,7 @@ import pandas as pd
 import logging
 
 from .woody_telegram_client import FetchPalmmicroData
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +88,8 @@ class WoodyAPIService:
         api_data = result['text']
         if isinstance(api_data, str):
             try: api_data = json.loads(api_data)
-            except: pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.woody_api_service.fetch_and_process', e)
                 
         # 3. 校验 API 返回数据质量：必须是 dict 且包含基金代码键
         if not isinstance(api_data, dict) or not api_data:
@@ -171,8 +173,8 @@ class WoodyAPIService:
             for _fc, _cat in _conn.execute("SELECT fund_code, category FROM unified_fund_list").fetchall():
                 _fund_cats[_fc] = _cat
             _conn.close()
-        except Exception:
-            pass
+        except Exception as e:
+            silent_failures.note('arbcore.fetchers.woody_api_service.process', e)
 
         for sym, f_data in api_data.items():
             if not isinstance(f_data, dict): continue
@@ -277,8 +279,8 @@ class WoodyAPIService:
                         db.upsert_exchange_rate(e_date, eur_cny_mid=cny_est)
                     else:
                         db.upsert_exchange_rate(e_date, usd_cny_mid=cny_est)
-                except Exception:
-                    pass
+                except Exception as e:
+                    silent_failures.note('arbcore.fetchers.woody_api_service.process', e)
             
             # [AI-2026-09-22] 修复：symbol_hedge 的 str 形态被静默丢弃 → 17 只基金篮子从未入库
             #   woody 该字段有两种形态：

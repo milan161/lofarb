@@ -6,6 +6,7 @@ import re
 from typing import List, Dict, Optional, Any
 from .base import BaseHistoricalFetcher
 from datetime import datetime, timedelta
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +105,8 @@ class SinaHistoricalFetcher(BaseHistoricalFetcher):
             try:
                 delta = datetime.now() - datetime.strptime(start_date, '%Y-%m-%d')
                 days_to_fetch = max(100, delta.days + 5)
-            except: pass
+            except BaseException as e:
+                silent_failures.note('arbcore.fetchers.historical.sina._fetch_a_share', e)
             
         url = f"http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={market}{symbol}&scale=240&ma=no&datalen={days_to_fetch}"
         try:

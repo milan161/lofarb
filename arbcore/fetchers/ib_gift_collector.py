@@ -25,6 +25,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from arbcore.utils import silent_failures
 
 logger = logging.getLogger(__name__)
 
@@ -306,8 +307,8 @@ def connect_collector():
             logger.debug("[gift-ib] 端口 %s 未连上", port)
             try:
                 c.disconnect()
-            except Exception:
-                pass
+            except Exception as e:
+                silent_failures.note('arbcore.fetchers.ib_gift_collector.connect_collector', e)
             continue
         return c
     return None
@@ -371,8 +372,8 @@ def collect_once(db: str | None = None, wait_sec: float = 5.0,
     finally:
         try:
             app.disconnect()
-        except Exception:
-            pass
+        except Exception as e:
+            silent_failures.note('arbcore.fetchers.ib_gift_collector.collect_once', e)
 
 
 def _daemon_loop(db: str | None, interval_sec: int, stop_event: threading.Event) -> None:
