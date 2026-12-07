@@ -36,7 +36,6 @@ _conn.commit()
 _conn.close()
 
 for _mod_name, _cls_name in (
-    ("services.ledger_service", "LedgerService"),
     ("services.holding_service", "HoldingService"),
 ):
     if _mod_name not in sys.modules:
@@ -58,8 +57,6 @@ EXPECTED_ROUTES = [
     (["GET"], "/api/config/data_sources"),
     (["POST"], "/api/config/data_sources/priority"),
     (["POST"], "/api/config/data_sources/update"),
-    (["POST"], "/api/config/fees/upsert"),
-    (["GET"], "/api/config/fees/{code}"),
     (["GET"], "/api/config/funds"),
     (["GET"], "/api/config/funds/export"),
     (["POST"], "/api/config/funds/import"),
@@ -73,7 +70,6 @@ EXPECTED_ROUTES = [
     (["GET"], "/api/etf-rotation/history/{group_id}"),
     (["GET"], "/api/etf-rotation/list"),
     (["GET"], "/api/etf-rotation/prices"),
-    (["GET"], "/api/exchange-rate"),
     (["GET"], "/api/fund/hedge_multipliers"),
     (["GET"], "/api/fund/oil-price-freshness"),
     (["POST"], "/api/fund/oil-refetch-prices"),
@@ -105,7 +101,6 @@ EXPECTED_ROUTES = [
     (["GET"], "/api/market/historical/nav/{code}"),
     (["GET"], "/api/market/historical/price/{code}"),
     (["GET"], "/api/market/overview"),
-    (["GET"], "/api/market/prev-close/{fund_code}"),
     (["GET"], "/api/market/realtime/{code}"),
     (["GET"], "/api/market/realtime_dual"),
     (["POST"], "/api/oil/sync-report-holdings"),

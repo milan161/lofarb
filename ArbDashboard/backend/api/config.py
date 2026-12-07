@@ -253,24 +253,14 @@ async def update_ib_core_symbols(request: Request):
         return {"status": "error", "message": str(e)}
 
 
-@router.get("/api/config/fees/{code}")
-async def get_fund_fees(code: str):
-    data = get_container().ledger_service.get_fund_fees(code)
-    return {"status": "ok", "data": data}
-
-
-@router.get("/api/exchange-rate")
-async def get_exchange_rate():
-    """返回最新 USD/CNY 中间价（供前端账本等使用）"""
-    rate = get_container().ledger_service._get_usd_rate()
-    return {"status": "ok", "rate": round(rate, 4) if rate is not None else None}
-
-
-@router.post("/api/config/fees/upsert")
-async def upsert_fund_fee(request: Request):
-    data = await request.json()
-    success = get_container().ledger_service.upsert_fund_fee(data)
-    return {"status": "ok" if success else "error"}
+# [2026-12-07 东哥确认后删除] 原此处有 3 个账本端点：
+#   GET  /api/config/fees/{code}     -> ledger_service.get_fund_fees
+#   GET  /api/exchange-rate          -> ledger_service._get_usd_rate
+#   POST /api/config/fees/upsert     -> ledger_service.upsert_fund_fee
+# 依据：账本功能已整体搬到 8001（LOFTrader），这 3 个端点在 8000 侧零调用——
+#   前端 src / dist 均无引用，后端无内部 HTTP 调用；
+#   而 8001 的 trading_router 有同名端点且 8001 前端在用（ledgerApi.ts / Ledger.vue）。
+#   对应的 services/ledger_service.py（1356 行）已一并删除。
 
 
 @router.get("/api/config/data_sources")

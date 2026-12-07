@@ -9,11 +9,8 @@ from core.container import get_container
 logger = logging.getLogger("ArbTest")
 router = APIRouter()
 
-@router.get("/api/market/prev-close/{fund_code}")
-async def get_prev_close(fund_code: str):
-    price = get_container().ledger_service.get_prev_close(fund_code.split('.')[0])
-    return {"status": "ok", "price": price}
-
+# [2026-12-07 删除] 原 GET /api/market/prev-close/{fund_code} -> ledger_service.get_prev_close
+#   账本搬到 8001 后 8000 侧零调用；8001 的 trading_router:1630 有同名端点且其前端在用。
 
 @router.get("/api/market/realtime/{code}")
 def get_realtime_quote(code: str):

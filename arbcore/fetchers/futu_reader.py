@@ -358,7 +358,9 @@ class FutuReader:
         # 故富途不再受 is_quote_window 限制，全时段可取。
         # [AI-2026-10-09] 东哥拍板：is_quote_window 时间门禁整体取消（行情展示走数据驱动：
         # 有真实盘口→显示，无数据→"等待数据"）。IB 路径的门禁已一并移除，
-        # is_quote_window 现仅剩 ledger_service（账本浮动跟盘）一处在用——勿在此处重新加回门禁。
+        # is_quote_window 现仅剩账本浮动跟盘在用（2026-12-07 起在 8001：
+        #   LOFTrader/backend/services/ledger/pnl.py；8000 侧的 ledger_service 已删除）
+        #   ——勿在此处重新加回门禁。
         self.session_closed = False
 
         with self._lock:  # [V10.13] 多线程并发保护

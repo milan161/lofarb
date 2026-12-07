@@ -25,7 +25,6 @@ class AppContainer:
         holding_service: Any,
         dashboard_snapshot_service: Any,
         config_manager_service: Any,
-        ledger_service: Any,
         etf_rotation_service: Any,
         start_time: Optional[float] = None,
     ):
@@ -46,7 +45,6 @@ class AppContainer:
         self.holding_service = holding_service
         self.dashboard_snapshot_service = dashboard_snapshot_service
         self.config_manager_service = config_manager_service
-        self.ledger_service = ledger_service
         self.etf_rotation_service = etf_rotation_service
 
         # 原 main.py 模块级可变状态

@@ -268,8 +268,11 @@ def is_a_share_session(now_dt: datetime = None) -> bool:
 #   富途促销期全时段免费，其门禁在 futu_reader.get_prices / get_dual_quote 中单独放开（不依赖本函数）。
 # [AI-2026-10-09 东哥拍板] 时间门禁整体取消：行情展示走数据驱动（有真实盘口→显示，
 #   无数据→"等待数据"），market_data_service / futu_reader 的 is_quote_window 调用已删除。
-#   本函数保留且行为不变，唯一消费方 = ledger_service.py（账本浮动跟盘）——
-#   属独立关注点（账本跟 A 股盘走），勿因"门禁已取消"误删本函数。
+#   本函数保留且行为不变。唯一消费方现在是 **8001 的账本浮动跟盘**
+#   （LOFTrader/backend/services/ledger/pnl.py）——属独立关注点（账本跟 A 股盘走），
+#   勿因"门禁已取消"误删本函数。
+#   [2026-12-07] 8000 侧原本的消费方 services/ledger_service.py 已删除（账本整体搬到 8001），
+#   故 LOFarb 仓库内已无调用点；删本函数前请先确认 8001 是否还需要。
 def is_quote_window(now_dt: datetime = None) -> bool:
     """判断当前是否处于美股/港股盘口展示时段（北京时间 8:30-16:00，含午休，周一~周五）。"""
     if now_dt is None:

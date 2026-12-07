@@ -76,7 +76,6 @@ from services.market_data_service import MarketDataService
 from services.system_status_service import system_status
 from services.dashboard_snapshot_service import DashboardSnapshotService
 from services.config_manager_service import ConfigManagerService
-from services.ledger_service import LedgerService
 from services.etf_rotation_service import ETFRotationService
 from services.holding_service import HoldingService
 
@@ -103,7 +102,6 @@ dashboard_snapshot_service = DashboardSnapshotService(
     market_data_service=market_data_service,
 )
 config_manager_service = ConfigManagerService(project_root)
-ledger_service = LedgerService(tran_db, master_db_path=root_db_path)
 etf_rotation_service = ETFRotationService(db, market_data_service=market_data_service)
 
 container = AppContainer(
@@ -122,7 +120,6 @@ container = AppContainer(
     holding_service=holding_service,
     dashboard_snapshot_service=dashboard_snapshot_service,
     config_manager_service=config_manager_service,
-    ledger_service=ledger_service,
     etf_rotation_service=etf_rotation_service,
     start_time=START_TIME,
 )
