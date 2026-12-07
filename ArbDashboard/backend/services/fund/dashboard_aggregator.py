@@ -310,6 +310,8 @@ class DashboardAggregatorMixin:
             'lof_price': None, 'lof_bid1': None, 'lof_ask1': None,
             'safe': None, 'peg': None,
             'open_premium': None, 'close_premium': None,
+            # [2026-12-07 东哥拍板] 商品基金专用：参考溢价/官方溢价（主看板同源），供详情页折价曲线画三线。
+            'ref_premium': None, 'off_premium': None,
         }
         if not self.market_data_service:
             return out
@@ -344,8 +346,41 @@ class DashboardAggregatorMixin:
                 return out
             fund = fund_df.iloc[0]
             category = str(fund.get('category') or '')
-            # 期货驱动基金（NK/AG0/M0 官方估值口径）无 ETF 双档，Safe/Peg 留空
-            if category in ('QDII日本', '白银', '商品'):
+
+            # [2026-12-07 东哥拍板] 商品基金（161226 白银 / 159985 豆粕）折价曲线改画
+            #   「参考溢价 / 官方溢价」两条线（主看板同源），不再用 Safe/Peg 砸单口径——
+            #   商品跟踪国内期货(AG0/M0)、无美股 ETF 双档盘口，Safe/Peg 恒为 None。
+            #   按 fund_code 精确匹配，避免误伤其它 category=商品 的基金。
+            #   直接复用 get_unified_dashboard_data(watchlist=[code]) 的结果行，杜绝口径漂移。
+            if code in ('161226', '159985'):
+                try:
+                    _dash_rows = self.get_unified_dashboard_data(watchlist=[code])
+                    if _dash_rows:
+                        _r = _dash_rows[0]
+                        out['lof_price'] = out['lof_price'] or _r.get('realtime_price') or _r.get('price')
+                        out['ref_premium'] = _r.get('rt_premium')       # 参考溢价（LOF卖一/参考估值−1）
+                        out['off_premium'] = _r.get('static_premium')   # 官方溢价（官方收盘/官方估值−1）
+                except Exception as e:
+                    silent_failures.note('services.fund.dashboard_aggregator.get_rt_premium_snapshot.commodity', e)
+                return out
+
+            # [2026-12-07 东哥拍板] QDII日本 5 只：详情页曲线与商品统一走 15s 现算。
+            #   日本期货(NK/TOPIX)流动性好、不区分开/平仓 ⇒ 只画**一条实时溢价**（= 主看板 rt_premium，
+            #   分子 LOF卖一、分母 NK/TOPIX 期货成交价实时估值），装进 ref_premium 数据位（前端日本只读它）。
+            #   复用主看板同源结果，杜绝口径漂移；盘后无实时估值时 rt_premium=None ⇒ 前端自动回退历史曲线。
+            if code in ('513000', '513520', '159866', '513880', '513800'):
+                try:
+                    _dash_rows = self.get_unified_dashboard_data(watchlist=[code])
+                    if _dash_rows:
+                        _r = _dash_rows[0]
+                        out['lof_price'] = out['lof_price'] or _r.get('realtime_price') or _r.get('price')
+                        out['ref_premium'] = _r.get('rt_premium')       # 实时溢价（唯一线，期货成交价口径）
+                except Exception as e:
+                    silent_failures.note('services.fund.dashboard_aggregator.get_rt_premium_snapshot.japan', e)
+                return out
+
+            # 其它期货驱动基金（白银/商品类但未精确匹配）无 ETF 双档，Safe/Peg 留空
+            if category in ('白银', '商品'):
                 return out
 
             # ── 2. 汇率口径（与主看板逐项一致：在岸价基金禁中间价兜底） ──
@@ -452,6 +487,107 @@ class DashboardAggregatorMixin:
                 conn.close()
             except Exception as e:
                 silent_failures.note('services.fund.dashboard_aggregator.get_rt_premium_snapshot', e)
+
+    def get_history_curve(self, code: str) -> Dict[str, Any]:
+        """
+        [2026-12-07 东哥拍板] 商品基金（白银 161226 / 豆粕 159985）历史折价曲线回放。
+        盘后/未开盘时实时曲线无数据，改用 fund_intraday_quotes 最近交易日的分钟快照回放，
+        三条线口径与实时曲线完全一致：LOF价格 + 参考溢价(price/rt_val−1) + 官方溢价(price/off_val−1)。
+        ⚠️ rt_val/off_val 已验证与主看板同源（参考估值=nav×今收/昨结、官方估值=nav×今结/昨结，
+           12-04 实测 1.1541 / 1.2175 精确吻合），直接取用、不重算，杜绝口径漂移。
+        [2026-12-07 晚 东哥拍板] QDII日本 5 只（513000/513520/159866/513880/513800）盘后回退：
+          🔴 优先 ARM 分钟点（12-08 起才采）：fund_intraday_quotes 有分钟行 → mode='japan_minute'，
+             画日内「LOF价 + 实时溢价(price/rt_val−1)」一条溢价线（同商品实时口径）；
+             无分钟行（如 12-07 及以前）→ 回退日线 mode='japan'，unified_fund_history
+             近 30 个有效交易日「LOF收盘价 + 同日溢价(price/nav−1)」。
+        其它基金返回 ok=False（本回放只对商品 + 日本生效，其它分类一律不碰）。
+        """
+        out: Dict[str, Any] = {'ok': False, 'date': None, 'points': [], 'mode': None}
+        _JAPAN = ('513000', '513520', '159866', '513880', '513800')
+        conn = self.db._get_conn()
+        try:
+            # ── QDII日本：优先 ARM 分钟快照，无分钟则回退近30日日线 ──
+            if code in _JAPAN:
+                # (a) 优先：ARM 分钟点（12-08 起采；_sample_japan 落 rt_val>0、etf_bid/ask 盘口）
+                _mrow = conn.execute(
+                    "SELECT MAX(date) FROM fund_intraday_quotes "
+                    "WHERE fund_code=? AND price>0 AND rt_val>0", (code,)).fetchone()
+                _mdate = _mrow[0] if _mrow else None
+                if _mdate:
+                    _mrows = conn.execute(
+                        "SELECT time, price, rt_val FROM fund_intraday_quotes "
+                        "WHERE fund_code=? AND date=? AND price>0 AND rt_val>0 ORDER BY time ASC",
+                        (code, _mdate)).fetchall()
+                    _mpts = []
+                    for r in _mrows:
+                        try:
+                            _mpts.append({
+                                't': str(r[0])[:5],
+                                'price': round(float(r[1]), 4),
+                                'prem': round((float(r[1]) / float(r[2]) - 1) * 100, 3),
+                            })
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            continue
+                    if _mpts:
+                        out.update({'ok': True, 'mode': 'japan_minute', 'date': _mdate, 'points': _mpts})
+                        return out
+                # (b) 回退：近30日日线（同日溢价，盘后复盘）
+                out['mode'] = 'japan'
+                _rows = conn.execute(
+                    "SELECT date, price, nav FROM unified_fund_history "
+                    "WHERE fund_code=? AND price>0 AND nav>0 ORDER BY date DESC LIMIT 30",
+                    (code,)).fetchall()
+                _pts = []
+                for r in reversed(_rows):  # 时间正序，曲线自左向右
+                    _d, _p, _nav = r[0], r[1], r[2]
+                    try:
+                        _pts.append({
+                            't': str(_d)[5:],  # MM-DD
+                            'price': round(float(_p), 4),
+                            'prem': round((float(_p) / float(_nav) - 1) * 100, 3),
+                        })
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        continue
+                out['ok'] = bool(_pts)
+                out['date'] = f"{_pts[0]['t']}~{_pts[-1]['t']}" if _pts else None
+                out['points'] = _pts
+                return out
+
+            # ── 商品：分钟快照分支（原逻辑不动）──
+            if code not in ('161226', '159985'):
+                return out
+            out['mode'] = 'commodity'
+            _row = conn.execute(
+                "SELECT MAX(date) FROM fund_intraday_quotes "
+                "WHERE fund_code=? AND price>0 AND rt_val>0 AND off_val>0", (code,)).fetchone()
+            if not _row or not _row[0]:
+                return out
+            _date = _row[0]
+            _rows = conn.execute(
+                "SELECT time, price, rt_val, off_val FROM fund_intraday_quotes "
+                "WHERE fund_code=? AND date=? AND price>0 AND rt_val>0 AND off_val>0 ORDER BY time ASC",
+                (code, _date)).fetchall()
+            _pts = []
+            for r in _rows:
+                _t, _p, _rt, _off = r[0], r[1], r[2], r[3]
+                try:
+                    _pts.append({
+                        't': str(_t)[:5],
+                        'price': round(float(_p), 4),
+                        'ref': round((float(_p) / float(_rt) - 1) * 100, 3),
+                        'off': round((float(_p) / float(_off) - 1) * 100, 3),
+                    })
+                except (TypeError, ValueError, ZeroDivisionError):
+                    continue
+            out['ok'] = bool(_pts)
+            out['date'] = _date
+            out['points'] = _pts
+            return out
+        finally:
+            try:
+                conn.close()
+            except Exception as e:
+                silent_failures.note('services.fund.dashboard_aggregator.get_history_curve', e)
 
     def get_unified_dashboard_data(self, watchlist: List[str] = None, category: str = None) -> List[Dict[str, Any]]:
         """

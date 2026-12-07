@@ -2102,8 +2102,12 @@ class DailyUpdater(BaseApp):
         # 如果今天的数据已经同步成功过，直接跳过
         if self.db.is_access_synced_today(today_str, source='futures_data'):
             self.logger.info("✅ 今日已同步过期货数据，跳过抓取。")
+            # [AI-2026-12-07 东哥拍板] 早退也要补当日 AG0/M0 官方结算价：
+            #   futures_data 标记只代表"VPS 同步过"，不代表当日行已落（VPS 装的是前一交易日）。
+            #   直采函数自带幂等 + 非今日不写双守卫，重复调用无副作用。
+            self._step8b_direct_cn_futures_settlement()
             return
-            
+
         vps_futures_data = self._try_sync_all_from_vps('futures')
         vps_today_success = False
         
@@ -2160,21 +2164,24 @@ class DailyUpdater(BaseApp):
 
             self.db.mark_access_synced(today_str, source='futures_data')
             self.logger.info("✅ [VPS] 今日期货数据同步完成！")
-            return
 
         # [AI-2026-10-11 东哥铁律] VPS 无今日期货数据 → 报警(超时) + 留空，不再本地兜底。
-        if self.db.is_access_synced_today(today_str, 'futures_vps_sync'):
-            # 今日 VPS 已同步过（本次只是因防刷跳过返回空）→ 属正常，不报警
-            self.logger.info("✅ [VPS] 今日期货数据此前已同步(VPS)，无需处理")
-        else:
-            self._vps_missing_alert('futures')
+        if not vps_today_success:
+            if self.db.is_access_synced_today(today_str, 'futures_vps_sync'):
+                # 今日 VPS 已同步过（本次只是因防刷跳过返回空）→ 属正常，不报警
+                self.logger.info("✅ [VPS] 今日期货数据此前已同步(VPS)，无需处理")
+            else:
+                self._vps_missing_alert('futures')
 
-        # [AI-2026-11-29 东哥拍板 A方案] 盘后直采校验：只补 AG0/M0 当日官方结算价行。
+        # [AI-2026-11-29 东哥拍板 A方案 / 2026-12-07 修真根因] 盘后直采校验：只补 AG0/M0 当日官方结算价行。
         # 根因：VPS futures_cn_<采集日>.json 装的是【前一交易日】结算价，周五当日结算要等
         # 下周一 VPS 才采 → 11-27 当日行缺失，周末看板拿错位旧行算估值(1.0426/1.0087事故)。
+        # 🔴 12-07 实锤：原调用点原本在 `if vps_today_success: ... return` 之后，VPS 一旦按时
+        #   到达（今天 15:10/15:22 两次）step8 就提前 return ⇒ 直采整段被跳过 ⇒ 12-07 行
+        #   永远补不上。现把调用移出该分支，VPS 成功/失败/早退三条路径都会执行直采。
+        #   直采函数自带幂等(当日行有结算价即跳过) + 非今日不写守卫，不覆盖 VPS/人工口径。
         # 新浪日线 getDailyKLine 收盘后当日行即带官方结算价(s字段)，实测 11-27 s=9971/c=10483
-        # 与东财一致。只补 AG0/M0(白银/豆粕估值关键两品种)，不外扩、不碰 VPS 链、不碰其它品种；
-        # 幂等 upsert(当日行已存在且结算价>0 则跳过，避免覆盖 VPS/人工已确认的口径)。
+        # 与东财一致。只补 AG0/M0(白银/豆粕估值关键两品种)，不外扩、不碰 VPS 链、不碰其它品种。
         self._step8b_direct_cn_futures_settlement()
         return
 

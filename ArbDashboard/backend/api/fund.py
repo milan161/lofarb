@@ -50,6 +50,16 @@ async def get_rt_premium_tick(code: str):
         return {"status": "error", "message": str(e)}
 
 
+@router.get("/api/fund/{code}/history_curve")
+async def get_history_curve(code: str):
+    """[2026-12-07 东哥拍板] 商品基金历史折价曲线回放（最近交易日分钟快照，盘后无实时数据时用）。"""
+    try:
+        return {"status": "ok", "data": get_container().fund_service.get_history_curve(code)}
+    except Exception as e:
+        logger.error(f"[history_curve] {code} 回放失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
 @router.post("/api/fund/{code}/reconcile_static_val")
 async def reconcile_static_val(code: str, days: int = 10):
     try:

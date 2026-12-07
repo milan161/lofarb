@@ -21,6 +21,11 @@ export function getRtPremiumTick(code: string) {
   return client.get(`/api/fund/${code}/rt_premium_tick`)
 }
 
+/** [2026-12-07 东哥拍板] 商品基金历史折价曲线回放（最近交易日分钟快照，实时无数据时用） */
+export function getHistoryCurve(code: string) {
+  return client.get(`/api/fund/${code}/history_curve`)
+}
+
 /** [2026-12-06 东哥拍板] 持仓穿透页实时折价曲线单帧快照：砸单口径、分母=HRV（新浪 CL 批量取价） */
 export function getHoldingRtTick(code: string, contract: string = '') {
   return client.get(`/api/fund/${code}/holding_rt_tick${contract ? `?contract=${contract}` : ''}`)

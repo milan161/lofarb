@@ -18,6 +18,18 @@ OIL_CODES = {'160723', '161129', '501018'}
 # 161226←AG0、159985←M0），与商品雷达/三线图同源。无 ETF 篮子，不进 ETF 分支。
 COMMODITY_CODES = {'161226', '159985'}
 
+# [2026-12-07 东哥定] 四只日经225 ETF 走主看板同款「NK 期货 + 日元汇率」备用估值分支：
+# 513880/513000/513520/159866 篮子均 znb_NKY（woody 合成符号，不可直接取价），pos_ratio 各异。
+# 抓一次 hf_NK 喂 4 只（10s TTL 共享），不新增美股 ETF 订阅。
+# 🔴 513800 是 TOPIX（znb_TPX 现货、公式不同），本轮不采。
+JAPAN_NK_CODES = {'513880', '513000', '513520', '159866'}
+
+# NK 期货三档共享取价器（4 只日经 ETF 复用同一次新浪抓取，10s TTL）。
+# 新浪 hf_NK 字段：[0]现价 [3]买价 [12]报价日期(YYYY-MM-DD)；与主看板备用分支同一源。
+_NK_QUOTE_CACHE = {}                       # 'NK' -> (monotonic_ts, (price, bid, ask, quote_date))  [2026-12-07 加 ask 落库]
+_NK_CACHE_LOCK = threading.Lock()
+_NK_TTL_S = 10.0
+
 # [2026-11-30 东哥定] 164824 工银印度：本机 IB(clientId=92 type3) 每 5 分钟把真 GIFT Nifty
 # 延迟快照增量推 ARM gift_nifty_quotes，ARM 这里只读最新快照算 HRV 落分钟线。
 # 🔴 绝不用 INDA ETF 代理；GIFT 快照过期 (>90min) 本轮 0 行，宁缺毋假。
@@ -106,7 +118,10 @@ class IntradaySamplerService:
         # 160723 嘉实原油 / 161129 易方达原油 / 501018 南方原油，用于画实时折溢价曲线。
         # 🔴 11-21 修订：B 方案首次改这里时漏掉 161127（只剩 8 只）⇒ 已补回，必须与
         # arm_sync_service.ARM_SYNC_FUNDS / 前端 ARM_SYNC_FUNDS / arb_radar_router.FUNDS 一致（9 只）。
-        self.target_codes = {'162411', '164701', '161116', '513350', '159518', '161127'} | OIL_CODES | COMMODITY_CODES | INDIA_CODES  # [2026-11-30] +164824 真GIFT HRV分钟线
+        # [2026-12-07 东哥定] 扩 160719 嘉实黄金（篮子 GLD 55.87% + ^GLD-EU 44.13%，与 161116 同源）：
+        # 走 ETF 篮子分支（非 hrv/CL）。折叠后只取 GLD，而 GLD 早被 161116/164701 订阅 ⇒
+        # 不新增任何美股 ETF 订阅、不新增行情连接，只多 1 只 LOF 主代码 + 1 行/分钟落库。
+        self.target_codes = {'162411', '164701', '161116', '160719', '513350', '159518', '161127'} | OIL_CODES | COMMODITY_CODES | INDIA_CODES | JAPAN_NK_CODES  # [2026-12-07] +160719 黄金 +4只日经225ETF
         self.lof_prices = {}   # [2026-08-21] LOF买卖一价缓存
         self.etf_prices = {}   # [2026-08-21] ETF买卖一价缓存
         # [AI-2026-11-27 汇率护栏] 保存最近一次通过校验的美元中间价。
@@ -171,6 +186,101 @@ class IntradaySamplerService:
                 if attempt < 2:
                     _time.sleep(0.3 * (attempt + 1))
         raise ValueError(f"新浪 {code} 三档抓取失败(已重试3次): {last_err}")
+
+    @staticmethod
+    def _fetch_nk_quote():
+        """取一次日经期货 NK（新浪 hf_NK）→ (price, bid, ask, quote_date)，10s TTL 四只共享。
+
+        新浪 hf_ 字段（2026-12-07 实测，与原油 `_fetch_cl_quote` 同款，非旧注释的 [3]=bid）：
+          [0]=现价(last)  [2]=买一(bid)  [3]=卖一(ask)
+          [4]=最高  [5]=最低  [6]=时间  [12]=报价日期 YYYY-MM-DD
+        🔴 落库 bid/ask 与原油完全对齐：etf_bid1=f[2] / etf_ask1=f[3]。
+        🔴 估值价不在本函数改变：主看板 `market_data_service._get_sina_futures_quote` 把
+           f[3] 当 bid 用它算 rt_val（`bid=parts[3]; ask=bid`）。故 `_sample_japan` 的
+           rt_val 仍用 f[3]（=ask 变量），与主看板同源——落库 bid/ask 只供盘口回溯，不参与估值。
+        🔴 不在这里判报价日新旧——交给 _sample_japan 用 `_quote_newer_than_base` 守卫
+           （必须严格晚于基准净值日，否则会把同一天涨跌算两遍）。
+        抓取失败不写缓存、照常抛错 ⇒ 该轮 4 只 0 行（宁缺毋假）。
+        """
+        from arbcore.utils.sina_cache import get_sina_quotes
+        now = _time.monotonic()
+        with _NK_CACHE_LOCK:
+            hit = _NK_QUOTE_CACHE.get('NK')
+            if hit and now - hit[0] < _NK_TTL_S:
+                return hit[1]
+        raw = (get_sina_quotes(['hf_NK']) or {}).get('hf_NK') or ''
+        f = raw.split(',')
+        price = float(f[0]) if len(f) > 0 and f[0] else 0.0
+        bid = float(f[2]) if len(f) > 2 and f[2] else price   # 真实买一 → 落库 etf_bid1
+        ask = float(f[3]) if len(f) > 3 and f[3] else price   # 真实卖一 → 落库 etf_ask1（也是主看板估值用价）
+        qdate = str(f[12])[:10] if len(f) > 12 and f[12] else ''
+        if not (10000 < price < 200000):
+            raise ValueError(f"新浪 hf_NK 报价异常: price={price}, raw={raw[:60]}")
+        val = (price, bid, ask, qdate)
+        with _NK_CACHE_LOCK:
+            _NK_QUOTE_CACHE['NK'] = (now, val)
+        return val
+
+    def _sample_japan(self, code: str, lof_price: float, lof_bid: float, lof_ask: float):
+        """[2026-12-07 东哥定] 四只日经225 ETF 分钟采样，与主看板 NK 备用分支**同源**。
+
+        公式（= 主看板 dashboard_aggregator 备用分支 L1583-1607 的 basket_valuation 单组件）：
+            rt_val = basket_valuation(nav_base, pos,
+                       [{'symbol':'NKY','current_price':nk_bid,'base_price':nk_base,'weight':1.0}],
+                       fx_base, jpy_cny_spot, hedge=None)
+            premium = lof_price / rt_val - 1
+         基准：T-1 净值 + 基准日日元价(jpy_cny_spot 优先, mid 兜底)；NK 基准 = futures_daily.NK 最新结算。
+         报价日守卫：hf_NK 报价日须严格晚于基准净值日，否则不出值（防同一天涨跌算两遍）。
+        🔴 不含 znb_NKY 篮子取价（合成符号无行情源）——这是与主看板主分支的唯一差异，
+           主分支因 znb_NKY KeyError 本就拿不到价、必然落到这个备用分支。
+        返回七元组，与 _sample_commodity 对齐共用下方 INSERT；off_val 恒 None（日本无官方估值列）。
+        🔴 [2026-12-07 东哥定] etf_bid1/etf_ask1 落 NK 真实买一/卖一 f[2]/f[3]（与原油完全对齐、
+           盘口可回溯）；但 rt_val 仍用 f[3]（主看板估值用价），落库盘口不参与估值、口径零漂移。
+        """
+        from arbcore.calculators.unified_valuation import basket_valuation
+        from services.fund.futures_quotes import _quote_newer_than_base
+        try:
+            nk_price, nk_bid, nk_ask, nk_date = self._fetch_nk_quote()
+        except Exception as e:
+            logger.warning(f"[日经采样/{code}] NK 取价失败: {e}")
+            return None
+        conn = self.db._get_conn()
+        try:
+            t1 = conn.execute(
+                "SELECT h.date, h.nav, COALESCE(r.jpy_cny_spot, r.jpy_cny_mid) AS fx_base "
+                "FROM unified_fund_history h LEFT JOIN exchange_rate r ON h.date = r.date "
+                "WHERE h.fund_code=? AND h.nav>0 AND (r.jpy_cny_spot>0 OR r.jpy_cny_mid>0) "
+                "ORDER BY h.date DESC LIMIT 1", (code,)).fetchone()
+            jpy_spot = conn.execute(
+                "SELECT jpy_cny_spot FROM exchange_rate WHERE jpy_cny_spot>0 ORDER BY date DESC LIMIT 1").fetchone()
+            nk_base = conn.execute(
+                "SELECT settle_price FROM futures_daily WHERE symbol='NK' AND settle_price>0 ORDER BY date DESC LIMIT 1").fetchone()
+            pos_row = conn.execute(
+                "SELECT pos_ratio FROM unified_fund_list WHERE fund_code=?", (code,)).fetchone()
+        finally:
+            conn.close()
+        if not t1 or not jpy_spot or not nk_base or not pos_row:
+            return None
+        if not _quote_newer_than_base(nk_date, t1[0], code, 'NK'):
+            return None
+        try:
+            # 估值用价锁 f[3]（=nk_ask）：与主看板 `_get_sina_futures_quote` 的 bid=parts[3] 完全同源。
+            # 不能用 nk_bid(f[2])，否则相对主看板 rt_val 漂移一档。
+            rt_val = basket_valuation(
+                float(t1[1]), float(pos_row[0]),
+                [{'symbol': 'NKY', 'current_price': nk_ask, 'base_price': float(nk_base[0]), 'weight': 1.0}],
+                float(t1[2]), float(jpy_spot[0]), hedge=None)
+        except (TypeError, ValueError, ZeroDivisionError) as e:
+            logger.warning(f"[日经采样/{code}] 估值计算失败: {e}")
+            return None
+        if not rt_val or rt_val <= 0:
+            return None
+        premium = (lof_price / rt_val - 1) * 100 if lof_price > 0 else None
+        open_prem = (lof_ask / rt_val - 1) * 100 if lof_ask > 0 else None
+        close_prem = (lof_bid / rt_val - 1) * 100 if lof_bid > 0 else None
+        # 落库盘口 = NK 真实买一 f[2] / 卖一 f[3]（与原油 etf_bid1/etf_ask1 同款语义，供回溯）；
+        # 注意这两个值不参与上面 rt_val 计算（估值锁 f[3]），纯落库。off_val 恒 None（日本无官方估值）。
+        return (rt_val, premium, open_prem, close_prem, nk_bid, nk_ask, None)
 
     def _sample_commodity(self, code: str, lof_price: float, lof_bid: float, lof_ask: float):
         """[2026-11-29 东哥定] 商品基金分钟采样（161226 白银/159985 豆粕）。
@@ -508,6 +618,11 @@ class IntradaySamplerService:
                 # 不再读 yaml 的 valuation_portfolio / hedging_portfolio 旧口径。采样取价与计算口径
                 # 由此统一（计算侧 DynamicValuationCalculator 本就用 DB _basket 覆盖 yaml portfolio）。
                 _fcode = str(f.get('code', '')).strip()
+                # [2026-12-07] 日经225 ETF 走专用 NK 期货估值分支，篮子 znb_NKY 是
+                # woody 合成符号（无 symbol_sources 路由），get_realtime_quote 会 KeyError
+                # 拖垮整轮采样 ⇒ 绝不进通用 ETF 取价集合（LOF 主代码价仍在第三步采）。
+                if _fcode in JAPAN_NK_CODES:
+                    continue
                 portfolio = self._load_db_basket(_fcode)
                 
                 for item in portfolio:
@@ -634,6 +749,11 @@ class IntradaySamplerService:
                         if oil is None:
                             continue
                         rt_val, premium, open_premium, close_premium, etf_bid, etf_ask = oil
+                    elif code in JAPAN_NK_CODES:
+                        jp = self._sample_japan(code, price, lof_bid, lof_ask)
+                        if jp is None:
+                            continue
+                        rt_val, premium, open_premium, close_premium, etf_bid, etf_ask, off_val = jp
                     else:
                         # 计算实时估值（传入完整符号格式的current_etfs）
                         res = self.calculator.calculate(fund, current_fx, current_etfs)

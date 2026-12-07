@@ -250,13 +250,18 @@ class HistoryAndMetaMixin:
                 except Exception as e:
                     logger.warning(f"[BondETF] 获取国债期货历史数据失败: {e}")
 
-            # [AI-2026-08-21 → 2026-10-11 泛化] 期货结算价历史，供历史弹窗"结算价"列
-            #   161226 ← AG0（沪银连续，上期所）；159985 ← M0（豆粕连续，大商所，东哥 10-11 补）。
-            #   结算价是期货估值分母，来自 futures_daily（DB 权威，不回填不兜底）。
-            #   按 fund_code 映射符号（不能按 category：白银/豆粕同属「商品」，会互相错挂）。
-            settle_maps = {}   # { 'ag0_settle'|'m0_settle' : {date: {'settle':..,'chg':..}} }
+            # [AI-2026-08-21 → 2026-12-07] 历史弹窗最右列数据源，DB 权威、不回填不兜底。
+            #   161226 ← AG0 结算价；159985 ← M0 结算价（futures_daily）。
+            #   QDII日本 4 只(513000/513520/159866/513880) ← N225 现货指数收盘价（index_history），
+            #     ⚠️ 东哥 12-07 用 woody 截图确认：详情页「NKY价格」= N225 收盘价（静态估值用的价），
+            #        **不是 NK 期货结算价**（差几千点）；NK 期货只用于实时估值。文档 004_3 §八。
+            #     ⚠️ 513800=TOPIX 走 TOPIX 现货，不映射 NKY。
+            #   按 fund_code 精确匹配（白银/豆粕同属「商品」、日本 5 只同属「QDII日本」，按 category 会错挂）。
+            settle_maps = {}   # { 'ag0_settle'|'m0_settle'|'nky_close' : {date: {'settle':..,'chg':..}} }
+            _fut_map = {'161226': ('AG0', 'ag0_settle'), '159985': ('M0', 'm0_settle')}
+            _fut_sym, _settle_key = _fut_map.get(fund_code, ('', ''))
+            _nky_sym = fund_code in ('513000', '513520', '159866', '513880')
             try:
-                _fut_sym = 'AG0' if fund_code == '161226' else ('M0' if fund_code == '159985' else '')
                 if _fut_sym:
                     _frows = conn.execute(
                         "SELECT date, settle_price FROM futures_daily WHERE symbol=? AND settle_price IS NOT NULL AND settle_price>0 ORDER BY date DESC",
@@ -271,9 +276,23 @@ class HistoryAndMetaMixin:
                             _m[_dc] = {'settle': _prices[_dc], 'chg': round((_prices[_dc] / _prices[_dp] - 1) * 100, 4)}
                     if _ds:
                         _m[_ds[-1]] = {'settle': _prices[_ds[-1]], 'chg': None}
-                    settle_maps['ag0_settle' if _fut_sym == 'AG0' else 'm0_settle'] = _m
+                    settle_maps[_settle_key] = _m
+                if _nky_sym:
+                    _nrows = conn.execute(
+                        "SELECT date, close FROM index_history WHERE symbol='N225' AND close IS NOT NULL AND close>0 ORDER BY date DESC"
+                    ).fetchall()
+                    _prices = {r[0]: r[1] for r in _nrows}
+                    _ds = sorted(_prices.keys(), reverse=True)
+                    _m = {}
+                    for i in range(len(_ds) - 1):
+                        _dc, _dp = _ds[i], _ds[i + 1]
+                        if _prices[_dp] and _prices[_dc]:
+                            _m[_dc] = {'settle': _prices[_dc], 'chg': round((_prices[_dc] / _prices[_dp] - 1) * 100, 4)}
+                    if _ds:
+                        _m[_ds[-1]] = {'settle': _prices[_ds[-1]], 'chg': None}
+                    settle_maps['nky_close'] = _m
             except Exception as e:
-                logger.warning(f"[FundHistory] 获取期货结算价失败 {fund_code}: {e}")
+                logger.warning(f"[FundHistory] 获取结算价/NKY收盘价失败 {fund_code}: {e}")
 
             # [AI-2026-07-21] 获取该基金跟踪的ETF历史价格
             # 单主ETF基金（如162411→XOP）显示净值（netvalue），列名"XOP净值"
