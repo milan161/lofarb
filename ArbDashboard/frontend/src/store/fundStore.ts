@@ -56,6 +56,9 @@ export const useFundStore = defineStore('fund', () => {
     compute_ms: 0,
     error: null as string | null
   })
+  // [2026-12-07 东哥拍板] 美股行情真实供价源：'盈透' | '富途' | ''(两源都无价)。
+  // 取代表标的 GLD 的实际 source 字段（IB 优先、无价自动切富途），不改任何判定逻辑。
+  const usQuoteSource = ref<string>('')
   let dashboardInFlight = false
   let dashboardController: AbortController | null = null
   let dashboardRequestSeq = 0
@@ -255,6 +258,23 @@ export const useFundStore = defineStore('fund', () => {
     }
   }
 
+  // [2026-12-07 东哥拍板] 探测美股真实供价源：GLD 是六只美股 ETF 的代表，
+  //   /api/market/realtime/GLD 的 data.source 就是当前真正给出盘口的源（IB 优先，无价自动切富途）。
+  //   失败/无价一律置空 → 前端显示「美股行情 暂无」，fail-closed，不猜源。
+  async function fetchUsQuoteSource() {
+    try {
+      const res = await api.getRealtimeQuote('GLD')
+      const raw = String(res?.data?.data?.source || '')
+      if (/富途|futu/i.test(raw)) usQuoteSource.value = '富途'
+      else if (/ib|盈透|interactive/i.test(raw)) usQuoteSource.value = '盈透'
+      else usQuoteSource.value = ''
+    } catch (err: any) {
+      if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
+        usQuoteSource.value = ''
+      }
+    }
+  }
+
   // [AI-2026-07-09] 拉取数据库动态分类，驱动主看板 TAB 生成
   async function fetchCategories() {
     try {
@@ -332,6 +352,7 @@ export const useFundStore = defineStore('fund', () => {
     dashboardTabs, fetchCategories,
     toggleWatchlist, isInWatchlist,
     fetchDashboard, fetchFundHistory, fetchIntraday, fetchBasket,
+    usQuoteSource, fetchUsQuoteSource,
     setTab
   }
 })

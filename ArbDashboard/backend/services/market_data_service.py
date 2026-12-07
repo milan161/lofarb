@@ -102,6 +102,13 @@ class MarketDataService:
         # [V10.1] 富途备用源日志去重：每 symbol 每 300 秒最多记一次 warning
         self._futu_warn_cooldown: Dict[str, float] = {}
 
+        # [2026-12-07 东哥拍板] 富途按需自动重连兜底：IB 拿不到价 + 富途 disabled 时，
+        # 后台自动重连富途一次（不阻塞取价链）。节流 30s，避免每 3s 一轮取价狂重连。
+        # 本地模式仍保留"手动点按钮"语义（启动不主动握手）；这里只在真正需要美股价、
+        # 且 IB 已确认拿不到时按需触发，等价于"代码替东哥点富途按钮"。
+        self._futu_autoreconnect_ts: float = 0.0
+        self.FUTU_AUTORECONNECT_COOLDOWN = 30.0
+
         # [V10.1] 熔断器状态：{source_key: consecutive_failures}
         self._source_failures: Dict[str, int] = {}
         # [V10.1] 熔断器冷却：{source_key: tripped_at_timestamp}
@@ -260,6 +267,49 @@ class MarketDataService:
                 logger.warning(f"[DASHBOARD_MODE] 富途自动连接守护异常: {e}")
                 time.sleep(self.FUTU_AUTOCONNECT_MAX_BACKOFF)
 
+    # ── [2026-12-07 东哥拍板] 富途按需自动重连（本地模式：IB 无价时代码替东哥点"富途"按钮）──
+    def _maybe_autoreconnect_futu(self, symbol: str):
+        """IB 拿不到价、富途又 disabled（没点按钮/掉线）时，后台自动重连富途一次。
+
+        设计约束（务必遵守）：
+          - 后台线程执行，不阻塞取价链（reconnect 同步最长 ~17s）；
+          - 30s 节流：取价每 3s 一轮，不能每轮都触发重连；
+          - 只在富途 disabled 或未连时触发，已连但不推价不重连（避免误伤正常连接）；
+          - 重连成功后主动 _seed_futu_prices() 播种订阅，否则连上但 prices 空、按钮灰；
+          - 保留本地"启动不主动握手"语义：只有真的有美股取价需求且 IB 无价才触发。
+          - OpenD 没起时 reconnect 会失败 → 记 warning（30s 节流不刷屏），不影响其他源。
+        """
+        reader = self.futu_reader
+        if reader is None:
+            return
+        # 已连接则不需要重连（可能只是暂时没推送，交给熔断/懒重连处理）
+        if not getattr(reader, 'disabled', False) and getattr(reader, 'connected', False):
+            return
+        now = time.time()
+        if now - self._futu_autoreconnect_ts < self.FUTU_AUTORECONNECT_COOLDOWN:
+            return
+        self._futu_autoreconnect_ts = now
+
+        def _do():
+            try:
+                self._circuit_reset('富途')
+                ok, msg = reader.reconnect()
+                if ok:
+                    self._seed_futu_prices()
+                    system_status_msg = f"富途自动重连成功({symbol}触发): {msg}"
+                    logger.info(system_status_msg)
+                    try:
+                        from arbcore.services import system_status as _ss
+                        _ss.add_milestone("SUCCESS", system_status_msg)
+                    except Exception:
+                        pass
+                else:
+                    logger.warning(f"富途自动重连失败({symbol}触发): {msg}")
+            except Exception as e:
+                logger.warning(f"富途自动重连异常({symbol}触发): {e}")
+
+        threading.Thread(target=_do, daemon=True, name='futu-demand-reconnect').start()
+
     # ── [AI-2026-08-20] IB Gateway 自动连接守护（本地/云端均启用，与富途守护同源）──
     def _ib_autoconnect_loop(self):
         """常驻守护：客户端(IB Gateway)开着时启动即连、断线自愈。
@@ -304,7 +354,16 @@ class MarketDataService:
     CIRCUIT_HALF_OPEN_SEC = 180
 
     def _circuit_is_tripped(self, source_key: str) -> bool:
-        """检查数据源是否被熔断（超过冷却时长自动半开重试）"""
+        """检查数据源是否被熔断（超过冷却时长自动半开重试）
+
+        [2026-12-07 东哥拍板] 富途不再熔断：它是 IB 无价时唯一的兜底源，
+        连续失败 2 次就禁用会把兜底整段掐断（11:11 触发过一次，紧接着又恢复，
+        禁用↔恢复抖动反而制造取价空窗）。失败已由 _futu_warn_cooldown(300s) 去重，
+        禁用判断（futu_reader.disabled，本地手动连接语义）仍然保留，与熔断无关。
+        IB 熔断不受影响。
+        """
+        if source_key == '富途':
+            return False
         tripped_at = self._source_tripped.get(source_key)
         if tripped_at is None:
             return False
@@ -316,7 +375,9 @@ class MarketDataService:
         return True
 
     def _circuit_record_failure(self, source_key: str):
-        """记录一次失败，达到阈值则熔断"""
+        """记录一次失败，达到阈值则熔断（富途除外，见 12-07 东哥拍板）"""
+        if source_key == '富途':
+            return  # 富途不熔断：兜底源禁用↔恢复抖动会制造取价空窗
         self._source_failures[source_key] = self._source_failures.get(source_key, 0) + 1
         if self._source_failures[source_key] >= self.CIRCUIT_BREAKER_THRESHOLD:
             self._source_tripped[source_key] = time.time()
@@ -521,6 +582,11 @@ class MarketDataService:
             
             # 2. 富途备用源（全时段可用）
             if self.futu_reader:
+                if getattr(self.futu_reader, 'disabled', False) and not self._circuit_is_tripped('富途'):
+                    # [2026-12-07 东哥拍板] IB 拿不到价 + 富途没连（本地模式要手动点）→
+                    # 代码自动后台重连富途（30s 节流），等价于替东哥点"富途"按钮。
+                    # 本次仍返回 None（重连+播种需要几秒），下一轮取价即可拿到富途价。
+                    self._maybe_autoreconnect_futu(symbol)
                 if self._circuit_is_tripped('富途') or getattr(self.futu_reader, 'disabled', False):
                     # [AI-2026-07-15] 熔断或禁用状态直接跳过，避免调 get_prices 返回"禁用"产生刷屏 WARNING
                     logger.debug(f"🔴 富途已熔断/禁用，跳过兜底 {symbol}")

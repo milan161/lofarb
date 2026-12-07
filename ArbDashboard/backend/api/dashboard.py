@@ -226,6 +226,24 @@ async def get_status():
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
+@router.get("/api/system/warnings")
+def get_warnings():
+    """主看板右上角降级提示（东哥 2026-12-07 要求）。
+
+    为什么用普通 def 而不是 async def：里面有一次 IB 端口探活（最长 0.3s，30s TTL 缓存），
+    放 async 里会阻塞事件循环，拖慢同一个后端上的所有看板轮询。sync 定义走线程池，无此问题。
+
+    返回 warnings 是**后端权威**的「现在哪一路降级了、降级成什么」，
+    前端只负责按 short 渲染 chip、按 text 显示 tooltip，一律不在前端猜源。
+    """
+    try:
+        from services import degrade_notice
+        return {"status": "ok", "data": degrade_notice.collect(get_container())}
+    except Exception as e:
+        logger.warning(f"Warnings API Error: {e}")
+        return {"status": "error", "message": str(e), "data": {"warnings": []}}
+
+
 @router.get("/api/market/overview")
 async def get_market():
     try:

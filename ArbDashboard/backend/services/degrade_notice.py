@@ -1,0 +1,184 @@
+# -*- coding: utf-8 -*-
+"""取价降级事件登记簿 —— 让「程序偷偷降级」变成主看板上一句人话。
+
+[2026-12-07 东哥要求]
+原状：IB Gateway 没开时，程序每合约白等 3s 建连 + 3s 等 tick，然后**静默**回退新浪。
+东哥的话是「程序太傻了啊，应该试了几次之后，一看 IB 没开，给我就要提示」。
+白等已由 `holding_service._ib_mcl_levels` 的两道闸门解决；本文件解决**看不见**：
+主看板右上角直接写「IB 未连 → 期货走新浪延迟价」，不用再去猜为什么数字不动。
+
+设计（四条，别改）：
+  1. **事件驱动，展示层不猜**：谁降级谁 note()，恢复正常谁 clear()。前端只渲染后端给的话。
+  2. **TTL 自过期**：默认 1800s。避免三天前的事件一直挂着骗人（与 rt_status「宁缺毋假」同源）。
+  3. **线程安全**：取价发生在采样线程 / HTTP 线程 / IB 回调里，锁必须取。
+  4. **云端（ARM）不报 IB**：`207_a §22.3` 明确 —— ARM/AMD 上没有 IB Gateway，
+     期货走新浪是**设计不是故障**。云端模式下 IB/富途相关提示整体跳过，
+     只剩业务侧显式 note() 的条目（如数据源降级）。
+
+code 命名约定（必须稳定，前端按 code 去重/抑制）：
+    'mcl_ib_fallback'   IB 取不到 MCL/CL 实时价 → 新浪延迟价（业务侧登记）
+    'ib_gateway_down'   IB Gateway 4001 无监听（本模块探活判定，不靠业务侧）
+    'ib_quote_stale'    IB 端口通但行情没 tick（业务侧登记）
+    'futu_down'         富途 OpenD 未连（本模块读 reader 状态判定）
+    'etf_no_quote'      IB 与富途都不可用 → 美股 ETF 无实时价（组合判定）
+"""
+from __future__ import annotations
+
+import logging
+import os
+import socket
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger("ArbTest")
+
+# code -> {"code","level","text","short","detail","ts"}
+_items: Dict[str, Dict[str, Any]] = {}
+_lock = threading.Lock()
+
+DEFAULT_TTL = 1800.0        # 业务侧登记默认 30 分钟
+# IB 端口探活：主看板 30s 轮询一次，30s 内复用结果 ⇒ 平均每 30s 才付一次 0.3s。
+IB_PROBE_TTL = 30.0
+IB_PROBE_TIMEOUT = 0.25
+_ib_probe: Dict[str, Any] = {"ts": 0.0, "alive": None}
+
+
+def note(code: str, text: str, short: str = "", level: str = "warning",
+         ttl: float = DEFAULT_TTL, detail: str = "") -> None:
+    """登记一条降级提示。同 code 覆盖（不叠加），避免每轮取价各存一条。"""
+    now = time.time()
+    with _lock:
+        old = _items.get(code)
+        _items[code] = {
+            "code": code,
+            "level": level,
+            "text": text,
+            "short": short or text,
+            "detail": detail,
+            "ts": old["ts"] if old else now,   # 保留首次发生时间，方便看「挂了多久」
+            "ttl": float(ttl),
+        }
+
+
+def clear(code: str) -> None:
+    """恢复正常时清账。幂等（不存在也不报错）。"""
+    with _lock:
+        if _items.pop(code, None) is not None:
+            logger.info("[degrade] 提示解除: %s", code)
+
+
+def snapshot() -> List[Dict[str, Any]]:
+    """未过期的登记条目（按首次发生时间排序，老的在前）。"""
+    now = time.time()
+    expired = []
+    with _lock:
+        for code, it in list(_items.items()):
+            if now - it["ts"] > it["ttl"]:
+                expired.append(code)
+        for code in expired:
+            _items.pop(code, None)
+        out = [{k: v for k, v in it.items() if k != "ttl"} for it in _items.values()]
+    out.sort(key=lambda x: x.get("ts", 0))
+    for it in out:
+        it["age_sec"] = int(time.time() - it.get("ts", time.time()))
+        it["since"] = time.strftime("%H:%M", time.localtime(it.get("ts", time.time())))
+    return out
+
+
+def ib_gateway_alive(host: Optional[str] = None, port: Optional[int] = None,
+                     ttl: float = IB_PROBE_TTL) -> bool:
+    """IB Gateway 端口是否在听（带 TTL 缓存）。
+
+    只测 TCP 可连，不代表行情订阅正常 —— 后者由业务侧 note('ib_quote_stale')。
+    与 `holding_service._ib_mcl_levels` 用同一个地址常量（ib_mcl_quote.HOST/PORT）。
+    """
+    now = time.time()
+    if _ib_probe["alive"] is not None and (now - _ib_probe["ts"]) < ttl:
+        return bool(_ib_probe["alive"])
+    if host is None or port is None:
+        try:
+            import services.ib_mcl_quote as _mcl
+            host = host or getattr(_mcl, "HOST", "127.0.0.1")
+            port = port or int(getattr(_mcl, "PORT", 4001))
+        except Exception:
+            host, port = host or "127.0.0.1", port or 4001
+    alive = False
+    try:
+        with socket.create_connection((host, int(port)), timeout=IB_PROBE_TIMEOUT):
+            alive = True
+    except OSError:
+        alive = False
+    _ib_probe.update({"ts": now, "alive": alive})
+    return alive
+
+
+def _futu_state(container: Any) -> Dict[str, Any]:
+    """富途 OpenD 连接状态（只读 reader 属性，不改市场数据服务）。"""
+    reader = None
+    try:
+        reader = getattr(getattr(container, "market_data_service", None), "futu_reader", None)
+    except Exception:
+        reader = None
+    if reader is None:
+        return {"available": False, "reason": "no_reader",
+                "disabled": True, "connected": False}
+    disabled = bool(getattr(reader, "disabled", True))
+    connected = bool(getattr(reader, "connected", False))
+    return {"available": (not disabled) and connected,
+            "reason": "" if connected else ("disabled" if disabled else "disconnected"),
+            "disabled": disabled, "connected": connected}
+
+
+def collect(container: Any = None) -> Dict[str, Any]:
+    """汇总主看板要显示的提示。
+
+    返回 {"warnings": [...], "mode": "local|cloud", "ib_alive": bool|None, "futu": {...}}
+    - 本地模式：探活 IB + 读富途状态，与登记簿合并去重。
+    - 云端模式：只返回登记簿（IB/富途在 ARM 上本就不存在，报了是噪音）。
+    """
+    cloud = False
+    if container is not None:
+        cloud = bool(getattr(container, "dashboard_mode", False))
+    if not cloud:
+        cloud = os.environ.get("ARB_DASHBOARD_MODE", "0") == "1"
+
+    items = snapshot()
+    if cloud:
+        return {"warnings": items, "mode": "cloud", "ib_alive": None, "futu": None}
+
+    ib_alive = ib_gateway_alive()
+    futu = _futu_state(container)
+    by_code = {it["code"]: it for it in items}
+
+    def _add(code: str, level: str, short: str, text: str) -> None:
+        if code in by_code:
+            # 登记簿里已有一条（业务侧知道更多细节），保留它，不覆盖。
+            return
+        by_code[code] = {"code": code, "level": level, "short": short,
+                         "text": text, "detail": "", "ts": time.time(),
+                         "age_sec": 0, "since": time.strftime("%H:%M")}
+
+    if not ib_alive:
+        _add("ib_gateway_down", "warning", "IB 未连",
+             "IB Gateway 4001 无监听：期货（MCL/CL）实时价改用新浪延迟价，美股 ETF 自动切富途。"
+             "要用 IB 实时盘口请在本机打开 IB Gateway 后点侧栏「IB」。")
+        # 端口都没开，业务侧的「MCL 走新浪」是同因重复，抑制掉。
+        by_code.pop("mcl_ib_fallback", None)
+        if not futu["available"]:
+            _add("etf_no_quote", "error", "ETF 无实时价",
+                 "IB 未连且富途 OpenD 未连接：美股 ETF 无实时价，实时估值会为空"
+                 "（fail-safe 不给假价，不是程序坏了）。")
+        else:
+            _add("futu_only", "info", "ETF 走富途",
+                 "IB 未连，美股 ETF 实时价由富途 OpenD 独家供给（单源，富途掉线即无价）。")
+    else:
+        if not futu["available"]:
+            _add("futu_down", "info", "富途未连",
+                 "富途 OpenD 未连接：美股 ETF 只剩盈透单源。若盈透也没价，实时估值会为空。")
+
+    out = list(by_code.values())
+    # info 排最后（warning/error 优先占屏位）
+    order = {"error": 0, "warning": 1, "info": 2}
+    out.sort(key=lambda x: (order.get(x.get("level", "warning"), 9), x.get("ts", 0)))
+    return {"warnings": out, "mode": "local", "ib_alive": ib_alive, "futu": futu}

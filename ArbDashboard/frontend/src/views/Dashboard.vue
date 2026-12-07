@@ -60,6 +60,20 @@
             <n-tabs type="bar" v-model:value="currentTab" animated style="flex: 1;" class="custom-tabs">
               <n-tab-pane v-for="tab in dashboardTabs" :key="tab" :name="tab" :tab="tab === '自选' ? '我的自选' : tab" />
             </n-tabs>
+            <!-- [2026-12-07 东哥要求] 主看板右上角「降级提示」：IB 没开 / 富途没连 / MCL 改走新浪。
+                 一律由后端 /api/system/warnings 权威给出（它自带 IB 端口探活 + 富途状态 + 降级登记簿），
+                 前端只渲染 short、tooltip 出 text，绝不在前端猜源。 -->
+            <span v-if="degradeWarnings.length" class="degrade-chips">
+              <span v-for="w in compactWarnings" :key="w.code" class="degrade-chip"
+                    :class="'dch-' + (w.level || 'warning')" :title="w.text">{{ w.short }}</span>
+              <span v-if="degradeWarnings.length > compactWarnings.length" class="degrade-chip dch-more"
+                    :title="degradeWarnings.slice(2).map(x => x.text).join('\n')">
+                +{{ degradeWarnings.length - compactWarnings.length }}
+              </span>
+            </span>
+            <!-- [2026-12-07 东哥拍板] TAB行数据源自解释：美股ETF实时行情来源，省得每次怀疑"是不是IB没给价"。
+                 三选一按真实供价源（GLD 的 source）显示：来自盈透 / 来自富途 / 暂无；字体加大加黑便于识别。 -->
+            <span class="quote-source-hint" :title="`当前美股 ETF 实时行情来源：${quoteSourceText}（IB 优先，无价自动切富途，富途需 OpenD 在线）`">{{ quoteSourceText }}</span>
             <n-input v-model:value="searchKeyword" placeholder="搜索代码/名称..." class="search-input" size="small" clearable />
           </div>
 
@@ -143,7 +157,34 @@ const curPrice = (row: any): number => {
 
 // ===== 从 Store 解构响应式状态（保持与模板同名的变量，避免改模板） =====
 const { tableData, loading, currentTab, searchKeyword, watchlist,
-        filteredTableData, fundHistory, dashboardMeta, dashboardTabs } = storeToRefs(fundStore)
+        filteredTableData, fundHistory, dashboardMeta, dashboardTabs,
+        usQuoteSource } = storeToRefs(fundStore)
+
+// [2026-12-07 东哥拍板] TAB 行右侧美股行情来源：三选一，按真实供价源显示，不再写死「盈透 或 富途」。
+//   usQuoteSource 来自 /api/market/realtime/GLD 的 source（IB 优先、无价自动切富途）；
+//   取不到一律「美股行情 暂无」，不猜源。
+const quoteSourceText = computed(() => {
+  const s = usQuoteSource.value
+  if (s === '盈透') return '美股行情 来自 盈透'
+  if (s === '富途') return '美股行情 来自 富途'
+  return '美股行情 暂无'
+})
+
+// [2026-12-07 东哥要求] 主看板右上角降级提示：IB 没开 → 期货(MCL) 走新浪、ETF 切富途之类。
+//   唯一真相源是后端 /api/system/warnings：IB 端口探活（30s TTL，0.25s 超时）+ 富途 reader 状态
+//   + 业务侧降级登记簿（holding_service 回退新浪时会 note）。前端只渲染，不猜源。
+//   独立轮询 30s：不塞进 fetchData（那是 3s 一轮，会让后端每 3s 探一次端口）。
+const degradeWarnings = ref<any[]>([])
+const compactWarnings = computed(() => degradeWarnings.value.slice(0, 2))
+const fetchWarnings = async () => {
+  try {
+    const res = await fetch('/api/system/warnings')
+    const d = await res.json()
+    degradeWarnings.value = (d?.data?.warnings || []) as any[]
+  } catch {
+    /* 提示接口挂了不能影响看板主流程，静默 */
+  }
+}
 
 // [AI-2026-10-06 二轮] 里程碑日志整体移至侧栏（MainLayout），Dashboard 不再渲染；
 // milestones 由 fetchData 里的 appStore.fetchSystemStatus() 持续刷新，侧栏直接读 store。
@@ -183,6 +224,9 @@ const isCashManagementFund = computed(() => {
 // [AI-2026-10-07] 历史记录弹窗（视图/分页/持仓明细/误差表/汇率行等）已抽为共享组件 FundHistoryModal
 
 let refreshTimer: any = null
+// [2026-12-07] 降级提示独立轮询（30s）：与主看板 3s 轮询解耦，避免每 3s 探一次 IB 端口
+let warnTimer: any = null
+const WARN_POLL_MS = 30000
 
 // [2026-11-14] 自选已 DB 化（见 全站主备说明.md §1.1），唯一真源 = fund_watchlist 表；
 // 前端不再写 localStorage，原「Watch 自选持久化」监听器删除。
@@ -233,6 +277,7 @@ const fetchData = async (isSilent = false) => {
     // [AI-2026-10-06] fetchGlobalOverview 加入：环球市场概览随定时刷新更新（后端 60s 缓存）
     await Promise.all([
       fundStore.fetchDashboard(isSilent),
+      fundStore.fetchUsQuoteSource(),
       marketStore.fetchOverview(),
       appStore.fetchSystemStatus(),
       fetchRates(),
@@ -305,11 +350,15 @@ onMounted(() => {
   updateTime()
   fetchRates()
   clockTimer = setInterval(updateTime, 1000)
+  // [2026-12-07 东哥要求] 降级提示：进页取一次 + 每 30s 刷一次
+  fetchWarnings()
+  warnTimer = setInterval(fetchWarnings, WARN_POLL_MS)
   // [AI-2026-10-10] 主看板移除原油持仓口径小字/表头T-2净值改名：onMounted 内原油持仓轮询调用已删
 })
 onUnmounted(() => {
   if (refreshTimer) clearInterval(refreshTimer)
   if (clockTimer) clearInterval(clockTimer)
+  if (warnTimer) clearInterval(warnTimer)
   // [AI-2026-10-10] 主看板移除原油持仓口径小字/表头T-2净值改名：onUnmounted 内原油轮询清除已删
 })
 
@@ -921,6 +970,19 @@ const tableScrollX = computed(() => {
   background: #fefdfa;
 }
 .search-input { width: 170px; margin-left: 12px; flex-shrink: 0; }
+/* [2026-12-07 东哥拍板] TAB行右侧数据源说明：加大加黑、醒目、不换行 */
+.quote-source-hint { font-size: 14px; font-weight: 700; color: #1f2937; white-space: nowrap; flex-shrink: 0; margin-left: 14px; }
+/* [2026-12-07 东哥要求] 主看板右上角降级提示 chip：warning 橙 / error 红 / info 灰绿，
+   字号压到 12px 不抢 TAB 视线；鼠标悬停出后端给的完整说明。 */
+.degrade-chips { display: flex; align-items: center; gap: 6px; flex-shrink: 0; margin-left: 12px; }
+.degrade-chip {
+  font-size: 12px; line-height: 18px; padding: 0 8px; border-radius: 9px;
+  white-space: nowrap; cursor: help; border: 1px solid transparent;
+}
+.dch-warning { background: #fdf3e3; color: #b45309; border-color: #f2d09a; }
+.dch-error { background: #fdeceb; color: #b91c1c; border-color: #f3b8b3; }
+.dch-info { background: #eef3f0; color: #4b6355; border-color: #cfdbd5; }
+.dch-more { background: #f5f5f4; color: #6b7280; border-color: #e5e7eb; }
 /* [2026-12-06] 实时估值整列空白时的总说明条：浅灰、不抢眼，但一眼能看出「休市 ≠ 故障」 */
 .rt-closed-hint {
   display: flex;

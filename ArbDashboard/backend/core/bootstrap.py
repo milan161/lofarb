@@ -7,6 +7,15 @@ import threading
 import time
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
+
+# [AI-2026-12-07] 修复启动崩溃：本文件顶层 import arbcore，但 sys.path 注入原在下方
+# setup_logging_and_paths()(:142) 里，晚于顶层 import；runback.bat 又清空 PYTHONPATH，
+# 导致从干净 cmd 启动时 `from arbcore.utils import ...` 直接 ModuleNotFoundError。
+# 这里在顶层 import 前提前注入 arbcore 父目录（= backend/../../ = LOFarb/src），一劳永逸。
+_ARBCORE_PARENT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+if os.path.isdir(os.path.join(_ARBCORE_PARENT, "arbcore")) and _ARBCORE_PARENT not in sys.path:
+    sys.path.insert(0, _ARBCORE_PARENT)
+
 from arbcore.utils import silent_failures
 
 
