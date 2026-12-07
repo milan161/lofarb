@@ -75,6 +75,11 @@
             <n-icon size="14" color="#a9790f"><AlertTriangle /></n-icon>
             <span>{{ navAlertText }}</span>
           </div>
+          <!-- [2026-12-07 东哥定] IB 未买行情订阅 → XOP 等零 tick 属预期，常驻提示（不再控制台刷屏/反复重连） -->
+          <div v-if="ibQuoteAlert" class="nav-alert-bar" title="IB 行情未订阅，外盘价走富途免费行情；如需 IB 价请自行购买行情订阅">
+            <n-icon size="14" color="#a9790f"><AlertTriangle /></n-icon>
+            <span>IB 行情未订阅，外盘价走富途</span>
+          </div>
         </n-layout-header>
         <n-layout-content content-style="padding: 10px; background-color: var(--co-bg); height: calc(100vh - 30px); overflow: auto;">
         <router-view v-slot="{ Component }">
@@ -120,6 +125,7 @@ const menuThemeOverrides = {
 
 const showDataAlert = ref(false)
 const navAlertText = ref('')
+const ibQuoteAlert = ref(false)
 
 const message = useMessage()
 const appStore = useAppStore()
@@ -200,6 +206,8 @@ const fetchNavAlert = async () => {
       } else {
         showDataAlert.value = false
       }
+      // [2026-12-07] IB 行情未订阅状态：未买订阅 → 零 tick 属预期，顶部栏常驻提示
+      ibQuoteAlert.value = !!(data.data.ib_quote_unavailable && data.data.ib_quote_unavailable.active)
     }
   } catch (e) { /* ignore */ }
 }

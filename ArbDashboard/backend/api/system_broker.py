@@ -407,12 +407,19 @@ async def get_nav_status():
     pass
     today = datetime.now().strftime("%Y-%m-%d")
     today_updated = get_container().nav_last_updated.get("date") == today
+    # [2026-12-07 东哥定] IB 行情未订阅状态（未买订阅 → XOP 等零 tick 属预期，看板顶部栏常驻提示）
+    try:
+        from arbcore.fetchers.ib_reader import IB_QUOTE_UNAVAILABLE
+        ib_quote = dict(IB_QUOTE_UNAVAILABLE)
+    except Exception:
+        ib_quote = {"active": False, "symbols": [], "since": ""}
     return {
         "status": "ok",
         "data": {
             "last_updated_time": get_container().nav_last_updated.get("time"),
             "last_updated_date": get_container().nav_last_updated.get("date"),
-            "today_updated": today_updated
+            "today_updated": today_updated,
+            "ib_quote_unavailable": ib_quote
         }
     }
 

@@ -61,6 +61,15 @@ except ImportError:
 _IB_READER_INSTANCE = None
 _ORIG_THREAD_EXCEPTHOOK = None
 
+# [2026-12-07 东哥定] IB 行情未订阅状态（供 8000 看板顶部栏常驻提示）。
+# 东哥确认：至今未买 IB 行情订阅，富途免费行情够用；XOP 等标的零 tick 是**预期行为**，不再刷 ERROR、不再反复 reconnect。
+# 收到任一真实 tick 自动清除（万一以后买了订阅，提示自动消失）。
+IB_QUOTE_UNAVAILABLE = {
+    'active': False,
+    'symbols': [],
+    'since': '',
+}
+
 def _raised_inside_ibapi(exc_tb) -> bool:
     # [AI-2026-10-11] 判据由「线程名含 _readerthread」改为「异常栈帧位于 ibapi 包内」：
     #   Python 3.11 会把 Thread(target=self._readerthread) 自动命名为 `Thread-N (_readerthread)`，
@@ -540,31 +549,22 @@ class IBReader(EWrapper, EClient):
                 if self.last_tick_time.get(sym) is None and (time.time() - st) > self.sub_dead_threshold:
                     cnt = self._dead_resub_count.get(sym, 0) + 1
                     if cnt > self.sub_dead_max_retries:
-                        # [AI-2026-09-15] 修复盲区1：3次重订上限后，改为触发 reconnect() 强制重建
-                        # Gateway socket 连接，而非只打 ERROR 被动等待。
-                        # 根因：2026-09-15 农场切换卡死事故中，3次重订后程序进入持续ERROR刷屏
-                        # 状态（每5分钟一次），36分钟无法自愈。
-                        if time.time() - self._last_dead_alarm > 300:
-                            self._last_dead_alarm = time.time()
-                            logger.error(
-                                f"[IB] {sym} 连续重订 {cnt} 次仍零 tick(订阅 {int(time.time()-st)}s)："
-                                f"疑似 IB Gateway 侧实时行情推流僵死(非 app 订阅问题)，"
-                                f"触发 reconnect() 强制重建连接。若仍无效请手动重启 IB Gateway。")
-                        # 触发强制重连：清理订阅池 → 断开 socket → 重新连接 → 重新订阅
-                        self._dead_resub_count[sym] = cnt
-                        rid = self.symbol_req_ids.pop(sym)
-                        self.mkt_req_ids.pop(rid, None)
-                        self.subscribe_time.pop(sym, None)
-                        try:
-                            self.cancelMktData(rid)
-                        except Exception:
-                            pass
-                        logger.warning(f"[IB] 死订阅超限：{sym} 触发强制 reconnect() (第{cnt}次)")
-                        # 异步触发重连（避免阻塞轮询循环）
-                        try:
-                            self.reconnect()
-                        except Exception as e:
-                            logger.warning(f"[IB] 死订阅超限重连异常: {e}")
+                        # [2026-12-07 东哥定] 未买 IB 行情订阅 ⇒ 零 tick 是预期行为，不是 Gateway 僵死。
+                        # 旧逻辑每 5min 刷 ERROR + 反复 reconnect()（实测 27 次）纯属噪音：
+                        # 没订阅就算重连 100 次也不会有 tick。改为：首次打一条 INFO + 置状态供看板顶部栏常驻提示，
+                        # 之后静默、不再重连。收到任一真实 tick 自动清除状态（将来买了订阅会自愈）。
+                        global IB_QUOTE_UNAVAILABLE
+                        was_active = IB_QUOTE_UNAVAILABLE['active']
+                        if sym not in IB_QUOTE_UNAVAILABLE['symbols']:
+                            IB_QUOTE_UNAVAILABLE['symbols'].append(sym)
+                        if not was_active:
+                            from datetime import datetime as _dt
+                            IB_QUOTE_UNAVAILABLE['active'] = True
+                            IB_QUOTE_UNAVAILABLE['since'] = _dt.now().strftime('%Y-%m-%d %H:%M:%S')
+                            logger.info(
+                                f"[IB] {sym} 订阅 {int(time.time()-st)}s 零 tick（未买 IB 行情订阅，属预期）；"
+                                f"已标记行情不可用，看板顶部栏提示；外盘价走富途。不再刷屏/反复重连。")
+                        # 不再 cancel / reconnect：没订阅时折腾无效，且会打断正常标的
                         continue
                     self._dead_resub_count[sym] = cnt
                     rid = self.symbol_req_ids.pop(sym)
@@ -746,6 +746,12 @@ class IBReader(EWrapper, EClient):
                     self.last_tick_time[sym] = time.time()
                     # [AI-2026-08-06] 收到真实 tick → 清零该 symbol 的连续重订计数(死订阅自愈恢复正常)
                     self._dead_resub_count.pop(sym, None)
+                    # [2026-12-07] 收到真实 tick → 清除「IB 行情未订阅」状态（将来买了订阅自动摘掉提示）
+                    if IB_QUOTE_UNAVAILABLE['active']:
+                        IB_QUOTE_UNAVAILABLE['active'] = False
+                        IB_QUOTE_UNAVAILABLE['symbols'] = []
+                        IB_QUOTE_UNAVAILABLE['since'] = ''
+                        logger.info("[IB] 收到真实 tick，已清除「行情未订阅」提示")
                 
                 # 实时价格类型映射
                 tick_names = {
@@ -797,6 +803,11 @@ class IBReader(EWrapper, EClient):
                 self.last_tick_time[sym] = time.time()
                 # [AI-2026-08-06] 收到真实 tick → 清零该 symbol 的连续重订计数(死订阅自愈恢复正常)
                 self._dead_resub_count.pop(sym, None)
+                # [2026-12-07] 收到真实 tick → 清除「IB 行情未订阅」状态
+                if IB_QUOTE_UNAVAILABLE['active']:
+                    IB_QUOTE_UNAVAILABLE['active'] = False
+                    IB_QUOTE_UNAVAILABLE['symbols'] = []
+                    IB_QUOTE_UNAVAILABLE['since'] = ''
                 
             tick_names = {
                 0: "BidSize(买一量)", 3: "AskSize(卖一量)", 5: "LastSize(最新量)",

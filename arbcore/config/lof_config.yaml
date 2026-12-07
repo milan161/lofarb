@@ -148,6 +148,46 @@ funds:
     source_priority:
     - IB
     - FUTU
+- code: '161129'
+  name: 易方达原油
+  category: 黄金原油
+  sub_category: 原油
+  trade_etf: USO
+  trade_future: MCL
+  position: 97.23
+  woody_supported: true
+  data_source: woody
+  related_index: USO
+  valuation_method: basket
+  future_hedging:
+  - symbol: MCL
+    delivery_month: '2604'
+    weight: 100.0
+    currency: USD
+    exchange: SMART
+    name: 微原油期货
+  valuation_portfolio:
+  - symbol: USO
+    weight: 57.903939
+    anchor: US
+  - symbol: ^USO-EU
+    weight: 37.385581
+    anchor: EU
+  - symbol: ^USO-HK
+    weight: 4.710480
+    anchor: HK
+  static_valuation:
+    basis: basket_price
+    symbol: USO
+    source_priority:
+    - woody
+    - IB
+  dynamic_valuation:
+    basis: basket_price
+    symbol: USO
+    source_priority:
+    - IB
+    - FUTU
 - code: '160216'
   name: 国泰大宗商品
   category: 黄金原油
