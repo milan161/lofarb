@@ -147,7 +147,18 @@ class _QuoteClient(EWrapper, EClient):
     def connectionClosed(self):
         self.svc._on_disconnected()
 
-    def error(self, reqId, errorCode, errorString, advancedOrderRejectJson=""):
+    def error(self, reqId, *args):
+        # [2026-12-07] 兼容 ibapi 两套回调签名：9.73+ 是 (reqId, errorTime, errorCode, errorString[, json])，
+        # 老式是 (reqId, errorCode, errorString[, json])。原签名写死 4 参，ibapi 9.81 传 5 参时直接
+        # TypeError（单次启动刷 76 条），真实 IB 错误被异常盖掉、日志只剩 TypeError。
+        # 判别方式与 arbcore/fetchers/ib_reader.py 一致：第 2 参若是毫秒时间戳（>1e9）即为新式。
+        if len(args) >= 2:
+            if isinstance(args[0], (int, float)) and args[0] > 1e9:
+                errorCode, errorString = args[1], (args[2] if len(args) > 2 else "")
+            else:
+                errorCode, errorString = args[0], args[1]
+        else:
+            return
         # 农场/连接类通知不算失败；354(未订阅)/2152(无深度许可)等记入诊断
         if errorCode in (10197, 2104, 2106, 2107, 2157, 2158, 2108, 2119, 2105):
             return

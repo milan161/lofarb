@@ -179,7 +179,17 @@ class GIFTCollector(EWrapper, EClient):
         if tickType == T_VOL:
             self.quote["volume"] = size
 
-    def error(self, reqId, errorCode, errorString, advancedOrderRejectJson=""):
+    def error(self, reqId, *args):
+        # [2026-12-07] 兼容 ibapi 两套回调签名（9.73+ 带 errorTime，老式不带）。原签名写死 4 参，
+        # ibapi 9.81 传 5 参时抛 TypeError，GIFT 采集的真实错误被异常盖掉。
+        # 判别方式与 arbcore/fetchers/ib_reader.py 一致：第 2 参若是毫秒时间戳（>1e9）即为新式。
+        if len(args) >= 2:
+            if isinstance(args[0], (int, float)) and args[0] > 1e9:
+                errorCode, errorString = args[1], (args[2] if len(args) > 2 else "")
+            else:
+                errorCode, errorString = args[0], args[1]
+        else:
+            return
         if errorCode in (2104, 2106, 1100, 1101, 1102, 2157, 2158, 2119, 2107):
             return
         self.errors.append((errorCode, errorString))
