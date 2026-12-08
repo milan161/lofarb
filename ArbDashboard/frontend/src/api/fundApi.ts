@@ -46,9 +46,10 @@ export function getFundIntraday(code: string, date?: string, days?: number) {
   return client.get(`/api/fund/${code}/intraday`, { params: { date, days } })
 }
 
-/** [2026-12-08 东哥拍板] 详情页两条曲线统一读 ARM 分钟点（后端按基金类型组装口径，内置盘中按需同步） */
-export function getMinuteCurve(code: string, days: number = 1) {
-  return client.get(`/api/fund/${code}/minute_curve`, { params: { days }, headers: { 'Cache-Control': 'no-cache' } })
+/** [2026-12-08 东哥拍板] 详情页两条曲线统一读 ARM 分钟点（后端按基金类型组装口径，内置盘中按需同步）
+ *  curve='woody'（图1详情弹窗，四只穿透基金走 USO/INDA）/'holding'（图2持仓穿透，默认 HRV） */
+export function getMinuteCurve(code: string, days: number = 1, curve: 'woody' | 'holding' = 'holding') {
+  return client.get(`/api/fund/${code}/minute_curve`, { params: { days, curve }, headers: { 'Cache-Control': 'no-cache' } })
 }
 
 /** 基金篮子权重 */

@@ -124,6 +124,11 @@ class IntradaySamplerService:
         self.target_codes = {'162411', '164701', '161116', '160719', '513350', '159518', '161127'} | OIL_CODES | COMMODITY_CODES | INDIA_CODES | JAPAN_NK_CODES  # [2026-12-07] +160719 黄金 +4只日经225ETF
         self.lof_prices = {}   # [2026-08-21] LOF买卖一价缓存
         self.etf_prices = {}   # [2026-08-21] ETF买卖一价缓存
+        # [2026-12-08 东哥拍板] 四只穿透基金（三原油 USO + 164824 INDA）的 8000 详情弹窗曲线
+        # 要走 woody 口径（图1），与持仓穿透（图2，HRV/CL·GIFT）分列。woody 估值本来就由
+        # calculator.calculate 现算（篮子走 DB 权威，虚拟符号折叠成裸 USO/INDA），这里额外
+        # 落一份 woody 三列，图1读之、图2仍读原 HRV 列。其余基金 rt_val 本就是 woody，不需新列。
+        self._woody_cols_ready = False
         # [AI-2026-11-27 汇率护栏] 保存最近一次通过校验的美元中间价。
         # 事故：09:32:55 采样读到 7.338（EUR 列量级），真值 6.7096，五只 ETF 基金
         # rt_val 齐涨 ~9%，分时图出现 -8%~-9% 假溢价尖峰。根因未能从代码层复现
@@ -451,6 +456,60 @@ class IntradaySamplerService:
             logger.warning(f"采样读取DB篮子失败 {fund_code}: {e}")
             return []
 
+    def _ensure_woody_cols(self):
+        """[2026-12-08 东哥拍板] 幂等给 fund_intraday_quotes 加 woody 三列（本机+ARM 两侧各自会执行）。
+        不改 db_manager 公共建表，避免波及其它程序；ADD COLUMN IF NOT EXISTS 用 try/except 兼容老 SQLite。"""
+        if self._woody_cols_ready:
+            return
+        conn = self.db._get_conn()
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(fund_intraday_quotes)").fetchall()}
+            for col, decl in (('woody_val', 'REAL'), ('woody_open_premium', 'REAL'), ('woody_close_premium', 'REAL')):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE fund_intraday_quotes ADD COLUMN {col} {decl}")
+            conn.commit()
+            self._woody_cols_ready = True
+        except Exception as e:
+            # 加列失败绝不能拖垮 HRV 主采样：INSERT 会据此标志降级为旧列集合。
+            logger.error(f"[woody列] 加列失败，本进程 woody 列写入降级(图1该日空白，HRV不受影响): {e}")
+            self._woody_cols_ready = False
+        finally:
+            conn.close()
+
+    def _calc_woody(self, fund, current_fx, current_etfs, lof_bid, lof_ask):
+        """[2026-12-08 东哥拍板] 对三原油+164824 额外算 woody 口径 Safe/Peg（给图1详情弹窗）。
+        与 161116 等普通基金的 else 分支同款：calculator.calculate 走 DB 篮子，虚拟符号已折叠成
+        裸 USO/INDA。返回 (woody_val, woody_open, woody_close)，算不出返回 (None, None, None)，
+        HRV 主链路不受影响（宁缺毋假）。"""
+        woody_val = woody_open = woody_close = None
+        try:
+            res = self.calculator.calculate(fund, current_fx, current_etfs)
+            if not (res and res.get('rt_val') and res['rt_val'] > 0):
+                return (None, None, None)
+            woody_val = res['rt_val']
+            # 与 else 分支同构：主标的 bid→Safe（开仓不利价）、ask→Peg（平仓不利价）
+            portfolio = self._load_db_basket(str(fund.get('code', '')))
+            etf_symbol = portfolio[0].get('symbol', '') if portfolio else ''
+            etf_bid = _scalar_level(self.etf_prices.get(etf_symbol, {}).get('bid', 0)) if etf_symbol else 0
+            etf_ask = _scalar_level(self.etf_prices.get(etf_symbol, {}).get('ask', 0)) if etf_symbol else 0
+            etfs_safe, etfs_peg = dict(current_etfs), dict(current_etfs)
+            if etf_symbol:
+                if etf_bid > 0:
+                    etfs_safe[etf_symbol] = etf_bid
+                if etf_ask > 0:
+                    etfs_peg[etf_symbol] = etf_ask
+            r_safe = self.calculator.calculate(fund, current_fx, etfs_safe)
+            r_peg = self.calculator.calculate(fund, current_fx, etfs_peg)
+            safe_v = r_safe.get('rt_val', 0) if r_safe else 0
+            peg_v = r_peg.get('rt_val', 0) if r_peg else 0
+            if lof_ask > 0 and safe_v > 0:
+                woody_open = (lof_ask / safe_v - 1) * 100
+            if lof_bid > 0 and peg_v > 0:
+                woody_close = (lof_bid / peg_v - 1) * 100
+        except Exception as e:
+            logger.warning(f"[woody估值/{fund.get('code')}] 现算失败(不影响HRV): {e}")
+        return (woody_val, woody_open, woody_close)
+
     async def start(self):
         if self.running: return
 
@@ -715,6 +774,8 @@ class IntradaySamplerService:
             now = slot or datetime.now()
             date_str = now.strftime('%Y-%m-%d')
             time_str = now.strftime('%H:%M')
+            # [2026-12-08] 幂等确保 woody 三列存在（本机+ARM 各自执行，不动公共建表）
+            self._ensure_woody_cols()
             conn = self.db._get_conn()
             try:
                 cursor = conn.cursor()
@@ -799,14 +860,33 @@ class IntradaySamplerService:
                         if lof_bid > 0 and backend_rt_val_peg > 0:
                             close_premium = (lof_bid / backend_rt_val_peg - 1) * 100
 
-                    cursor.execute("""
-                        INSERT INTO fund_intraday_quotes
-                        (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
-                         lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (code, date_str, time_str, price, rt_val, premium,
-                          open_premium, close_premium,
-                          lof_bid, lof_ask, etf_bid, etf_ask, off_val))
+                    # [2026-12-08 东哥拍板] 四只穿透基金额外落 woody 口径（图1详情弹窗），
+                    # 与 HRV 原列（图2持仓穿透）分列；其余基金 rt_val 本就是 woody，新列留 None。
+                    woody_val = woody_open = woody_close = None
+                    if code in OIL_CODES or code in INDIA_CODES:
+                        woody_val, woody_open, woody_close = self._calc_woody(fund, current_fx, current_etfs, lof_bid, lof_ask)
+
+                    if self._woody_cols_ready:
+                        cursor.execute("""
+                            INSERT INTO fund_intraday_quotes
+                            (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
+                             lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val,
+                             woody_val, woody_open_premium, woody_close_premium)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (code, date_str, time_str, price, rt_val, premium,
+                              open_premium, close_premium,
+                              lof_bid, lof_ask, etf_bid, etf_ask, off_val,
+                              woody_val, woody_open, woody_close))
+                    else:
+                        # [降级] woody 三列不可用 → 只写原列，保住 HRV 主链路（图1该日空白，宁缺毋假）
+                        cursor.execute("""
+                            INSERT INTO fund_intraday_quotes
+                            (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
+                             lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (code, date_str, time_str, price, rt_val, premium,
+                              open_premium, close_premium,
+                              lof_bid, lof_ask, etf_bid, etf_ask, off_val))
                     written += 1
                 conn.commit()
                 # [A-守卫] 整轮写库守卫：有基金要采却 0 行 → 取价/估值全断，盲窗！

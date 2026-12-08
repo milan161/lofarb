@@ -501,7 +501,9 @@ const rtFetch = async () => {
   if (!props.fundCode) return
   const code = props.fundCode
   try {
-    const res = await getMinuteCurve(code)
+    // [2026-12-08 东哥拍板] 图1详情弹窗走 woody 口径：四只穿透基金(三原油+164824)读 woody/USO/INDA 列，
+    // 其余基金 rt_val 本就是 woody 不变；图2持仓穿透仍走默认 holding(HRV)，两图口径就此分开。
+    const res = await getMinuteCurve(code, 1, 'woody')
     if (code !== props.fundCode) return // 切换基金竞态：旧请求丢弃
     const d = res.data?.data
     if (!d) return

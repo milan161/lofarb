@@ -77,35 +77,28 @@ class DashboardSnapshotService:
             return
         self._running = True
 
-        # [AI-2026-09-23] 只给"有成员基金"的分类起快照循环：空分类(如已删空的 QDII亚洲/国内LOF/现金管理)
-        # 起循环只会每 3s 空载计算 + 刷"首屏填充 基金数=0"噪音，直接跳过。
-        active_categories = [c for c in ALL_CATEGORIES if self._category_has_funds(c)]
-        skipped = [c for c in ALL_CATEGORIES if c not in active_categories]
-        if skipped:
-            logger.info(f"[SNAPSHOT] 跳过空分类(无成员基金，不起循环): {skipped}")
-        logger.info(f"[SNAPSHOT] 有基金分类启动快照循环({len(active_categories)}/{len(ALL_CATEGORIES)}): {active_categories}")
+        # [2026-12-08 东哥拍板] 合并缓存 key：全站只跑**一个全量快照循环**。
+        # 原实现给 watchlist + 每个分类各起一个 3s 循环，各自调 get_unified_dashboard_data，
+        # 同一只基金（如 161226）在同一毫秒被算两遍（VAL-PER-FUND 1.6~18s 日志实证）。
+        # 现在只算一份全量（key='_all'），watchlist/category 在 get_snapshot 里**本地过滤**；
+        # 前端 filteredTableData 本来就有本地过滤，两层过滤幂等、零重算。
+        # 注意：ALL_CATEGORIES 保留供其它模块/健康页引用，但不再起循环。
+        logger.info("[SNAPSHOT] 单一全量快照循环启动（watchlist/category 走本地过滤，不再各自重算）")
 
         # [AI-2026-08-25] 立即后台启动首次刷新（非阻塞 lifespan）：
         # 不阻断 uvicorn listen，前端 wait-backend 秒级通过；同时保证
         # 即使已过 15:00（is_a_share_session=False），首屏也能在 ~几秒内填满。
         async def _initial_refresh():
-            for cat in active_categories:
-                try:
-                    await self.refresh_once(cat, None, cat)
-                except Exception:
-                    logger.exception("[SNAPSHOT] 初始刷新失败: %s", cat)
+            try:
+                await self.refresh_once('_all', None, None)
+            except Exception:
+                logger.exception("[SNAPSHOT] 初始全量刷新失败")
         asyncio.create_task(_initial_refresh())
 
-        # watchlist 始终运行
         self._tasks = [
-            asyncio.create_task(self._loop("watchlist", self.high_interval, True, None)),
+            asyncio.create_task(self._loop('_all', self.high_interval, False, None)),
         ]
-        # 每个未暂停的分类启动独立循环
-        for cat in active_categories:
-            self._tasks.append(
-                asyncio.create_task(self._loop(cat, self.high_interval, False, cat))
-            )
-        logger.info(f"Dashboard snapshot service started ({len(active_categories)} active categories)")
+        logger.info("Dashboard snapshot service started (single full-snapshot loop)")
 
     async def stop(self):
         self._running = False
@@ -288,139 +281,69 @@ class DashboardSnapshotService:
             raise
 
     def _snapshot_key(self, watchlist: Optional[List[str]], category: Optional[str]) -> str:
+        """仅供返回体 key 字段标注来源；快照本体恒为唯一的 '_all'。"""
         if watchlist:
             return "watchlist"
         if category:
             return category
-        # [AI-2026-07-20] 不再生成"all"全量快照，改由合并各分类快照
         return "_combined"
 
     def get_snapshot(self, watchlist: Optional[List[str]] = None, category: Optional[str] = None) -> Dict[str, Any]:
+        """[2026-12-08 东哥拍板] 所有 tab 读同一份全量快照，watchlist/category 仅本地过滤。
+
+        原实现按 watchlist + 每个分类各起循环、各存快照，请求时再做「缺失补齐」，
+        导致同一基金被重复估值、口径漂移。现全站唯一 '_all' 快照，过滤零成本。
+        """
         key = self._snapshot_key(watchlist, category)
         with self._lock:
-            if category:
-                # 请求特定分类
-                snapshot = self._snapshots.get(category)
-                if snapshot:
-                    return dict(snapshot)
-                # [AI-2026-10-06] 兜底：分类无后台快照循环（如后端启动时该分类尚无成员基金、
-                # 或首屏 refresh_once 抛异常且 previous=None 未落下任何快照）时，按需同步构建一次，
-                # 避免「TAB 存在却永久 NO DATA / dashboard snapshot not ready」。
-                # 触发条件 = self._snapshots 中无该分类键（首填失败或循环未起），下次请求即自愈，
-                # 不再依赖重启后端。构建失败仅记 WARNING 并返回空，绝不抛到 API 层。
-                if self._category_has_funds(category):
-                    try:
-                        data = self.fund_service.get_unified_dashboard_data(category=category)
-                        if isinstance(data, list) and data:
-                            snapshot = {
-                                "data": data,
-                                "updated_at": datetime.now().isoformat(timespec="seconds"),
-                                "stale": False,
-                                "source_status": self._source_status(),
-                                "compute_ms": 0,
-                                "error": None,
-                                "key": category,
-                                "max_nav_date": None,
-                                "max_futures_dates": None,
-                            }
-                            self._snapshots[category] = snapshot
-                            logger.info("[SNAPSHOT] 按需构建分类快照 key=%s 基金数=%d", category, len(data))
-                            return dict(snapshot)
-                        # 空结果（异常被 get_unified_dashboard_data 顶层吞成 []，或该分类确无数据）：
-                        # 不落快照，下次请求重试（函数自身 5s 缓存保证重试开销极小），避免永久缓存空。
-                        logger.warning("[SNAPSHOT] 按需构建分类快照 %s 返回空（可能该分类估值抛异常，查后端日志 'get_unified_dashboard_data 失败'）", category)
-                    except Exception as exc:
-                        logger.warning("[SNAPSHOT] 按需构建分类快照失败 %s: %s", category, exc)
-                return {
-                    "data": [],
-                    "updated_at": None,
-                    "stale": True,
-                    "source_status": self._source_status(),
-                    "compute_ms": 0,
-                    "error": "dashboard snapshot not ready",
-                    "key": key,
-                }
-            elif watchlist:
-                # [AI-2026-08-16] 优先取专用 watchlist 快照；若不存在(周末/重启后门禁未生成)，
-                # fallback 到从各分类缓存快照中按 fund_code 过滤，避免"我的自选"在非交易日显示空白。
-                #
-                # [AI-2026-11-14 修 BUG·两层] 东哥实测「我的自选」时好时坏，查下来是两个问题叠加：
-                #   BUG-1 原逻辑只要 watchlist 快照存在就**无条件 return**，哪怕过滤后是空
-                #         （?watchlist=164824 → 0 条，但全量 52 条里有它）。
-                #   BUG-2 只修"为空才兜底"仍不够：专用快照的基金池只覆盖部分自选
-                #         （实测 ?watchlist=164824,159502,159985,513000 → 只回 2 只，缺 159502/513000）。
-                #   ⇒ 改为「按缺失补齐」：先从专用快照取，缺的那几只再从各分类快照里捞。
-                allowed = set(watchlist)
-                found = []
-                snapshot = self._snapshots.get("watchlist")
-                if snapshot:
-                    found = [item for item in snapshot.get("data", []) if item.get("fund_code") in allowed]
-                    missing = allowed - {it.get("fund_code") for it in found}
-                    if not missing:
-                        # 专用快照已覆盖全部请求 → 直接用它（保留其 updated_at 口径）
-                        result = dict(snapshot)
-                        result["data"] = found
-                        result["key"] = "watchlist_request"
-                        return result
+            snapshot = self._snapshots.get('_all')
+
+        # 冷启动兜底：快照尚未生成时按需同步构建一次全量（失败只记 WARNING，不抛到 API 层）
+        if not snapshot:
+            try:
+                data = self.fund_service.get_unified_dashboard_data()
+                if isinstance(data, list) and data:
+                    snapshot = {
+                        "data": data,
+                        "updated_at": datetime.now().isoformat(timespec="seconds"),
+                        "stale": False,
+                        "source_status": self._source_status(),
+                        "compute_ms": 0,
+                        "error": None,
+                        "key": "_all",
+                        "max_nav_date": None,
+                        "max_futures_dates": None,
+                    }
+                    with self._lock:
+                        self._snapshots['_all'] = snapshot
+                    logger.info("[SNAPSHOT] 按需构建全量快照 基金数=%d", len(data))
                 else:
-                    missing = set(allowed)
-                # fallback / 补齐：从分类快照聚合，只补 missing 的部分（避免与 found 重复）
-                combined = list(found)
-                latest_updated = None
-                for cat in ALL_CATEGORIES:
-                    snap = self._snapshots.get(cat)
-                    if snap and snap.get("data"):
-                        for item in snap["data"]:
-                            code = item.get("fund_code")
-                            if code in missing:
-                                combined.append(item)
-                                missing.discard(code)
-                        if snap.get("updated_at") and (not latest_updated or snap["updated_at"] > latest_updated):
-                            latest_updated = snap["updated_at"]
-                if missing:
-                    logger.warning(
-                        "[SNAPSHOT] 自选中有 %d 只不在任何分类快照内: %s（可能估值失败或已停更）",
-                        len(missing), sorted(missing),
-                    )
-                if combined:
-                    return {
-                        "data": combined,
-                        "updated_at": latest_updated,
-                        "stale": False,
-                        "source_status": self._source_status(),
-                        "compute_ms": None,
-                        "error": None,
-                        "key": "watchlist_fallback",
-                    }
-            else:
-                # 无分类/无 watchlist → 合并所有非暂停分类的快照数据
-                combined_data = []
-                latest_updated = None
-                for cat in ALL_CATEGORIES:
-                    snap = self._snapshots.get(cat)
-                    if snap and snap.get("data"):
-                        combined_data.extend(snap["data"])
-                        if snap.get("updated_at") and (not latest_updated or snap["updated_at"] > latest_updated):
-                            latest_updated = snap["updated_at"]
-                if combined_data:
-                    return {
-                        "data": combined_data,
-                        "updated_at": latest_updated,
-                        "stale": False,
-                        "source_status": self._source_status(),
-                        "compute_ms": None,
-                        "error": None,
-                        "key": "_combined",
-                    }
-        return {
-            "data": [],
-            "updated_at": None,
-            "stale": True,
-            "source_status": self._source_status(),
-            "compute_ms": 0,
-            "error": "dashboard snapshot not ready",
-            "key": key,
-        }
+                    logger.warning("[SNAPSHOT] 按需构建全量快照返回空（查后端日志 'get_unified_dashboard_data 失败'）")
+            except Exception as exc:
+                logger.warning("[SNAPSHOT] 按需构建全量快照失败 %s: %s", key, exc)
+
+        if not snapshot:
+            return {
+                "data": [],
+                "updated_at": None,
+                "stale": True,
+                "source_status": self._source_status(),
+                "compute_ms": 0,
+                "error": "dashboard snapshot not ready",
+                "key": key,
+            }
+
+        rows = snapshot.get("data") or []
+        if watchlist:
+            allowed = set(watchlist)
+            rows = [r for r in rows if r.get("fund_code") in allowed]
+        elif category:
+            rows = [r for r in rows if r.get("category") == category]
+
+        result = dict(snapshot)
+        result["data"] = rows
+        result["key"] = key
+        return result
 
     def get_runtime_health(self) -> Dict[str, Any]:
         now = datetime.now()

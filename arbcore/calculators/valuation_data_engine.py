@@ -94,14 +94,23 @@ def hedge_allowed(valuation_method: str, category: str = '', mode: str = 'static
 
 def _clean_float(value, fallback=None):
     """[AI-2026-07-27] 健壮的数值清洗：None / NaN(float或numpy) / 非法值 → fallback。
-    修复原 `hasattr(x, 'isna')` 判断对 float('nan') / numpy.nan 无效导致 NaN 毒化公式的隐患。"""
+    修复原 `hasattr(x, 'isna')` 判断对 float('nan') / numpy.nan 无效导致 NaN 毒化公式的隐患。
+
+    [2026-12-08 东哥拍板] None 是 DB LEFT JOIN 的合法缺失（position/hedge/exchange_rate
+    在基准行取不到时就是 None），不是异常 ⇒ 直接返回 fallback，不再记 TypeError 静默失败。
+    原实现每轮看板把 float(None) 抛的 TypeError 记进 silent_failures，累计上百次刷屏，
+    真正的故障反而被淹没。NaN 同理静默收敛；只有 dict/list 这类真非法类型才记账。
+    """
+    if value is None:
+        return fallback
+    if isinstance(value, str) and not value.strip():
+        return fallback  # DB 空串同样是合法缺失
     try:
         f = float(value)
-        if f == f:  # NaN != NaN
-            return f
     except (TypeError, ValueError) as e:
         silent_failures.note('arbcore.calculators.valuation_data_engine._clean_float', e)
-    return fallback
+        return fallback
+    return f if f == f else fallback  # NaN != NaN 时取 fallback
 
 
 def resolve_base_symbol(full_symbol: str) -> str:

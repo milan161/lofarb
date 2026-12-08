@@ -53,6 +53,21 @@ from arbcore.utils import silent_failures
 
 logger = logging.getLogger('services.fund_service')
 
+# [2026-12-08 东哥拍板] 看板缓存 key 合并：全站唯一全量缓存，watchlist/category 仅本地过滤。
+_DASH_ALL_CACHE_KEY = '__all__'
+
+
+def _filter_dashboard_rows(rows: List[Dict[str, Any]], watchlist=None, category=None) -> List[Dict[str, Any]]:
+    """从全量看板结果按 watchlist/category 本地过滤；不触发任何重算。"""
+    if not rows:
+        return rows or []
+    if watchlist:
+        allowed = set(watchlist)
+        return [r for r in rows if r.get('fund_code') in allowed]
+    if category:
+        return [r for r in rows if r.get('category') == category]
+    return rows
+
 class DashboardAggregatorMixin:
     def get_realtime_valuation_detail(self, code: str) -> Optional[Dict[str, Any]]:
         """获取单只基金实时估值明细（供 H5 详情页展示计算依据）。
@@ -599,19 +614,28 @@ class DashboardAggregatorMixin:
     _CURVE_JAPAN = ('513000', '513520', '159866', '513880', '513800')
     _CURVE_COMMODITY = ('161226', '159985')
 
-    def get_minute_curve(self, fund_code: str, days: int = 1) -> Dict[str, Any]:
+    def get_minute_curve(self, fund_code: str, days: int = 1, curve: str = 'holding') -> Dict[str, Any]:
         """8000 基金详情弹窗 + 持仓穿透砸单曲线共用的 ARM 分钟点数据源。
 
+        🔴 [2026-12-08 东哥拍板] curve 参数分口径：
+          - curve='woody'（图1 基金详情弹窗）：对四只穿透基金（三原油+164824）读 sampler 额外落的
+            woody_val/woody_open_premium/woody_close_premium（USO/INDA 口径）；其余基金 rt_val 本就是
+            woody，读原列不变。
+          - curve='holding'（图2 持仓穿透，默认）：四只穿透基金读原 HRV 列（CL 三档 / GIFT），
+            与期持仓卡同源；其余基金同 woody（无差别）。
+          —— 两图口径就此分开：图1=woody、图2=季报持仓。此前两图都读 HRV 是 AI 误改，已订正。
+
         返回 {ok, arm_missing, date, points:[{t, price, v1, v2}]}：
-          - v1/v2 按基金类型在后端组装（口径逻辑只此一处，前端只画）：
+          - v1/v2 按基金类型 + curve 在后端组装（口径逻辑只此一处，前端只画）：
               * 商品 161226/159985：v1=参考溢价(price/rt_val−1)、v2=官方溢价(price/off_val−1)
               * 日本 5 只：v1=溢价(price/rt_val−1)、v2=None（单线）
-              * 其它（黄金/QDII欧美/原油3/164824）：v1=open_premium、v2=close_premium
-                —— 与 ARM sampler 落库口径逐字段一致（ETF safe/peg 双档、原油 CL 三档 HRV、
-                   印度 GIFT HRV），无需前端重算，杜绝口径漂移。
+              * 黄金/QDII欧美：v1=open_premium、v2=close_premium（ETF safe/peg 双档）
+              * 三原油+164824：图1 读 woody_* 列、图2 读原 open/close_premium（HRV：CL 三档/GIFT）
           - arm_missing=True：基金不在 ARM 采集白名单 → 前端显示「ARM未采集」空白，不造假。
           - 盘中当天数据陈旧时按需同步一次 ARM 分钟到本机（60s 节流，线程池外由同步 def 端点调用）。
         """
+        # 图1 woody 口径只对这四只分流（它们的原列是 HRV）；其余基金两图同列。
+        _woody_split = curve == 'woody' and fund_code in ('160723', '161129', '501018', '164824')
         out: Dict[str, Any] = {'ok': False, 'arm_missing': False, 'date': None, 'points': []}
         if fund_code not in self._CURVE_ARM_FUNDS:
             out['arm_missing'] = True
@@ -664,7 +688,8 @@ class DashboardAggregatorMixin:
             _is_cm = fund_code in self._CURVE_COMMODITY
             _rows = conn.execute(
                 "SELECT time, price, rt_val, off_val, open_premium, close_premium, premium, "
-                "lof_bid1, lof_ask1 FROM fund_intraday_quotes "
+                "lof_bid1, lof_ask1, woody_val, woody_open_premium, woody_close_premium "
+                "FROM fund_intraday_quotes "
                 "WHERE fund_code=? AND date=? ORDER BY time ASC",
                 (fund_code, _d)).fetchall()
             _pts = []
@@ -686,6 +711,11 @@ class DashboardAggregatorMixin:
                     elif _is_jp:
                         _v1 = (float(_p) / float(r[2]) - 1) * 100 if r[2] and float(r[2]) > 0 else None
                         _v2 = None
+                    elif _woody_split:
+                        # [2026-12-08 东哥拍板] 图1详情弹窗对四只穿透基金走 woody 口径（USO/INDA），
+                        # 读 sampler 额外落的 woody 三列；woody_open=LOF卖一/Safe−1、woody_close=LOF买一/Peg−1。
+                        _v1 = float(r[9]) if r[9] is not None else None
+                        _v2 = float(r[10]) if r[10] is not None else None
                     else:
                         _v1 = float(r[4]) if r[4] is not None else None
                         _v2 = float(r[5]) if r[5] is not None else None
@@ -719,32 +749,26 @@ class DashboardAggregatorMixin:
         """
         import time as _t  # [埋点A] 性能分段诊断
         _prof = {'start': _t.perf_counter()}
-        # ── 缓存 key ──
-        cache_key = f"{','.join(sorted(watchlist)) if watchlist else ''}:{category or ''}"
+        # [2026-12-08] 必须先把请求参数存下来：估值循环里会逐基金覆盖同名 category 入参，循环结束停在最后一只（DB 顺序末尾是「商品」）⇒ 返回时
+        # 用它过滤会把 52 只砍成 2 只（实测事故）。watchlist 一并保存，保持过滤口径唯一。
+        _req_watchlist = watchlist
+        _req_category = category
+        # ── [2026-12-08 东哥拍板] 合并缓存 key：所有 tab / 单只详情共用一份全量结果 ──
+        #   原 key = f"{watchlist}:{category}"，后台分类循环与详情页各算各的 ⇒ 同一基金重复估值。
+        #   缓存恒为全量；命中后按请求参数本地过滤返回，零重算。
+        cache_key = _DASH_ALL_CACHE_KEY
         cached = _dashboard_cache.get(cache_key)
         if cached is not None:
-            return cached
+            return _filter_dashboard_rows(cached, _req_watchlist, _req_category)
 
         conn = self.db._get_conn()
         try:
-            # ── 1. SQL 级过滤基金列表（不下拉全量数据） ──
-            where_clause = ""
-            params: List[Any] = []
-            if watchlist:
-                placeholders = ",".join("?" for _ in watchlist)
-                where_clause = f"WHERE fund_code IN ({placeholders})"
-                params.extend(watchlist)
-            elif category:
-                # [AI-2026-07-09] 分类已简化，category 直接对应数据库值
-                cats = [category]
-                placeholders = ",".join("?" for _ in cats)
-                where_clause = f"WHERE category IN ({placeholders})"
-                params.extend(cats)
-
+            # ── 1. 全量下拉（不再按 watchlist/category 做 SQL 过滤） ──
+            #   [2026-12-08] 缓存 key 已合并为 '__all__'，必须算全量才能在所有 tab 间共享。
             funds_df = pd.read_sql_query(
                 # [AI-2026-09-23] paused_exempt 列随分类级暂停功能删除已废弃（仅保留表结构兼容），不再读取
-                f"SELECT fund_code, fund_name, category, related_index, pos_ratio, idx_code, idx_name FROM unified_fund_list {where_clause}",
-                conn, params=params
+                "SELECT fund_code, fund_name, category, related_index, pos_ratio, idx_code, idx_name FROM unified_fund_list",
+                conn
             )
 
             if funds_df is None or funds_df.empty:
@@ -2057,7 +2081,7 @@ class DashboardAggregatorMixin:
             logger.debug(
                 "[DASHBOARD-PROFILE] cat=%s codes=%d total=%dms | "
                 "db_read=%dms prefetch_index=%dms realtime_quotes=%dms valuation_loop=%dms",
-                category or 'watchlist', len(codes),
+                _req_category or 'watchlist', len(codes),
                 _elapsed('start', 'valuation_done'),
                 _elapsed('start', 'db_read'),
                 _elapsed('db_read', 'prefetch_index'),
@@ -2065,7 +2089,7 @@ class DashboardAggregatorMixin:
                 _elapsed('realtime_quotes', 'valuation_done'),
             )
             _dashboard_cache.set(cache_key, result)
-            return result
+            return _filter_dashboard_rows(result, _req_watchlist, _req_category)
         except Exception as e:
             import traceback
             logger.error(f"get_unified_dashboard_data 失败: {e}")
