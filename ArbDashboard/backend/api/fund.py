@@ -90,6 +90,19 @@ def get_fund_intraday(code: str, date: str = None, days: int = 1):
     return {"status": "ok", "data": data}
 
 
+@router.get("/api/fund/{code}/minute_curve")
+def get_minute_curve(code: str, days: int = 1):
+    """[2026-12-08 东哥拍板] 8000 详情页两条曲线统一读 ARM 分钟点。
+    同步 def（FastAPI 放线程池）：内部盘中按需同步走 ssh，绝不进 async def 阻塞事件循环。
+    口径组装在后端 get_minute_curve 内按基金类型完成，前端只画。"""
+    try:
+        data = get_container().fund_service.get_minute_curve(code, days)
+        return {"status": "ok", "data": data}
+    except Exception as e:
+        logger.error(f"minute_curve {code} failed: {e}")
+        return {"status": "error", "data": {"ok": False, "arm_missing": False, "points": []}}
+
+
 @router.get("/api/fund/{code}/basket")
 async def get_fund_basket(code: str):
     data = get_container().fund_service.get_fund_basket(code)

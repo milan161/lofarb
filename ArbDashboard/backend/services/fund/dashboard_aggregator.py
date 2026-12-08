@@ -589,6 +589,130 @@ class DashboardAggregatorMixin:
             except Exception as e:
                 silent_failures.note('services.fund.dashboard_aggregator.get_history_curve', e)
 
+    # ── [2026-12-08 东哥拍板] 详情页两条曲线改读 ARM 分钟点（统一端点）──
+    # 曲线专用节流：每只基金 60s 内最多按需同步一次当天 ARM 分钟，等效「用户点同步ARM按钮」，
+    # 不碰后台定时红线（后台仍交易时段零 ARM 交互）；仅在打开曲线时由前端触发。
+    _curve_sync_ts = {}
+    _CURVE_SYNC_TTL = 60.0
+    _CURVE_ARM_FUNDS = ('162411', '164701', '161116', '160719', '513350', '159518', '161127',
+                        '160723', '161129', '501018', '161226', '159985', '164824')
+    _CURVE_JAPAN = ('513000', '513520', '159866', '513880', '513800')
+    _CURVE_COMMODITY = ('161226', '159985')
+
+    def get_minute_curve(self, fund_code: str, days: int = 1) -> Dict[str, Any]:
+        """8000 基金详情弹窗 + 持仓穿透砸单曲线共用的 ARM 分钟点数据源。
+
+        返回 {ok, arm_missing, date, points:[{t, price, v1, v2}]}：
+          - v1/v2 按基金类型在后端组装（口径逻辑只此一处，前端只画）：
+              * 商品 161226/159985：v1=参考溢价(price/rt_val−1)、v2=官方溢价(price/off_val−1)
+              * 日本 5 只：v1=溢价(price/rt_val−1)、v2=None（单线）
+              * 其它（黄金/QDII欧美/原油3/164824）：v1=open_premium、v2=close_premium
+                —— 与 ARM sampler 落库口径逐字段一致（ETF safe/peg 双档、原油 CL 三档 HRV、
+                   印度 GIFT HRV），无需前端重算，杜绝口径漂移。
+          - arm_missing=True：基金不在 ARM 采集白名单 → 前端显示「ARM未采集」空白，不造假。
+          - 盘中当天数据陈旧时按需同步一次 ARM 分钟到本机（60s 节流，线程池外由同步 def 端点调用）。
+        """
+        out: Dict[str, Any] = {'ok': False, 'arm_missing': False, 'date': None, 'points': []}
+        if fund_code not in self._CURVE_ARM_FUNDS:
+            out['arm_missing'] = True
+            return out
+
+        # 盘中按需同步：本机当天分钟行 <10 或末条落后 >3 分钟才拉，60s 节流。
+        # 复用手动同步函数（ssh 拉当天 ARM 分钟整批覆盖本地），与「同步ARM」按钮同源。
+        try:
+            now_mono = time.monotonic()
+            if now_mono - self._curve_sync_ts.get(fund_code, 0) >= self._CURVE_SYNC_TTL:
+                from services.intraday.arm_sync_service import (
+                    sync_arm_intraday_to_local, _is_a_share_session,
+                )
+                today = datetime.now().strftime('%Y-%m-%d')
+                conn0 = self.db._get_conn()
+                try:
+                    _row = conn0.execute(
+                        "SELECT COUNT(*), MAX(time) FROM fund_intraday_quotes "
+                        "WHERE fund_code=? AND date=?", (fund_code, today)).fetchone()
+                finally:
+                    conn0.close()
+                _cnt, _last = (_row[0] if _row else 0), (_row[1] if _row else None)
+                _need = _cnt < 10
+                if _last and not _need:
+                    try:
+                        _hh, _mm = str(_last).split(':')[:2]
+                        _lag = (datetime.now().hour * 60 + datetime.now().minute) - (int(_hh) * 60 + int(_mm))
+                        _need = _lag > 3
+                    except (ValueError, IndexError):
+                        _need = False
+                if _need:
+                    self._curve_sync_ts[fund_code] = now_mono
+                    try:
+                        sync_arm_intraday_to_local([fund_code], date=today)
+                    except Exception as _se:
+                        silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.sync', _se)
+        except Exception as _e:
+            silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.sync_guard', _e)
+
+        days = max(1, min(int(days or 1), 5))
+        conn = self.db._get_conn()
+        try:
+            _dates = [r[0] for r in conn.execute(
+                "SELECT DISTINCT date FROM fund_intraday_quotes WHERE fund_code=? "
+                "ORDER BY date DESC LIMIT ?", (fund_code, days)).fetchall()]
+            if not _dates:
+                return out
+            _d = _dates[0]  # 最新交易日
+            _is_jp = fund_code in self._CURVE_JAPAN
+            _is_cm = fund_code in self._CURVE_COMMODITY
+            _rows = conn.execute(
+                "SELECT time, price, rt_val, off_val, open_premium, close_premium, premium, "
+                "lof_bid1, lof_ask1 FROM fund_intraday_quotes "
+                "WHERE fund_code=? AND date=? ORDER BY time ASC",
+                (fund_code, _d)).fetchall()
+            _pts = []
+            for r in _rows:
+                _t, _p = r[0], r[1]
+                # [2026-12-08 东哥拍板] 集合竞价虚拟撮合价不画曲线：
+                #   A 股 09:15–09:24 采到的 LOF 买一=卖一（虚拟撮合价，非真实盘口），
+                #   溢价虚高（501018 实测 5.9%）把 Y 轴拉高，09:25 真实开盘后的平坦段被压扁。
+                #   判定用时间 <09:25（已逐基金验证 09:25 起才 bid!=ask）；DB 数据一行不动，
+                #   仅曲线不画这段（宁缺毋假：数据保留，只剔除不可信展示段）。
+                if str(_t)[:5] < '09:25':
+                    continue
+                if _p is None or float(_p) <= 0:
+                    continue
+                try:
+                    if _is_cm:
+                        _v1 = (float(_p) / float(r[2]) - 1) * 100 if r[2] and float(r[2]) > 0 else None
+                        _v2 = (float(_p) / float(r[3]) - 1) * 100 if r[3] and float(r[3]) > 0 else None
+                    elif _is_jp:
+                        _v1 = (float(_p) / float(r[2]) - 1) * 100 if r[2] and float(r[2]) > 0 else None
+                        _v2 = None
+                    else:
+                        _v1 = float(r[4]) if r[4] is not None else None
+                        _v2 = float(r[5]) if r[5] is not None else None
+                    if _v1 is None and _v2 is None:
+                        continue
+                    # 原始字段随点返回：8001 拼接段用 lof_bid1/ask1+open/close_premium 反推 Smart 口径，
+                    # 与本地 3s tick 严格同尺，消除拼接台阶（8000 只用 v1/v2，多余字段无害）。
+                    _pt = {
+                        't': str(_t)[:5],
+                        'price': round(float(_p), 4),
+                        'v1': round(_v1, 3) if _v1 is not None else None,
+                        'v2': round(_v2, 3) if _v2 is not None else None,
+                    }
+                    for _k, _i in (('rt_val', 2), ('lof_bid1', 7), ('lof_ask1', 8), ('open_premium', 4), ('close_premium', 5)):
+                        _pt[_k] = round(float(r[_i]), 4) if r[_i] is not None else None
+                    _pts.append(_pt)
+                except (TypeError, ValueError, ZeroDivisionError):
+                    continue
+            out.update({'ok': bool(_pts), 'date': _d, 'points': _pts,
+                        'kind': 'commodity' if _is_cm else ('japan' if _is_jp else 'etf')})
+            return out
+        finally:
+            try:
+                conn.close()
+            except Exception as e:
+                silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve', e)
+
     def get_unified_dashboard_data(self, watchlist: List[str] = None, category: str = None) -> List[Dict[str, Any]]:
         """
         [V8.1] 性能大修：SQL 级过滤 + 5秒缓存 + 批量历史查询
@@ -678,11 +802,18 @@ class DashboardAggregatorMixin:
                 # 改为「每只基金自身最新日期」，口径与 fund_basket_weights（DB 唯一权威）/
                 # market_data_service._get_futu_symbols 完全一致（单一权威）。
                 # [AI-2026-10-09] 原参照 sampler_service._load_db_basket 已随本地采样移除（分时归 ARM）。
+                # [AI-2026-12-08 东哥拍板] 补 fund_code IN (codes) 过滤：本函数已按 watchlist/category
+                # 过滤出 codes，但原 SQL 仍拉**全市场**篮子（68 个标的）。只看 161226 白银时，
+                # 无关的美股 ETF（ARKX/ARKQ/BOTZ/SMH…）也被塞进线程池 → 触发富途订阅/取价，
+                # cProfile 实测 7009ms 中 6505ms 耗在 68 次 as_completed 等待（真取价仅 341ms）。
+                # 按需收敛后：单只/分类只看自身篮子，全量刷新 codes=全量则行为不变。
+                _basket_ph = ",".join("?" for _ in codes)
                 basket_codes_df = pd.read_sql(
                     "SELECT b.fund_code, b.underlying_symbol FROM fund_basket_weights b "
                     "WHERE b.date = (SELECT MAX(date) FROM fund_basket_weights "
-                    "WHERE fund_code = b.fund_code)",
-                    conn)
+                    "WHERE fund_code = b.fund_code) "
+                    f"AND b.fund_code IN ({_basket_ph})",
+                    conn, params=codes)
                 funds_with_basket = set(basket_codes_df['fund_code'].tolist())
                 for _, r in basket_codes_df.iterrows():
                     basket_symbols_by_fund.setdefault(r['fund_code'], set()).add(r['underlying_symbol'])
@@ -716,6 +847,30 @@ class DashboardAggregatorMixin:
                         except Exception as e:
                             silent_failures.note('services.fund.dashboard_aggregator.get_unified_dashboard_data', e)
             _prof['realtime_quotes'] = _t.perf_counter()  # [埋点A] 实时价线程池段结束
+
+            # [AI-2026-12-08 东哥拍板] 本轮新浪快照：原循环内各基金各自 get_sina_quotes，
+            # 反复撞 3s 全局节流锁（cProfile 实测一轮 5 次共 13s ⇒ 逐基金 1.5~9s）。
+            # 按本轮 codes 一次性批量取，循环内只读快照；miss 才回退原函数。
+            # 一轮一个时点，同时消除同类基金的口径漂移。
+            _SNAP_NEEDED = []
+            if '161226' in codes:
+                _SNAP_NEEDED.append('nf_AG0')
+            if '159985' in codes:
+                _SNAP_NEEDED.append('nf_M0')
+            if any(c in ('513000', '513520', '159866', '513880', '513800') for c in codes):
+                _SNAP_NEEDED += ['znb_TOPIX', 'znb_NKY', 'hf_NK']
+            if _SNAP_NEEDED:
+                from arbcore.utils.sina_cache import get_sina_quotes as _get_sina_snap
+                _SINA_SNAP = _get_sina_snap(_SNAP_NEEDED)
+            else:
+                _SINA_SNAP = {}
+
+            def _sina_snap(sym):
+                _v = _SINA_SNAP.get(sym)
+                if _v:
+                    return _v
+                from arbcore.utils.sina_cache import get_sina_quotes as _get_sina_fb
+                return (_get_sina_fb([sym]) or {}).get(sym) or ''
 
             result = []
             # [AI-2026-10-06] 非交易日检测（60s 缓存）：节假日/周末汇率中间价未公布，整体跳过实时估值
@@ -958,7 +1113,7 @@ class DashboardAggregatorMixin:
                         if _jp_driver == 'TOPIX':
                             # 东证TOPIX：新浪 znb_TOPIX 现货（[1]=现价, [9]=昨收；兜底 现价-涨跌额）
                             from arbcore.utils.sina_cache import get_sina_quotes
-                            _raw_tp = (get_sina_quotes(['znb_TOPIX']) or {}).get('znb_TOPIX') or ''
+                            _raw_tp = _sina_snap('znb_TOPIX')
                             _tp = _raw_tp.split(',') if _raw_tp else []
                             tp_current = float(_tp[1]) if len(_tp) > 1 and _tp[1] else 0.0
                             tp_prev = float(_tp[9]) if len(_tp) > 9 and _tp[9] else (
@@ -1050,7 +1205,7 @@ class DashboardAggregatorMixin:
                             try:
                                 # [Plan C] 合并批量新浪：nf_AG0 走缓存，不再独立节流
                                 from arbcore.utils.sina_cache import get_sina_quotes
-                                _raw_map = get_sina_quotes(['nf_AG0'])
+                                _raw_map = {'nf_AG0': _sina_snap('nf_AG0')}
                                 raw = _raw_map.get('nf_AG0')
                                 if raw:
                                     parts = raw.split(',')
@@ -1276,7 +1431,7 @@ class DashboardAggregatorMixin:
                         # [优先级3] 降级：新浪 nf_M0 接口补充（稳健提取均价，避免 parts[9]/parts[28] 漂移为0）
                         if m_future_price <= 0 or m_settlement <= 0:
                             try:
-                                _raw_map = get_sina_quotes(['nf_M0'])
+                                _raw_map = {'nf_M0': _sina_snap('nf_M0')}
                                 _raw = _raw_map.get('nf_M0')
                                 if _raw:
                                     _p = _raw.split(',')
@@ -1596,7 +1751,7 @@ class DashboardAggregatorMixin:
                                     if _jp_driver == 'TOPIX':
                                         # 东证TOPIX：新浪 znb_TOPIX 现货（[1]=现价, [9]=昨收；兜底 现价-涨跌额）
                                         from arbcore.utils.sina_cache import get_sina_quotes
-                                        _raw_tp = (get_sina_quotes(['znb_TOPIX']) or {}).get('znb_TOPIX') or ''
+                                        _raw_tp = _sina_snap('znb_TOPIX')
                                         _tp = _raw_tp.split(',') if _raw_tp else []
                                         tp_current = float(_tp[1]) if len(_tp) > 1 and _tp[1] else 0.0
                                         tp_prev = float(_tp[9]) if len(_tp) > 9 and _tp[9] else (

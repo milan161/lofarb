@@ -45,7 +45,7 @@
             <span class="hd-rt-sub">{{ curveSub }}</span>
           </div>
           <v-chart v-if="chartTicks.length" class="hd-rt-chart" :option="rtChartOption" autoresize />
-          <div v-else class="hd-rt-empty">等待数据（盘中 15s 刷新，盘后/休市无实时点）</div>
+          <div v-else class="hd-rt-empty">{{ curveArmMissing ? 'ARM未采集（该基金不在分钟采样白名单）' : 'ARM分钟数据加载中…' }}</div>
         </div>
 
         <!-- woody实时估值（2026-10-08 东哥拍板：替换原「估值明细」表；[2026-12-06 东哥拍板] 标题「持仓实时估值」→「woody实时估值」，
@@ -123,7 +123,7 @@ import { TooltipComponent, GridComponent, LegendComponent } from 'echarts/compon
 import VChart from 'vue-echarts'
 import { useFundStore } from '../store'
 import { formatPrice, formatValuation, formatPremium, formatVolume, priceColor, shortDate } from '../utils'
-import { reconcileStaticVal, getRtPremiumTick, getHistoryCurve } from '../api'
+import { reconcileStaticVal, getMinuteCurve } from '../api'
 import { useValuationCalculator } from '../composables/useValuationCalculator'
 // [AI-2026-10-08] 持仓实时价表 = 与「实时估值」页同一个组件（格式/配色/排版唯一来源）
 import { RtHoldingTable } from './shared'
@@ -486,137 +486,56 @@ const fxRows = computed<any[]>(() => {
   }).filter(Boolean) as any[]
 })
 
-// ── 实时折价曲线（砸单口径，2026-12-06 东哥拍板）──
-// 3 条线：LOF价格 / 砸单开仓(LOF卖一/Safe−1) / 砸单平仓(LOF买一/Peg−1)，无 Smart 线（那两条在 8001）。
-// 弹窗打开期间 15s 轮询 /rt_premium_tick，关窗即停；点值变化才推点（盘后不动就不堆重复点），
-// localStorage 按基金+日期持久化，刷新页面曲线不丢。
-// [2026-12-07] 商品基金用 ref(参考溢价)/off(官方溢价) 两个字段；其它基金沿用 open(砸单开仓)/close(砸单平仓)
-interface RtTick { t: string; price: number | null; open: number | null; close: number | null; ref?: number | null; off?: number | null; prem?: number | null }
-// [2026-12-07 晚 东哥拍板] QDII日本历史溢价曲线：无分钟点，走 unified_fund_history 每日15:00一行，
-//   X 轴=近30交易日日期、Y 左=LOF收盘价、Y 右=同日溢价(price/nav−1)。盘后复盘用，非盘中实时。
-const rtTicks = ref<RtTick[]>([])
-// [2026-12-07 东哥拍板] 商品基金历史折价曲线回放：盘后/未开盘无实时点时，
-//   回放 fund_intraday_quotes 最近交易日分钟快照（口径与实时完全一致），让曲线始终可见。
-//   实时点一到（≥2点）自动切回实时；回放点不入 localStorage（历史数据稳定，每次现拉）。
-const replayTicks = ref<RtTick[]>([])
-const replayDate = ref('')
+// ── ARM 分钟折价曲线（2026-12-08 东哥拍板：废弃 15s 本地轮询 + localStorage 累积）──
+// 数据源统一走 /minute_curve（后端按基金类型组装 v1/v2 口径，内置盘中按需同步 60s 节流）。
+// 曲线从 09:30 连续到 15:00，不依赖是否打开页面、不依赖浏览器缓存；关窗即停轮询。
+// 不在 ARM 采集白名单的基金 → arm_missing=true → 显示「ARM未采集」空白，不造假。
+// v1/v2 口径（后端已组装）：商品=参考/官方溢价、日本=单线溢价、其它=砸单开仓/平仓。
+interface RtTick { t: string; price: number | null; v1: number | null; v2: number | null }
+const chartTicks = ref<RtTick[]>([])
+const curveDate = ref('')
+const curveArmMissing = ref(false)
 let rtTimer: ReturnType<typeof setInterval> | null = null
-let rtLastPushAt = 0
-const RT_LS_KEY = 'lofarb_rt_prem_curve_v1'
-const RT_MAX_TICKS = 1200
 
-// 商品基金：只有 A 股交易时段(工作日 09:30–15:00)且有≥2点才算"实时曲线"；
-//   盘后实时端点仍返回单点(LOF收盘盘口保留)，单点画不出线且会盖住回放 ⇒ 盘后一律用历史回放。
-const inASHareSession = () => {
-  const n = new Date()
-  const day = n.getDay()
-  if (day === 0 || day === 6) return false
-  const hm = n.getHours() * 100 + n.getMinutes()
-  return hm >= 930 && hm <= 1500
-}
-// [2026-12-07 东哥拍板] 日本与商品统一：盘中≥2点且在A股时段用实时；盘后/无实时点回退历史回放。
-//   （日本 rtTicks 由 getRtPremiumTick 的 rt_premium 装 open 位；盘后该值 None ⇒ 自然回退）
-const hasLiveCurve = computed(() => rtTicks.value.length >= 2
-  && (!isCommodityFund.value && !isJapanFund.value || inASHareSession()))
-const _useReplay = computed(() => (isCommodityFund.value || isJapanFund.value) && !hasLiveCurve.value)
-const chartTicks = computed<RtTick[]>(() => _useReplay.value ? replayTicks.value : rtTicks.value)
-const isReplay = computed(() => _useReplay.value && replayTicks.value.length > 0)
-const curveTitle = computed(() => {
-  if (isJapanFund.value) return isReplay.value
-    ? `历史溢价曲线回放 · ${replayDate.value}`
-    : '实时溢价曲线（期货成交价）'
-  if (isCommodityFund.value) return isReplay.value
-    ? `历史折价曲线回放（参考/官方口径）· ${replayDate.value}`
-    : '实时折价曲线（参考/官方口径）'
-  return '实时折价曲线（砸单口径）'
-})
-const curveSub = computed(() => {
-  if (isJapanFund.value) return isReplay.value
-    ? '实时溢价 = 现价/期货估值−1 · 历史回放（ARM分钟或近30日日线）'
-    : '实时溢价 = LOF卖一/NK·TOPIX期货估值−1（右轴） · 15s/点'
-  if (isCommodityFund.value) return isReplay.value
-    ? '参考溢价 = 现价/参考估值−1 · 官方溢价 = 现价/官方估值−1 · 分钟快照回放'
-    : '参考溢价 = 现价/参考估值−1 · 官方溢价 = 现价/官方估值−1 · 15s/点'
-  return '开仓 = LOF卖一/Safe−1 · 平仓 = LOF买一/Peg−1 · 15s/点'
-})
-
-const _todayStr = () => {
-  const d = new Date()
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
-}
-const rtSaveLS = () => {
-  try {
-    localStorage.setItem(RT_LS_KEY, JSON.stringify({ code: props.fundCode, date: _todayStr(), ticks: rtTicks.value.slice(-RT_MAX_TICKS) }))
-  } catch {}
-}
-const rtLoadLS = () => {
-  rtTicks.value = []
-  rtLastPushAt = 0
-  try {
-    const raw = localStorage.getItem(RT_LS_KEY)
-    if (!raw) return
-    const obj = JSON.parse(raw)
-    if (obj?.code === props.fundCode && obj?.date === _todayStr() && Array.isArray(obj.ticks)) {
-      rtTicks.value = obj.ticks.slice(-RT_MAX_TICKS)
-      if (rtTicks.value.length) rtLastPushAt = Date.now()
-    }
-  } catch {}
-}
 const rtFetch = async () => {
   if (!props.fundCode) return
+  const code = props.fundCode
   try {
-    const res = await getRtPremiumTick(props.fundCode)
+    const res = await getMinuteCurve(code)
+    if (code !== props.fundCode) return // 切换基金竞态：旧请求丢弃
     const d = res.data?.data
     if (!d) return
-    if (d.fund_code && d.fund_code !== props.fundCode) return // 切换基金竞态：旧请求丢弃
-    // [2026-12-07 东哥拍板] 商品看 ref/off 两条；日本只有一条实时溢价（后端装 ref_premium）；
-    //   其它看 open/close。三者全空才算空帧。
-    const _cmd = isCommodityFund.value
-    const _jp = isJapanFund.value
-    const _v1 = (_cmd || _jp) ? d.ref_premium : d.open_premium
-    const _v2 = _cmd ? d.off_premium : (_jp ? null : d.close_premium)
-    if (d.lof_price == null && _v1 == null && _v2 == null) return // 空帧不推点
-    const last = rtTicks.value[rtTicks.value.length - 1]
-    const changed = !last || last.price !== d.lof_price || last.open !== _v1 || last.close !== _v2
-    if (changed || Date.now() - rtLastPushAt > 120000) {
-      rtTicks.value.push({ t: d.time, price: d.lof_price, open: _v1, close: _v2 })
-      rtLastPushAt = Date.now()
-      if (rtTicks.value.length > RT_MAX_TICKS) rtTicks.value.splice(0, rtTicks.value.length - RT_MAX_TICKS)
-      rtSaveLS()
+    if (d.arm_missing) {
+      curveArmMissing.value = true
+      chartTicks.value = []
+      return
     }
-  } catch {}
-}
-// [2026-12-07 东哥拍板] 拉历史曲线回放：商品=最近交易日分钟快照；日本=优先ARM分钟(12-08起)、无则近30日日线。
-//   两种日本模式(japan_minute/japan)都返回 prem 字段，前端统一装 open 位画一条溢价线。
-const replayFetch = async () => {
-  replayTicks.value = []
-  replayDate.value = ''
-  if (!(isCommodityFund.value || isJapanFund.value) || !props.fundCode) return
-  try {
-    const res = await getHistoryCurve(props.fundCode)
-    const d = res.data?.data
-    if (d?.ok && Array.isArray(d.points) && d.points.length) {
-      replayDate.value = d.date || ''
-      const _japan = d.mode === 'japan' || d.mode === 'japan_minute'
-      replayTicks.value = d.points.map((p: any) => ({
-        // 复用 open/close 数据位：商品装参考/官方溢价，日本（分钟/日线两模式）装溢价(→open)、close 置空
-        t: p.t, price: p.price,
-        open: _japan ? p.prem : p.ref,
-        close: _japan ? null : p.off,
-        prem: _japan ? p.prem : null,
-      }))
-    }
+    curveArmMissing.value = false
+    curveDate.value = d.date || ''
+    chartTicks.value = (d.points || []).map((p: any) => ({ t: p.t, price: p.price, v1: p.v1, v2: p.v2 }))
   } catch {}
 }
 const rtStop = () => { if (rtTimer) { clearInterval(rtTimer); rtTimer = null } }
 const rtStart = () => {
   rtStop()
-  rtLoadLS()
-  replayFetch()   // 商品基金拉历史回放（盘后无实时点时兜底显示）
+  chartTicks.value = []
+  curveArmMissing.value = false
   rtFetch()
-  rtTimer = setInterval(rtFetch, 15000)
+  rtTimer = setInterval(rtFetch, 60000)  // 分钟点，60s 拉一次即可；盘中后端内置按需同步
 }
+
+const curveTitle = computed(() => {
+  if (curveArmMissing.value) return '折价曲线'
+  if (isJapanFund.value) return `ARM分钟溢价曲线 · ${curveDate.value}`
+  if (isCommodityFund.value) return `ARM分钟折价曲线（参考/官方口径）· ${curveDate.value}`
+  return `ARM分钟折价曲线（砸单口径）· ${curveDate.value}`
+})
+const curveSub = computed(() => {
+  if (curveArmMissing.value) return ''
+  if (isJapanFund.value) return '溢价 = 现价/期货估值−1 · ARM 分钟点，全天连续'
+  if (isCommodityFund.value) return '参考 = 现价/参考估值−1 · 官方 = 现价/官方估值−1 · ARM 分钟点'
+  return '开仓 = LOF卖一/Safe−1 · 平仓 = LOF买一/Peg−1 · ARM 分钟点'
+})
 
 const rtChartOption = computed(() => ({
   grid: { left: 56, right: 56, top: 28, bottom: 24 },
@@ -627,22 +546,18 @@ const rtChartOption = computed(() => ({
     { type: 'value', scale: true, axisLabel: { fontSize: 10, color: '#6b7d70' }, splitLine: { lineStyle: { color: '#eef2ef' } } },
     { type: 'value', scale: true, position: 'right', axisLabel: { fontSize: 10, color: '#6b7d70', formatter: (v: number) => v.toFixed(2) + '%' }, splitLine: { show: false } },
   ],
-  // [2026-12-07 东哥拍板] 商品画「参考溢价(红)/官方溢价(绿)」两线、其它画「砸单开仓(红)/砸单平仓(绿)」——
-  //   数据位复用 open/close（rtFetch 已按基金分支装入 ref/off），仅图例名与配色按口径切换。
-  //   [2026-12-07 晚 东哥] 商品两线原为蓝/黑，改红/绿便于区分（红=参考溢价现行价口径、绿=官方溢价结算口径）。
+  // v1/v2 已在后端按基金类型组装；前端仅按类型切图例名与配色。
   series: [
     { name: 'LOF价格', type: 'line', yAxisIndex: 0, data: chartTicks.value.map(p => p.price), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#3b82f6' }, itemStyle: { color: '#3b82f6' } },
     ...(isJapanFund.value
-      // [2026-12-07 东哥拍板] QDII日本只画一条溢价线：盘中=实时溢价(期货成交价)、盘后=历史溢价，
-      //   期货流动性好不区分开/平仓，无参考/官方双口径（区别于商品）。
-      ? [{ name: isReplay.value ? '历史溢价' : '实时溢价', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.open), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#d92b2b' }, itemStyle: { color: '#d92b2b' } }]
+      ? [{ name: 'ARM分钟溢价', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.v1), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#d92b2b' }, itemStyle: { color: '#d92b2b' } }]
       : [
           isCommodityFund.value
-            ? { name: '参考溢价', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.open), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#d92b2b' }, itemStyle: { color: '#d92b2b' } }
-            : { name: '砸单开仓线', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.open), showSymbol: false, connectNulls: false, lineStyle: { width: 1.4, type: 'dashed', color: '#ef4444' }, itemStyle: { color: '#ef4444' } },
+            ? { name: '参考溢价', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.v1), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#d92b2b' }, itemStyle: { color: '#d92b2b' } }
+            : { name: '砸单开仓线', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.v1), showSymbol: false, connectNulls: false, lineStyle: { width: 1.4, type: 'dashed', color: '#ef4444' }, itemStyle: { color: '#ef4444' } },
           isCommodityFund.value
-            ? { name: '官方溢价', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.close), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#16a34a' }, itemStyle: { color: '#16a34a' } }
-            : { name: '砸单平仓线', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.close), showSymbol: false, connectNulls: false, lineStyle: { width: 1.4, type: 'dashed', color: '#22c55e' }, itemStyle: { color: '#22c55e' } },
+            ? { name: '官方溢价', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.v2), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#16a34a' }, itemStyle: { color: '#16a34a' } }
+            : { name: '砸单平仓线', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.v2), showSymbol: false, connectNulls: false, lineStyle: { width: 1.4, type: 'dashed', color: '#22c55e' }, itemStyle: { color: '#22c55e' } },
         ]),
   ],
 }))
@@ -665,7 +580,7 @@ watch([() => props.show, () => props.fundCode], ([v]) => {
     vc.fundCode.value = props.fundCode
     vc.fetchValuationMeta()
     vc.startPolling()
-    rtStart()   // [2026-12-06] 实时折价曲线 15s 轮询随弹窗开关
+    rtStart()   // [2026-12-08] ARM 分钟折价曲线随弹窗开关（60s 拉一次，不再 15s 本地轮询）
   }
 })
 

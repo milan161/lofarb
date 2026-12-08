@@ -4,7 +4,7 @@
  * Analysis.vue 和 LazyMode.vue 共用此 composable，
  * 统一管理：
  * - reactive 状态（meta, depth, simLofPrice, testEtfPrices 等）
- * - computed 属性（etfVal, futCalibVal, pureFutVal 等）
+ * - computed 属性（etfVal 等）
  * - 数据获取（fetchValuationMeta, fetchRealtimeDepth）
  * - 轮询控制（startPolling / stopPolling）
  *
@@ -13,7 +13,7 @@
  * - ETF价 → quoteObj.bid（买一价）
  */
 import { ref, computed, reactive, watch, onMounted } from 'vue'
-import { getFundValuationMeta, getRealtimeQuote, getRealtimeCalc, getRealtimeFuturesCalc } from '../api'
+import { getFundValuationMeta, getRealtimeQuote, getRealtimeCalc } from '../api'
 
 export function useValuationCalculator() {
   // ============================================================
@@ -35,19 +35,13 @@ export function useValuationCalculator() {
   })
   const simLofPrice = ref(0)
   const testEtfPrices = reactive<Record<string, number>>({})
-  const testFutPrice = ref(0)
-  const testFutCalib = ref(1.0)
   const latestExchangeRateInput = ref(0)
   const isLofPriceInitialized = ref(false)
   const isHedgePriceInitialized = ref(false)
-  const showFutCalib = ref(false)
-  const showPureFut = ref(false)
 
   // LOF 买入股数（Analysis.vue 原名 targetCapitalEtf, LazyMode.vue 原名 targetLofQty）
   // [AI-2026-07-20] 默认改为 100 股（实盘测试用小单，避免误下大单）
   const targetLofQty = ref(100)
-  const targetLotsFuture = ref(1)
-  const targetLotsPureFuture = ref(1)
 
   // ============================================================
   // 3. Computed 属性
@@ -86,23 +80,6 @@ export function useValuationCalculator() {
     if (!isSilver.value) return 0
     if (ag0Val.value <= 0 || simLofPrice.value <= 0) return 0
     return (simLofPrice.value / ag0Val.value - 1) * 100
-  })
-
-  /** [AI-2026-07-29] 是否为 QDII日本基金（纯期货估值，无需ETF/NKY盘口）
-   *  改读 category（业务分类），与 valuation_method 估值词表(etf/basket/index)解耦，单一真相源 */
-  const isQDIIJapan = computed(() => {
-    const category = meta.value?.fund_config?.category || ''
-    return category === 'QDII日本'
-  })
-
-  // [AI-2026-07-23] QDII日本基金默认显示纯期货估值
-  onMounted(() => {
-    if (isQDIIJapan.value) {
-      showPureFut.value = true
-    }
-  })
-  watch(isQDIIJapan, (val) => {
-    if (val) showPureFut.value = true
   })
 
   /** 基础仓位比率 */
@@ -344,12 +321,6 @@ export function useValuationCalculator() {
   // [AI-2026-08-05] etfVal 改为后端封装驱动（recalcBackend 填充），删除前端手算公式。
   const etfVal = ref(0)
 
-  // [AI-2026-08-05] futCalibVal 改为后端封装驱动（recalcBackend 填充），删除前端手算公式。
-  const futCalibVal = ref(0)
-
-  // [AI-2026-08-05] pureFutVal 改为后端封装驱动（recalcBackend 填充），删除前端手算公式。
-  const pureFutVal = ref(0)
-
   // [AI-2026-08-05] 后端封装估值重算：把当前手填 what-if 输入发往 canonical 引擎，回填三个估值 ref。
   // 失败策略：后端 422/缺数据 → 置 0（模板显示 '-'）；网络异常 → 保留上次好值（绝不兜底假数）。
   let recalcTimer: any = null
@@ -372,29 +343,6 @@ export function useValuationCalculator() {
         if (r.data.status === 'ok' && r.data.rt_val && r.data.rt_val > 0) etfVal.value = r.data.rt_val
         else etfVal.value = 0
       }
-      // 期货校准模式
-      if (showFutCalib.value && isComplexCategory.value) {
-        const fp = parseFloat(testFutPrice.value as any)
-        const cb = parseFloat(testFutCalib.value as any)
-        if (fp > 0 && cb > 0) {
-          const r = await getRealtimeFuturesCalc({
-            code, mode: 'calib', futures_price: fp, calibration: cb, lof_price: lof, fx,
-          })
-          if (r.data.status === 'ok' && r.data.rt_val && r.data.rt_val > 0) futCalibVal.value = r.data.rt_val
-          else futCalibVal.value = 0
-        } else futCalibVal.value = 0
-      }
-      // 纯期货模式
-      if (showPureFut.value && isComplexCategory.value) {
-        const fp = parseFloat(testFutPrice.value as any)
-        if (fp > 0) {
-          const r = await getRealtimeFuturesCalc({
-            code, mode: 'pure', futures_price: fp, lof_price: lof, fx,
-          })
-          if (r.data.status === 'ok' && r.data.rt_val && r.data.rt_val > 0) pureFutVal.value = r.data.rt_val
-          else pureFutVal.value = 0
-        } else pureFutVal.value = 0
-      }
     } catch (e) {
       // 网络异常：保留上次好值，不兜底
       console.warn('[recalcBackend] 后端估值请求失败，保留上次结果', e)
@@ -403,39 +351,15 @@ export function useValuationCalculator() {
 
   // 手动输入 → 防抖重算（轮询由 pollRealtime 直接调 recalcBackend 实时刷新）
   watch(
-    [() => testFutPrice.value, () => testFutCalib.value, () => simLofPrice.value, () => latestExchangeRateInput.value],
+    [() => simLofPrice.value, () => latestExchangeRateInput.value],
     () => scheduleRecalc(),
   )
   watch(testEtfPrices, () => scheduleRecalc(), { deep: true })
-  // 面板切换（期货校准/纯期货显隐、复杂分类）立即重算
-  watch([showFutCalib, showPureFut, isComplexCategory], () => scheduleRecalc())
 
   /** ETF 实时溢价率 */
   const derivedEtfPremium = computed(() => {
     if (etfVal.value <= 0 || simLofPrice.value <= 0) return 0
     return (simLofPrice.value / etfVal.value - 1) * 100
-  })
-
-  /** 期货校准溢价率 */
-  const derivedFutPremium = computed(() => {
-    if (futCalibVal.value <= 0 || simLofPrice.value <= 0) return 0
-    return (simLofPrice.value / futCalibVal.value - 1) * 100
-  })
-
-  /** 纯期货溢价率 */
-  const derivedPureFutPremium = computed(() => {
-    if (pureFutVal.value <= 0 || simLofPrice.value <= 0) return 0
-    return (simLofPrice.value / pureFutVal.value - 1) * 100
-  })
-
-  /** 等价 ETF 价格（期货校准后） */
-  const equivEtfPrice = computed(() => {
-    const futPrice = parseFloat(testFutPrice.value as any) || 0
-    const calib = parseFloat(testFutCalib.value as any) || 0
-    if (futPrice > 0 && calib > 0) {
-      return futPrice / calib
-    }
-    return 0
   })
 
   /** 投入金额（从 LOF 股数反算） */
@@ -509,75 +433,7 @@ export function useValuationCalculator() {
     }
   })
 
-  /** 期货校准对冲数量 */
-  const lofQtyFuture = computed(() => {
-    if (targetLotsFuture.value <= 0 || !meta.value || !meta.value.base_data) return null
-    const bd = meta.value.base_data
-    const cfg = meta.value.fund_config
-    const etfHedge = parseFloat(bd.hedge) || 0
-    const calib = parseFloat(testFutCalib.value as any) || 1.0
-
-    let multiplier = 1
-    const tradeFutureSym = cfg.trade_future || ''
-    if (tradeFutureSym.includes('MGC')) multiplier = 10
-    else if (tradeFutureSym.includes('GC')) multiplier = 100
-    else if (tradeFutureSym.includes('MCL')) multiplier = 100
-    else if (tradeFutureSym.includes('CL')) multiplier = 1000
-    else if (tradeFutureSym.includes('MNQ')) multiplier = 2
-    else if (tradeFutureSym.includes('NQ')) multiplier = 20
-    else if (tradeFutureSym.includes('MES')) multiplier = 5
-    else if (tradeFutureSym.includes('ES')) multiplier = 50
-    else if (tradeFutureSym.toUpperCase().includes('AG')) multiplier = 15
-
-    // [AI-2026-07-12] 用四舍五入取整 GLD 股数（Woody 基准），避免浮点漂移
-    const gldSharesPerContract = Math.round(calib * multiplier)
-    const displayHedgeValue = etfHedge * gldSharesPerContract
-    if (displayHedgeValue <= 0) return null
-
-    const rawLofQty = targetLotsFuture.value * displayHedgeValue
-    const finalLofQty = Math.round(rawLofQty / 100) * 100
-    const pos = positionRatio.value
-    // [AI-2026-08-06] 对冲敞口必须用净值 NAV（不是 LOF 市价）——与 etf_hedge 路径保持一致
-    const baseNav = parseFloat(bd.nav) || simLofPrice.value
-    const exposure = finalLofQty * baseNav * pos
-
-    return { lofQty: finalLofQty, hedgeValue: displayHedgeValue, exposure }
-  })
-
-  /** 纯期货对冲数量 */
-  const lofQtyPureFuture = computed(() => {
-    if (targetLotsPureFuture.value <= 0 || !meta.value || !meta.value.base_data) return null
-    const bd = meta.value.base_data
-    const cfg = meta.value.fund_config
-    const etfHedge = parseFloat(bd.hedge) || 0
-    const calib = parseFloat(bd.calibration) || 1.0
-
-    let multiplier = 1
-    const tradeFutureSym = cfg.trade_future || ''
-    if (tradeFutureSym.includes('MGC')) multiplier = 10
-    else if (tradeFutureSym.includes('GC')) multiplier = 100
-    else if (tradeFutureSym.includes('MCL')) multiplier = 100
-    else if (tradeFutureSym.includes('CL')) multiplier = 1000
-    else if (tradeFutureSym.includes('MNQ')) multiplier = 2
-    else if (tradeFutureSym.includes('NQ')) multiplier = 20
-    else if (tradeFutureSym.includes('MES')) multiplier = 5
-    else if (tradeFutureSym.includes('ES')) multiplier = 50
-    else if (tradeFutureSym.toUpperCase().includes('AG')) multiplier = 15
-
-    // [AI-2026-07-12] 与期货校准保持一致，用四舍五入取整 GLD 股数
-    const gldSharesPerContract = Math.round(calib * multiplier)
-    const displayHedgeValue = etfHedge * gldSharesPerContract
-    if (displayHedgeValue <= 0) return null
-
-    const finalLofQty = Math.round((targetLotsPureFuture.value * displayHedgeValue) / 100) * 100
-    const pos = positionRatio.value
-    // [AI-2026-08-06] 对冲敞口必须用净值 NAV（不是 LOF 市价）——与 etf_hedge 路径保持一致
-    const baseNav = parseFloat(bd.nav) || simLofPrice.value
-    const exposure = finalLofQty * baseNav * pos
-
-    return { lofQty: finalLofQty, hedgeValue: displayHedgeValue, exposure }
-  })
-
+// [2026-12-08] lofQtyFuture/lofQtyPureFuture 期货对冲数量计算已删除（woody 遗留，实盘走 HRV 反算）
   // ============================================================
   // 6. 数据获取
   // ============================================================
@@ -667,7 +523,6 @@ export function useValuationCalculator() {
         }
 
         const bd = res.data.base_data
-        testFutCalib.value = bd.calibration || 1.0
 
         // [AI-2026-07-08] 修复：LOF 价兜底用 卖一价(ask) > depth.price > currentPrice > t1 > close
         if (!isLofPriceInitialized.value) {
@@ -771,16 +626,10 @@ export function useValuationCalculator() {
     depth,
     simLofPrice,
     testEtfPrices,
-    testFutPrice,
-    testFutCalib,
     latestExchangeRateInput,
     isLofPriceInitialized,
     isHedgePriceInitialized,
-    showFutCalib,
-    showPureFut,
     targetLofQty,
-    targetLotsFuture,
-    targetLotsPureFuture,
 
     // Computed
     isCashManagement,
@@ -788,7 +637,6 @@ export function useValuationCalculator() {
     isSilver,
     ag0Val,
     ag0Premium,
-    isQDIIJapan,
     positionRatio,
     uniqueValuationSymbols,
     holdingRows,
@@ -796,16 +644,9 @@ export function useValuationCalculator() {
     localDepthSource,
     rateHeaderName,
     etfVal,
-    futCalibVal,
-    pureFutVal,
     derivedEtfPremium,
-    derivedFutPremium,
-    derivedPureFutPremium,
-    equivEtfPrice,
     syncedCapital,
     lofQtyEtf,
-    lofQtyFuture,
-    lofQtyPureFuture,
 
     // Data fetching
     fetchRealtimeDepth,

@@ -472,216 +472,8 @@
         </div>
       </div>
 
-      <!-- Panel 2: 期货校准估值 + 对冲数量 -->
-      <div
-        v-if="calc.showFutCalib.value && calc.isComplexCategory.value"
-        style="background: var(--co-surface-2); padding: 8px 14px; border-radius: 8px; border: 1px solid var(--co-border); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05)"
-      >
-        <div
-          style="display: flex; align-items: center; justify-content: flex-start; gap: 12px; width: 100%"
-        >
-          <!-- 左侧 -->
-          <div style="flex: 1; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-            <span style="font-size: 14px; font-weight: bold; color: var(--co-accent-text); width: 95px"
-              >期货校准估值</span
-            >
-            <span style="color: var(--co-accent-text); font-size: 14px; font-weight: bold"
-              >{{ calc.meta.value?.fund_config?.trade_future }}:</span
-            >
-            <input
-              type="number"
-              :value="calc.testFutPrice.value"
-              @input="onFutPriceInput"
-              step="0.01"
-              style="width: 75px; padding: 3px; font-size: 14px; font-family: var(--co-font-mono); border: 1px solid var(--co-border); border-radius: 4px; color: var(--co-accent-text); font-weight: bold; text-align: center"
-            />
-            <span style="color: var(--co-text-2); font-size: 13px; font-weight: bold; margin-left: 4px"
-              >校准:</span
-            >
-            <input
-              type="number"
-              :value="calc.testFutCalib.value"
-              @input="onFutCalibInput"
-              step="0.0001"
-              style="width: 60px; padding: 3px; font-size: 13px; font-family: var(--co-font-mono); border: 1px solid var(--co-border); border-radius: 4px; text-align: center"
-            />
-          </div>
+      <!-- [2026-12-08] Panel2/3 期货估值卡片(woody 遗留)已删除 -->
 
-          <n-divider vertical style="margin: 0" />
-
-          <!-- 中间 估值 & 溢价 -->
-          <div
-            style="width: 220px; display: flex; align-items: center; gap: 6px; justify-content: center"
-          >
-            <span style="color: var(--co-text-2); font-size: 14px; font-weight: bold">估值:</span>
-            <span
-              style="font-size: 15px; font-weight: bold; color: var(--co-accent-text); font-family: var(--co-font-mono); width: 65px; text-align: left"
-              >{{ calc.futCalibVal.value > 0 ? calc.futCalibVal.value.toFixed(4) : '-' }}</span
-            >
-            <span style="color: var(--co-text-2); font-size: 14px; font-weight: bold">溢价:</span>
-            <span
-              :style="{
-                fontSize: '16px',
-                fontWeight: 'bold',
-                color: calc.derivedFutPremium.value > 0 ? 'var(--co-up)' : 'var(--co-down)',
-                fontFamily: 'var(--co-font-mono)',
-                width: '60px',
-                textAlign: 'left',
-              }"
-            >
-              {{
-                calc.futCalibVal.value > 0 && calc.simLofPrice.value > 0
-                  ? (calc.derivedFutPremium.value > 0 ? '+' : '') +
-                    calc.derivedFutPremium.value.toFixed(3) +
-                      '%'
-                  : '-'
-              }}
-            </span>
-          </div>
-
-          <n-divider vertical style="margin: 0" />
-
-          <!-- 右侧 交易 -->
-          <div style="flex: 1.2; display: flex; align-items: center; gap: 4px; flex-wrap: wrap">
-            <span style="font-size: 13px; color: var(--co-text-2)">交易</span>
-            <input
-              type="number"
-              :value="calc.targetLotsFuture.value"
-              @input="onTargetLotsFutureInput"
-              step="1"
-              style="width: 65px; padding: 2px 4px; font-size: 13px; font-family: var(--co-font-mono); border: 1px solid var(--co-border); border-radius: 4px; font-weight: bold; text-align: center; color: var(--co-text-2)"
-            />
-            <span style="font-size: 13px; color: var(--co-text-2)">手期货 → 对应LOF</span>
-            <span
-              style="font-size: 14px; color: var(--co-up); font-weight: bold; font-family: var(--co-font-mono)"
-              >{{ calc.lofQtyFuture.value ? calc.lofQtyFuture.value.lofQty : '-' }}</span
-            >
-            <span style="font-size: 13px; color: var(--co-text-2)">股</span>
-          </div>
-        </div>
-        <div
-          style="display: flex; justify-content: center; gap: 24px; font-size: 11px; color: var(--co-text-3); margin-top: 3px"
-        >
-          <span
-            >对冲值:
-            <span style="color: var(--co-accent-text); font-family: var(--co-font-mono)">{{
-              calc.lofQtyFuture.value ? calc.lofQtyFuture.value.hedgeValue.toFixed(4) : '-'
-            }}</span></span
-          >
-          <span
-            >敞口:
-            <span style="color: var(--co-accent-text); font-family: var(--co-font-mono)">{{
-              calc.lofQtyFuture.value ? calc.lofQtyFuture.value.exposure.toFixed(2) : '-'
-            }}元</span></span
-          >
-          <span
-            >校准ETF:
-            <span style="color: var(--co-accent-text); font-family: var(--co-font-mono)">{{
-              calc.equivEtfPrice.value > 0 ? calc.equivEtfPrice.value.toFixed(3) : '-'
-            }}</span></span
-          >
-        </div>
-      </div>
-
-      <!-- Panel 3: 纯期货估值 + 对冲数量 -->
-      <div
-        v-if="calc.showPureFut.value && calc.isComplexCategory.value"
-        style="background: var(--co-surface-2); padding: 8px 14px; border-radius: 8px; border: 1px solid var(--co-border); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05)"
-      >
-        <div
-          style="display: flex; align-items: center; justify-content: flex-start; gap: 12px; width: 100%"
-        >
-          <div style="flex: 1; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-            <span style="font-size: 14px; font-weight: bold; color: var(--co-accent-text); width: 95px"
-              >纯期货估值</span
-            >
-            <span style="color: var(--co-accent-text); font-size: 14px; font-weight: bold"
-              >{{ calc.meta.value?.fund_config?.trade_future }}:</span
-            >
-            <input
-              type="number"
-              :value="calc.testFutPrice.value"
-              @input="onFutPriceInput"
-              step="0.01"
-              style="width: 75px; padding: 3px; font-size: 14px; font-family: var(--co-font-mono); border: 1px solid var(--co-border); border-radius: 4px; color: var(--co-accent-text); font-weight: bold; text-align: center"
-            />
-          </div>
-
-          <n-divider vertical style="margin: 0" />
-
-          <div
-            style="width: 220px; display: flex; align-items: center; gap: 6px; justify-content: center"
-          >
-            <span style="color: var(--co-text-2); font-size: 14px; font-weight: bold">估值:</span>
-            <span
-              style="font-size: 15px; font-weight: bold; color: var(--co-text); font-family: var(--co-font-mono); width: 65px; text-align: left"
-              >{{
-                calc.pureFutVal.value > 0 ? calc.pureFutVal.value.toFixed(4) : '-'
-              }}</span
-            >
-            <span style="color: var(--co-text-2); font-size: 14px; font-weight: bold">溢价:</span>
-            <span
-              :style="{
-                fontSize: '16px',
-                fontWeight: 'bold',
-                color: calc.derivedPureFutPremium.value > 0 ? 'var(--co-up)' : 'var(--co-down)',
-                fontFamily: 'var(--co-font-mono)',
-                width: '60px',
-                textAlign: 'left',
-              }"
-            >
-              {{
-                calc.pureFutVal.value > 0 && calc.simLofPrice.value > 0
-                  ? (calc.derivedPureFutPremium.value > 0 ? '+' : '') +
-                    calc.derivedPureFutPremium.value.toFixed(3) +
-                      '%'
-                  : '-'
-              }}
-            </span>
-          </div>
-
-          <n-divider vertical style="margin: 0" />
-
-          <div style="flex: 1.2; display: flex; align-items: center; gap: 4px; flex-wrap: wrap">
-            <span style="font-size: 13px; color: var(--co-text-2)">交易</span>
-            <input
-              type="number"
-              :value="calc.targetLotsPureFuture.value"
-              @input="onTargetLotsPureFutureInput"
-              step="1"
-              style="width: 65px; padding: 2px 4px; font-size: 13px; font-family: var(--co-font-mono); border: 1px solid var(--co-border); border-radius: 4px; font-weight: bold; text-align: center; color: var(--co-text-2)"
-            />
-            <span style="font-size: 13px; color: var(--co-text-2)">手期货 → 对应LOF</span>
-            <span
-              style="font-size: 14px; color: var(--co-up); font-weight: bold; font-family: var(--co-font-mono)"
-              >{{
-                calc.lofQtyPureFuture.value ? calc.lofQtyPureFuture.value.lofQty : '-'
-              }}</span
-            >
-            <span style="font-size: 13px; color: var(--co-text-2)">股</span>
-          </div>
-        </div>
-        <div
-          style="display: flex; justify-content: center; gap: 24px; font-size: 11px; color: var(--co-text-3); margin-top: 3px"
-        >
-          <span
-            >对冲值:
-            <span style="color: var(--co-accent-text); font-family: var(--co-font-mono)">{{
-              calc.lofQtyPureFuture.value
-                ? calc.lofQtyPureFuture.value.hedgeValue.toFixed(4)
-                : '-'
-            }}</span></span
-          >
-          <span
-            >敞口:
-            <span style="color: var(--co-accent-text); font-family: var(--co-font-mono)">{{
-              calc.lofQtyPureFuture.value
-                ? calc.lofQtyPureFuture.value.exposure.toFixed(2)
-                : '-'
-            }}元</span></span
-          >
-        </div>
-      </div>
     </div>
   </div>
 </template>
@@ -690,7 +482,7 @@
 /**
  * ValuationCalculator - 共享实时估值计算器组件
  *
- * 封装 T-2/T-1/实时数据行 + ETF估值 + 期货校准 + 纯期货面板。
+ * 封装 T-2/T-1/实时数据行 + ETF估值面板。
  * 通过 defineExpose 暴露内部 composable 状态，供父页面通过模板 ref 访问。
  *
  * 用法：
@@ -740,29 +532,9 @@ const onEtfPriceInput = (sym: string, e: Event) => {
   if (!isNaN(val)) calc.testEtfPrices[sym] = val
 }
 
-const onFutPriceInput = (e: Event) => {
-  const val = parseFloat((e.target as HTMLInputElement).value)
-  if (!isNaN(val)) calc.testFutPrice.value = val
-}
-
-const onFutCalibInput = (e: Event) => {
-  const val = parseFloat((e.target as HTMLInputElement).value)
-  if (!isNaN(val)) calc.testFutCalib.value = val
-}
-
 const onTargetLofQtyInput = (e: Event) => {
   const val = parseInt((e.target as HTMLInputElement).value, 10)
   if (!isNaN(val) && val >= 0) calc.targetLofQty.value = val
-}
-
-const onTargetLotsFutureInput = (e: Event) => {
-  const val = parseInt((e.target as HTMLInputElement).value, 10)
-  if (!isNaN(val) && val >= 0) calc.targetLotsFuture.value = val
-}
-
-const onTargetLotsPureFutureInput = (e: Event) => {
-  const val = parseInt((e.target as HTMLInputElement).value, 10)
-  if (!isNaN(val) && val >= 0) calc.targetLotsPureFuture.value = val
 }
 
 // ============================================================

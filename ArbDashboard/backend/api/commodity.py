@@ -540,39 +540,3 @@ def calc_ag0_rt_val(code: str = Query(..., description="兼容旧前端：商品
     """兼容别名：旧前端仍请求此路径；新前端走 /api/funds/commodity_rt_val。"""
     return _calc_commodity_rt_val(code)
 
-
-@router.get("/api/funds/realtime_futures_calc")
-def calc_realtime_futures_valuation(
-    code: str = Query(..., description="基金代码"),
-    mode: str = Query("calib", description="calib=期货校准 / pure=纯期货"),
-    futures_price: float = Query(..., description="期货合约实时价"),
-    calibration: float = Query(1.0, description="期现校准系数（calib 模式用）"),
-    lof_price: float = Query(0.0, description="LOF 实时价（默认0→用基准收盘）"),
-    fx: float = Query(0.0, description="当前汇率（默认0→用基准汇率）"),
-    lof_qty: float = Query(0.0, description="LOF 股数（>0 才返回对冲手数）"),
-):
-    """期货实时估值（生产封装）—— 前端沙盘期货校准/纯期货统一入口。"""
-    try:
-        from arbcore.analysis import analyze_realtime_futures, analyze_realtime_pure_futures
-        if mode == "pure":
-            r = analyze_realtime_pure_futures(
-                code, futures_price,
-                current_price=lof_price if lof_price > 0 else None,
-                current_fx=fx if fx > 0 else None,
-                lof_qty=lof_qty if lof_qty > 0 else None)
-        else:
-            r = analyze_realtime_futures(
-                code, futures_price, calibration=calibration,
-                current_price=lof_price if lof_price > 0 else None,
-                current_fx=fx if fx > 0 else None,
-                lof_qty=lof_qty if lof_qty > 0 else None)
-        if not r:
-            return JSONResponse(status_code=422,
-                                content={"status": "error", "message": f"{code} 期货估值计算失败（数据缺失：期货基准价/净值/汇率/position）"})
-        return {"status": "ok", "code": code, "mode": r.get("mode"),
-                "rt_val": r.get("rt_val"), "premium": r.get("premium"),
-                "base_future": r.get("base_future"), "quantity": r.get("quantity")}
-    except Exception as e:
-        logger.error(f"[{code}] /api/funds/realtime_futures_calc 异常: {e}")
-        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
-

@@ -6,19 +6,14 @@
 #
 # 核心思路：
 #   hedge 值 = 每份 LOF 对应标的的 RMB 敞口（来自 fund_daily_factors.hedge）
-#   通过 hedge × calibration × multiplier 换算为每手期货合约的对冲价值
 #
-# 三种对冲模式：
+# 两种对冲模式：
 #   1. ETF对冲：   lof_shares = target_capital / lof_price
 #                  etf_shares = lof_shares / hedge
-#   2. 期货校准对冲： hedge_value_per_contract = hedge × calib × multiplier
-#                    lof_shares = n_contracts × hedge_value / lof_price
-#   3. 一篮子拆解：   按 weight / price 将总敞口分配到各标的下
+#   2. 一篮子拆解：   按 weight / price 将总敞口分配到各标的下
 
 import logging
 from typing import Optional, List, Dict, Any
-
-from arbcore.config.futures_multipliers import get_multiplier
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +22,7 @@ class CalcQuantity:
     """
     对冲数量计算引擎。
     
-    统一处理 ETF 对冲、期货对冲、一篮子拆解三种场景的计算。
+    统一处理 ETF 对冲与一篮子拆解两种场景的计算。
     所有输入值均为 float，返回计算结果字典。
     """
     
@@ -101,130 +96,6 @@ class CalcQuantity:
             result['breakdown'] = breakdown
         
         return result
-    
-    @staticmethod
-    def futures_hedge(
-        n_contracts: float,
-        hedge: float,
-        calibration: float,
-        multiplier: float,
-        lof_price: float,
-        position: float = 1.0,
-        nav: Optional[float] = None
-    ) -> Dict[str, Any]:
-        """
-        期货对冲数量计算。
-        
-        公式：
-            hedge_value_per_contract = hedge × calibration × multiplier
-            lof_qty = n_contracts × hedge_value_per_contract / lof_price
-        
-        Args:
-            n_contracts:    期货合约手数
-            hedge:          对冲因子（来自 fund_daily_factors.hedge）
-            calibration:    校准值（来自 fund_daily_factors.calibration 或 futures_daily）
-            multiplier:     期货合约乘数（来自 futures_multipliers）
-            lof_price:      LOF 现价（RMB）
-            position:       仓位比例（0.0~1.0）
-            nav:            LOF 净值（用于计算真实敞口，优先于 lof_price）
-        
-        Returns:
-            {
-                'hedge_value_per_contract': float,  # 每手期货合约对冲的 RMB 价值
-                'lof_qty': int,                      # LOF 股数
-                'exposure_rmb': float,               # 实际敞口
-                'mode': 'futures'
-            }
-        """
-        if n_contracts <= 0 or hedge <= 0 or calibration <= 0 or multiplier <= 0 or lof_price <= 0:
-            return {'mode': 'futures', 'error': '参数无效: 所有输入必须 > 0'}
-        
-        hedge_value_per_contract = hedge * calibration * multiplier
-        if hedge_value_per_contract <= 0:
-            return {'mode': 'futures', 'error': '计算失败: hedge_value_per_contract <= 0'}
-        
-        total_hedge_value = n_contracts * hedge_value_per_contract
-        raw_lof_qty = total_hedge_value / lof_price
-        lof_qty = max(100, round(raw_lof_qty / 100) * 100)
-        
-        # [AI-2026-08-06] 实际 RMB 敞口：必须用净值 NAV（不是 LOF 市价）——与 etf_hedge 保持一致
-        # nav 提供时优先用净值；否则回退 lof_price（兼容旧调用）
-        _exposure_basis = nav if (nav is not None and nav > 0) else lof_price
-        exposure_rmb = lof_qty * _exposure_basis * position
-        
-        return {
-            'mode': 'futures',
-            'n_contracts': n_contracts,
-            'hedge_value_per_contract': round(hedge_value_per_contract, 4),
-            'lof_qty': lof_qty,
-            'exposure_rmb': round(exposure_rmb, 2),
-            'params': {
-                'hedge': hedge,
-                'calibration': calibration,
-                'multiplier': multiplier,
-            }
-        }
-    
-    @staticmethod
-    def pure_futures_hedge(
-        n_contracts: float,
-        hedge: float,
-        calibration: float,
-        lof_price: float,
-        future_symbol: str,
-        position: float = 1.0,
-        nav: Optional[float] = None
-    ) -> Dict[str, Any]:
-        """
-        [占位/实验性] 纯期货对冲（从期货代码自动获取乘数）。
-        
-        注意：Woody 不使用此方法，他的做法是用校准因子将期货转换为 ETF 等价价格，
-        然后走标准 ETF 篮子估值公式。此处保留为将来探索"直接用期货估值"的算法预留。
-        算法公式与 futures_hedge 相同，区别在于 future_symbol 自动查乘数字典。
-        
-        Args:
-            n_contracts:    期货合约手数
-            hedge:          对冲因子
-            calibration:    校准值
-            lof_price:      LOF 现价
-            future_symbol:  期货代码（如 'MCL', 'GC'）
-            position:       仓位比例
-            nav:            LOF 净值（用于计算真实敞口，优先于 lof_price）
-        
-        Returns:
-            同 futures_hedge
-        """
-        multiplier = get_multiplier(future_symbol)
-        return CalcQuantity.futures_hedge(
-            n_contracts=n_contracts,
-            hedge=hedge,
-            calibration=calibration,
-            multiplier=multiplier,
-            lof_price=lof_price,
-            position=position,
-            nav=nav,  # [AI-2026-08-06] 透传 nav 参数
-        )
-    
-    @staticmethod
-    def calc_contract_value(
-        price: float,
-        multiplier: float,
-        n_contracts: float = 1.0
-    ) -> float:
-        """
-        计算 N 手期货合约的名义价值（USD）。
-        
-        对应 Woody CalcQuantity: nQty × nPrice × fMultiplier
-        
-        Args:
-            price:        期货价格（USD）
-            multiplier:   合约乘数
-            n_contracts:  合约手数
-        
-        Returns:
-            名义价值（USD）
-        """
-        return n_contracts * price * multiplier
     
     @staticmethod
     def _convert_yahoo_symbol(symbol: str) -> str:

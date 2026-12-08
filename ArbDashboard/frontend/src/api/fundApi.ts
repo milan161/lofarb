@@ -46,6 +46,11 @@ export function getFundIntraday(code: string, date?: string, days?: number) {
   return client.get(`/api/fund/${code}/intraday`, { params: { date, days } })
 }
 
+/** [2026-12-08 东哥拍板] 详情页两条曲线统一读 ARM 分钟点（后端按基金类型组装口径，内置盘中按需同步） */
+export function getMinuteCurve(code: string, days: number = 1) {
+  return client.get(`/api/fund/${code}/minute_curve`, { params: { days }, headers: { 'Cache-Control': 'no-cache' } })
+}
+
 /** 基金篮子权重 */
 export function getFundBasket(code: string) {
   return client.get(`/api/fund/${code}/basket`)
@@ -189,20 +194,4 @@ export function getRealtimeCalc(params: {
   lof_qty?: number
 }) {
   return client.get('/api/funds/realtime_calc', { params })
-}
-
-/**
- * [AI-2026-08-05] 单基金期货估值封装入口（期货校准 calib / 纯期货 pure），包后端
- * analyze_realtime_futures / analyze_realtime_pure_futures。
- */
-export function getRealtimeFuturesCalc(params: {
-  code: string
-  mode?: string
-  futures_price: number
-  calibration?: number
-  lof_price?: number
-  fx?: number
-  lof_qty?: number
-}) {
-  return client.get('/api/funds/realtime_futures_calc', { params })
 }

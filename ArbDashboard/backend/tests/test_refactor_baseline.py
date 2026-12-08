@@ -96,7 +96,6 @@ EXPECTED_ROUTES = [
     (["GET"], "/api/funds/realtime_calc"),
     (["GET"], "/api/funds/realtime_detail"),
     (["GET"], "/api/funds/realtime_est"),
-    (["GET"], "/api/funds/realtime_futures_calc"),
     (["GET"], "/api/market/global-overview"),
     (["GET"], "/api/market/historical/nav/{code}"),
     (["GET"], "/api/market/historical/price/{code}"),

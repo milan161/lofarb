@@ -8,6 +8,9 @@ with open(_CFG, encoding='utf-8') as f:
     _cfg = yaml.safe_load(f) or {}
 
 SYMBOL_SOURCE_MAP = dict(_cfg.get('symbol_sources', {}))
+# [AI-2026-12-08] 前缀级兜底（YAML 权威）：znb_CAC/DAX/NKY/TPX 等 woody 遗留指数符号
+# 在 symbol_sources 逐个登记永远补不完；znb_ 是新浪指数命名空间，统一路由 SINA。
+PREFIX_SOURCE_MAP = dict(_cfg.get('symbol_source_prefixes', {}) or {})
 IB_CORE_ARBITRAGE_SYMBOLS = list(_cfg.get('ib_core_symbols', []))
 
 SOURCE_SYMBOL_MAP = {s: [] for s in ['IB', 'IB_CORE_ONLY', 'FUTU', 'TDX', 'QMT_YH', 'QMT_GJ', 'SINA', 'WOODY', 'TENCENT']}
@@ -46,6 +49,10 @@ def get_symbol_source(symbol, use_ib=True):
     # 非6位数字的未知 symbol（znb_*/HSCHK25 等合成/指数符号）仍显式报错，保留防静默错配设计。
     if base.isdigit() and len(base) == 6:
         return 'TDX'
+    # [AI-2026-12-08] 前缀级路由（YAML symbol_source_prefixes 权威），按最长前缀优先。
+    for _pref, _src in sorted(PREFIX_SOURCE_MAP.items(), key=lambda kv: -len(str(kv[0]))):
+        if base.lower().startswith(str(_pref).lower()):
+            return _src
     raise KeyError(f"symbol '{s}' 未在 lof_config.yaml 的 symbol_sources 声明，无法路由。请先在 YAML 添加该 symbol 的数据源。")
 
 

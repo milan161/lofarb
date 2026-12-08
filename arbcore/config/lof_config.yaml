@@ -2064,6 +2064,10 @@ last_futures_settlement_date: '2026-04-07'
 161127_calibration: 505.047471
 161125_calibration: 16399.583345
 161130_calibration: 44691.210786
+# [AI-2026-12-08] 前缀级路由兜底：DB 篮子含 znb_CAC/DAX/NKY/TPX 四个 woody 遗留指数符号，
+# 逐个补 symbol_sources 是打补丁；znb_ 本就是新浪指数命名空间，按前缀统一走 SINA。
+symbol_source_prefixes:
+  znb_: SINA
 symbol_sources:
   SPY: IB
   QQQ: IB
@@ -2289,6 +2293,13 @@ symbol_sources:
   '399975': TDX
   RSPH: FUTU
   NKY: SINA
+  # [AI-2026-12-08] 日经225四只(513000/159866/513520/513880)的 DB 篮子成分是 znb_NKY，
+  # 原仅在 funds[].valuation_portfolio 声明，symbol_sources 漏登记 ⇒ 主看板全量预取每轮
+  # get_realtime_quote('znb_NKY') 抛 KeyError（silent_failures 累计 100 次）。补 SINA 路由。
+  ZNB_NKY: SINA
+  # [AI-2026-12-08] 日经/东证基金 DB 篮子还留有 woody 旧符号 znb_TPX（已停更），
+  # 预取同样会撞路由 KeyError；估值实际用活的 znb_TOPIX，这里只补路由不参与估值。
+  ZNB_TPX: SINA
   000852: TDX
   03175.HK: FUTU
   '03175': FUTU
