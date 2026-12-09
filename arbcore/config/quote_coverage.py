@@ -262,22 +262,27 @@ def build_rows() -> List[Dict[str, Any]]:
         val_src = _channel(main, basket_syms, perm, force_futu)
         hedge_src = _channel(main, [], perm, force_futu)
 
-        # ── 对冲工具串（移植前端 invHedgeStr）
+        # ── 对冲工具串（[2026-12-09 东哥定] 去掉「ETF」「期货」汉字前缀，
+        #    直接列标的：GLD / MGC。工具类型看标的本身就知道，加前缀只是噪音）
         te = str(f['trade_etf'] or '').strip()
         tf = str(f['trade_future'] or '').strip()
         leg_list = legs.get(code, [])
         parts = []
         if te:
-            parts.append(f'ETF {te}')
+            parts.append(te)
         if tf:
-            parts.append(f'期货 {tf}')
+            parts.append(tf)
         else:
             for h in leg_list:
                 if h['symbol']:
-                    parts.append(f'期货 {h["symbol"]}')
+                    parts.append(h['symbol'])
         hedge_tools = ' / '.join(parts) if parts else '未配置'
         if str(f['category'] or '') in ('QDII亚洲', '国内LOF'):
             hedge_tools = '无法对冲'
+        # [2026-12-09] 没有对冲腿就别硬报一个通道 —— 原来 160644/501312/501300 会显示
+        #   「对冲 未配置 / 通道 富途」，看着像「有条腿在走富途」，其实这条腿根本不存在。
+        if hedge_tools in ('未配置', '无法对冲'):
+            hedge_src = ''
 
         s_short, s_full, d_short, d_full = _algo_labels(vm, str(f['category'] or ''),
                                                         str(f['related_index'] or ''), basket)
@@ -291,6 +296,29 @@ def build_rows() -> List[Dict[str, Any]]:
             level = 'ok'
         else:
             level = 'na'
+
+        # [2026-12-09 东哥问「161815 估值通道写富途啥意思」] 光给一个词看不懂，补一句原因。
+        #   典型：161815 主腿 GLD 走 IB，但篮子里 COMT/PDBA/PDBC 三只 IB 报 10089 无权限，
+        #   估值要把 10 个成分全算进去，缺 3 个就必须靠富途补 ⇒ 整只基金估值走富途。
+        #   而对冲只看 GLD 这一条腿 ⇒ 对冲通道 = IB。两个值不一样是正常的，不是 bug。
+        if not main:
+            val_src_reason = '该基金没有可识别的主标的，无法判定估值通道'
+        elif force_futu:
+            val_src_reason = '整只基金强制走富途（主腿 IB 无权限，不做无用功）'
+        elif gap:
+            val_src_reason = (
+                f'估值要把篮子 {len(basket)} 个成分全算进去，其中 '
+                f'{"/".join(gap)} 共 {len(gap)} 只 IB 报 10089 无权限，'
+                f'必须靠富途补 ⇒ 整只基金估值走富途。'
+                f'（对冲只看 {main} 这一条腿，它走 {hedge_src}，所以两列值不同是正常的）')
+        elif val_src == 'IB':
+            val_src_reason = f'主标的 {main} 与全部 {len(basket)} 个篮子成分都能从 IB 取到实时盘口 ⇒ 走 IB'
+        elif mp.get('venue') == 'NONE':
+            val_src_reason = f'主标的 {main} IB 报 10089 无权限（NASDAQ/NYSE 未购）⇒ 只能走富途'
+        elif mp.get('route') != 'IB':
+            val_src_reason = f'主标的 {main} 实测 IB 有权限，但「主标的取源」选的是富途 ⇒ 走富途'
+        else:
+            val_src_reason = f'主标的 {main} 走 {val_src or "—"}'
 
         rows.append({
             'code': code,
@@ -315,6 +343,7 @@ def build_rows() -> List[Dict[str, Any]]:
             'gap': gap,
             # 通道
             'val_src': val_src,
+            'val_src_reason': val_src_reason,
             'hedge_src': hedge_src,
             'hedge_tools': hedge_tools,
             'hedge_legs': leg_list,
