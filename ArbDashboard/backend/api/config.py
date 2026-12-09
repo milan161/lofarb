@@ -253,8 +253,31 @@ async def update_ib_core_symbols(request: Request):
         return {"status": "error", "message": str(e)}
 
 
-# [2026-12-07 东哥确认后删除] 原此处有 3 个账本端点：
-#   GET  /api/config/fees/{code}     -> ledger_service.get_fund_fees
+@router.get("/api/config/quote_coverage")
+async def get_quote_coverage():
+    """行情取源基础数据库：逐只基金判定「该用 IB 还是富途」。
+
+    [2026-12-09 东哥定] 数据全部来自库（unified_fund_list / fund_basket_weights /
+    quote_permission / fund_quote_override），口径见 arbcore/config/quote_coverage.py。
+    权限实测结果由 arbcore/database/seed_quote_permission.py 灌入 —— 改完 IB 订阅要重跑它。
+    """
+    from arbcore.config.quote_coverage import build_rows, build_summary, get_matrix
+    try:
+        rows = build_rows()
+        return {
+            "status": "ok",
+            "data": {
+                "rows": rows,
+                "summary": build_summary(rows),
+                "matrix": get_matrix(),
+            },
+        }
+    except Exception as e:
+        logger.error(f"获取行情取源矩阵失败: {e}", exc_info=True)
+        return {"status": "error", "message": str(e)}
+
+
+# [2026-12-07 东哥确认后删除] 原此处有 3 个账本端点：#   GET  /api/config/fees/{code}     -> ledger_service.get_fund_fees
 #   GET  /api/exchange-rate          -> ledger_service._get_usd_rate
 #   POST /api/config/fees/upsert     -> ledger_service.upsert_fund_fee
 # 依据：账本功能已整体搬到 8001（LOFTrader），这 3 个端点在 8000 侧零调用——

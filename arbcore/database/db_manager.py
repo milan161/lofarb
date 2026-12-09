@@ -383,6 +383,32 @@ class DatabaseManager:
                 active INTEGER DEFAULT 1
             )''')
 
+            # [AI-2026-12-09] 行情取源权限矩阵 —— 东哥定「数据源一律进库，YAML 逐步退役」。
+            #   原来「哪只基金该用 IB、哪只该用富途」是人工审计表 + 临时脚本硬编码，
+            #   现在落成两张表，成为「基础数据库」页面的唯一计算源。
+            #   venue: IB / FUTU / NONE；state: ok / no / delayed / unknown
+            conn.execute('''CREATE TABLE IF NOT EXISTS quote_permission (
+                symbol TEXT PRIMARY KEY,
+                asset_type TEXT NOT NULL DEFAULT 'ETF',
+                venue TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'ok',
+                note TEXT DEFAULT '',
+                tested_at TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime'))
+            )''')
+            # 基金级取源补充：配置列表达不了的东西
+            #   kind='extra_future'  → 该基金实际会用、但不在 trade_future 里的合约（如 164824 → Nifty）
+            #   kind='force_futu'    → 整只基金强制走富途，不做「试一下 IB」的无用功
+            conn.execute('''CREATE TABLE IF NOT EXISTS fund_quote_override (
+                fund_code TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                symbol TEXT NOT NULL DEFAULT '',
+                state TEXT DEFAULT 'unknown',
+                note TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')),
+                PRIMARY KEY (fund_code, kind, symbol)
+            )''')
+
             # [V3.8] 新增分时采样表，用于展示深度分析的分时曲线
             conn.execute('''
                 CREATE TABLE IF NOT EXISTS fund_intraday_quotes (
