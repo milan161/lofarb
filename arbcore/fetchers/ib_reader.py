@@ -38,6 +38,23 @@ logger = logging.getLogger(__name__)
 #   原因：SmartMonitor 的对冲腿下单走的是**同一个 IBReader 实例**
 #        （`lazy_trader.ib_reader.place_us_order`），连接一断对冲就废。
 #
+# 🔴🔴 【本开关**碰不到**的两条独立 IB 连接 —— 以后别再误伤】
+#   本模块（clientId=2）只是 IB 三条连接之一，另外两条各开各的：
+#     ① GIFT Nifty 延迟流：`arbcore/fetchers/ib_gift_collector.py`，**clientId=92**，
+#        `reqMarketDataType(3)` 免费延迟快照，每 5 分钟写本机 `arb_master.db`
+#        的 `gift_nifty_quotes` 表 → 推 ARM → 喂 **164824 印度基金**的 HRV 曲线。
+#        **本开关对它零影响**（该文件里 `IB_QUOTE_ENABLED` 引用数 = 0）。
+#        ⚠️ 它自己的注释写明「绝不在 clientId=2 上设 type3 —— 会降级 XOP 夜盘免费实时盘口」，
+#           所以它必须是独立连接，不能合并进本模块。
+#     ② MCL 原油期货：`services/ib_mcl_quote.py`，**clientId=96**，
+#        喂 160723 / 161129 / 501018 三只原油的 MCL 行情。同样**零影响**。
+#   2026-12-09 13:22 实证（本开关已生效、8000 于 12:09 重启后）：
+#     · `gift_nifty_quotes` 仍按 12:54 / 12:59 / 13:04 / 13:09 / 13:14 / **13:19:44** 每 5 分钟稳定写入；
+#     · `/api/fund/164824/holding-realtime` 正常返回 hrv=1.3684、gift_price=26051.5、gift_quote_ts=13:19:44。
+#   ⇒ **「停 IB 美股行情」≠「停 GIFT」≠「停 MCL」。** 东哥 13:22 专门问过这件事。
+#   另注：GIFT 延迟流只喂**曲线趋势**（图2/图3），**不驱动下单** ——
+#     真正下单读本地 3s 盘口实时价（见 LOFarb `docs/004_8_164824印度基金_套利实战与盘口流动性.md` §5）。
+# ============================================================================
 # 【恢复方法 —— 代码一行没删，随时可切回】
 #   富途的免费行情是推广期，一旦停止收费/停服，按下面两步原样回 IB：
 #     1) 买 IB 美股实时行情订阅（Snapshot + US Securities Snapshot Bundle）；
