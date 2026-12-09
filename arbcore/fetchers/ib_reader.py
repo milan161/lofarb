@@ -24,8 +24,23 @@ logger = logging.getLogger(__name__)
 # [2026-12-09 东哥定] IB 行情订阅总开关 —— 默认停用，改走富途
 # ----------------------------------------------------------------------------
 # 【为什么停】
-#   本账号**没有买 IB 美股实时行情订阅**（IB 错误码 10168「您的账号无美股实时
-#   行情订阅权限」）。09:00-10:00 还能拿到数据，是因为 EARLY 盘前时段 IB 免费给；
+#   ~~本账号没有买 IB 美股实时行情订阅~~ —— **此前提已于 2026-12-09 19:07 失效**：
+#   东哥当日购买了 **NYSE Network B（ARCA）**，21:35 用 clientId=97 只读复测，
+#   31 只 ARCA/BATS 标的拿到真实 bid/ask/last（含 XOP / GLD / USO / SLV / SPY）。
+#   剩下的 18 只报 **10089**「对 API 需要额外订阅」（17 只 NASDAQ + TSM 的 NYSE），
+#   东哥定：这批不追，对冲腿走富途。
+#
+#   ⚠️ 但开关**暂时仍保持停用**，原因是切回 IB 前必须先把这两件事修完（否则会重演事故）：
+#     ① `_pick_mkt_exchange()` 原对非 EARLY 段一律返回 SMART，而实测 **GLD 用 SMART
+#        报 10168 拿不到数据、用 ARCA 正常**（bid 346.00 / ask 346.09）。已改为按
+#        `quote_permission.exchange`（reqContractDetails 的 primaryExchange）查表。
+#     ② IB 侧缺**报价陈旧检测**：`last_tick_time[sym]` 每 tick 都在打点，但消费端
+#        (`market_data_service.get_realtime_quote` 的 IB 分支) 只判 `bid>0 且 bid!=ask`，
+#        冻价会被当成真实卖一 —— 这正是 12-09 10:01 裸空 30 股 GLD 的根因。
+#     两件都修完、且盘中实测稳定后，才设 `ARB_IB_QUOTE_ENABLED=1`。
+#
+#   历史背景（EARLY 免费期，保留备查）：
+#   09:00-10:00 还能拿到数据，是因为 EARLY 盘前时段 IB 免费给；
 #   10:00 一到 `_pick_mkt_exchange()` 切 SMART，就必然零 tick。
 #   2026-12-09 实测：10:00:04 最后一次 tick → 10:10:10 看门狗才动（606s）→
 #   10:20:10 又动一次（1206s）→ 10:20:32 手动重启才恢复。**哑火整整 20 分钟**。
@@ -56,15 +71,16 @@ logger = logging.getLogger(__name__)
 #     真正下单读本地 3s 盘口实时价（见 LOFarb `docs/004_8_164824印度基金_套利实战与盘口流动性.md` §5）。
 # ============================================================================
 # 【恢复方法 —— 代码一行没删，随时可切回】
-#   富途的免费行情是推广期，一旦停止收费/停服，按下面两步原样回 IB：
-#     1) 买 IB 美股实时行情订阅（Snapshot + US Securities Snapshot Bundle）；
-#     2) 环境变量设 `ARB_IB_QUOTE_ENABLED=1` 重启 8000 即可，
-#        **不需要改任何代码**（下面所有行情逻辑都是原封不动的）。
-#   届时还可以顺手修这两个已知缺陷（本次按"先停用不修"处理）：
-#     · `_polling_loop_inner` 第 522 行 `if sym not in self.symbol_req_ids` 只订阅
-#       一次，10:00 跨时段不会主动切 EARLY→SMART，要等 300s 死订阅检测才被动重订；
-#     · `stale_reconnect_threshold = 600` 太慢（10 分钟），建议降到 120s，
-#       并把看门狗状态暴露到前端顶栏（现在只在日志里，用户看不见行情卡了）。
+#   ① 行情订阅：**已于 2026-12-09 19:07 购买 NYSE Network B（ARCA）** ✅
+#      剩余缺口 = NASDAQ（17 只）+ NYSE（TSM），报 10089，需另买 API 附加项；
+#      东哥定不追，这批对冲腿走富途。
+#   ② 开关：环境变量设 `ARB_IB_QUOTE_ENABLED=1` 重启 8000 即可，不需改代码。
+#      🔴 但**先修完上面「为什么停」里的 ① ②** 再打开。
+#   ③ 还剩两个已知缺陷（未修，属稳健性改进，不阻塞）：
+#      · `_polling_loop_inner` 只订阅一次，跨时段不会主动切 exchange，
+#        要等 300s 死订阅检测才被动重订；
+#      · `stale_reconnect_threshold = 600` 太慢（10 分钟），建议降到 120s，
+#        并把看门狗状态暴露到前端顶栏（现在只在日志里，用户看不见行情卡了）。
 # ============================================================================
 IB_QUOTE_ENABLED = os.environ.get('ARB_IB_QUOTE_ENABLED', '0').strip().lower() \
     not in ('0', 'false', 'off', 'no', '')
@@ -271,16 +287,59 @@ class IBReader(EWrapper, EClient):
         is_weekday = 0 <= now.weekday() <= 4
         return is_weekday and (night_start <= current_time < night_end)
 
-    def _pick_mkt_exchange(self):
-        """[AI-2026-12-07] 行情订阅按时段选 exchange（API 228+/1053 起 OVERNIGHT 被 10375 硬拒）。
-        EARLY = 美东 20:00-21:00：冬令时=北京 09:00-10:00，夏令时=北京 08:00-09:00。
-        此时只有 exchange=EARLY 能拿真盘口；EARLY 交易所关闭后必须切 SMART，写死任一都会哑火。
-        与订单路由的 SMART+includeEarly 是两套机制，勿混。
+    def _exchange_map(self):
+        """symbol -> IB 真实上市地（ARCA / BATS / NASDAQ / NYSE）。
+
+        [2026-12-09 21:35 东哥定·实测] 来源 = quote_permission.exchange，
+        该列由 reqContractDetails 的 primaryExchange 灌入（IB 权威返回，非人工推断），
+        灌库脚本 arbcore/database/seed_quote_permission.py。
+
+        为什么要这张表：GLD 用 exchange=SMART 报 10168「请求的市场数据没有订阅」，
+        同一时刻换成 ARCA 立刻拿到 bid 346.00 / ask 346.09。GLD 是 6 只基金的
+        主标的/核心成分，靠 SMART 猜上市地等于整批基金取不到价。
+
+        60s TTL 缓存：重跑 seed 脚本后无需重启 8000 即可生效。
+        """
+        now = time.time()
+        cache = getattr(self, '_exch_cache', None)
+        if cache and (now - cache[0]) < 60:
+            return cache[1]
+        m = {}
+        try:
+            import sqlite3
+            from arbcore.database.db_manager import _resolve_db_path
+            con = sqlite3.connect(_resolve_db_path(), timeout=5)
+            try:
+                for sym, exch in con.execute(
+                        "SELECT symbol, exchange FROM quote_permission "
+                        "WHERE asset_type='ETF' AND IFNULL(exchange,'')<>''"):
+                    m[str(sym).upper()] = str(exch)
+            finally:
+                con.close()
+        except Exception as e:
+            logger.debug(f"[IB] 读 quote_permission.exchange 失败，回退 SMART：{e}")
+        self._exch_cache = (now, m)
+        return m
+
+    def _pick_mkt_exchange(self, symbol=''):
+        """行情订阅选 exchange。
+
+        [AI-2026-12-07] EARLY 段（美东 20:00-21:00 = 冬令时北京 09:00-10:00 /
+        夏令时北京 08:00-09:00）用 exchange=EARLY：实测 OVERNIGHT 被 10375 硬拒，
+        该段只有 EARLY 拿得到真盘口。与订单路由的 SMART+includeEarly 是两套机制，勿混。
+
+        [2026-12-09 21:35 东哥定] 非 EARLY 段**不再返回 SMART**，改按标的真实上市地
+        （quote_permission.exchange）。实测 SMART 对 GLD 报 10168 拿不到数据，
+        而 ARCA 正常；SMART 的跨市场路由假设在这里是错的。
+        表里没有该标的时回退 SMART（保持旧行为，不至于取不到价）。
         """
         now = datetime.now()
         # 夏令时 3-11 月：美东 UTC-4，EARLY(20:00 ET)=北京 08:00；冬令时差 13h=北京 09:00
         early_hour = 8 if 3 <= now.month <= 11 else 9
-        return "EARLY" if now.hour == early_hour else "SMART"
+        if now.hour == early_hour:
+            return "EARLY"
+        exch = self._exchange_map().get(str(symbol or '').upper(), '')
+        return exch or "SMART"
 
     def _get_next_req_id(self):
         self.req_id_counter += 1
@@ -610,7 +669,7 @@ class IBReader(EWrapper, EClient):
                     c.secType = "IND" if sym == "VIX" else "STK"
                     # [AI-2026-12-07 口径更新] 实时订阅按时段切：EARLY 段(北京09-10)用 EARLY，其余用 SMART。
                     # 实测 OVERNIGHT→10375 硬拒零 tick；EARLY 段 SMART/ARCA→10089 需额外订阅；只有 EARLY 拿真盘口。
-                    c.exchange = "CBOE" if sym == "VIX" else self._pick_mkt_exchange()
+                    c.exchange = "CBOE" if sym == "VIX" else self._pick_mkt_exchange(sym)
                     c.currency = "USD"
                     # snapshot=False 开启持续长连接推送
                     self.reqMktData(req_id, c, "", False, False, [])

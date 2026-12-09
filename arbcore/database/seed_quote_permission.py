@@ -32,14 +32,35 @@ if __package__ in (None, ''):
 
 from arbcore.database.db_manager import _resolve_db_path
 
-TESTED_AT = '2026-12-09 18:44'
+TESTED_AT = '2026-12-09 21:35'
 
-# ── 标的级实测结果 ──────────────────────────────────────────────────────────
-IB_OK = ['AAAU', 'AGG', 'AIQ', 'ARKG', 'ARKK', 'ARKQ', 'ARKX', 'BCD', 'BOTZ', 'DBA', 'DBB',
-         'GLD', 'IAU', 'INDA', 'KWEB', 'NVDA', 'OIH', 'PSI', 'QQQ', 'RSPH', 'SCO', 'SGOL',
-         'SOXQ', 'SPY', 'TMF', 'TSM', 'UGL', 'USO', 'VGT', 'XBI', 'XLE', 'XLK', 'XLY',
-         'XOP', 'ZSL']
-IB_NO = ['AMD', 'COMT', 'MU', 'PDBA', 'PDBC', 'SMH', 'SNDK', 'SOXX']
+# ── 标的级实测结果（2026-12-09 21:35，clientId=97 只读探测，东哥已购 NYSE Network B）──
+# 口径：marketDataType=1(REALTIME) + exchange=**真实上市地**，收到真实 bid/ask/last 才算 ok。
+# 上市地取自 reqContractDetails 的 primaryExchange（IB 权威返回，非人工推断）。
+#
+# 🔴 为什么必须按上市地订阅而不是 SMART：
+#   GLD 用 exchange=SMART 报 10168「请求的市场数据没有订阅」，同一时刻换成 ARCA
+#   立刻拿到 bid 346.00 / ask 346.09。GLD 是 160216/160719/161116/161815/164701/165513
+#   六只基金的主标的或核心成分 ⇒ 上市地写错等于整批基金取不到价。
+#
+# 错误码语义（购买前后不同，别混）：
+#   354   = 完全没订阅（购买前）
+#   10089 = 「对 API 来说需要额外订阅」+「延迟数据可用」⇒ 显示权限有、API 权限没有
+#   10168 = 该 exchange 参数下没订阅（exchange 写错就是这个）
+EXCHANGE_OK = {
+    # ARCA 上市，Network B 已覆盖
+    'ARCA': ['AGG', 'BCD', 'CPER', 'DBA', 'DBB', 'GLD', 'IAU', 'KWEB', 'OIH', 'PSI',
+             'RSPH', 'SCO', 'SGOL', 'SLV', 'SPY', 'TMF', 'UGL', 'USO', 'VGT', 'XBI',
+             'XLE', 'XLK', 'XLY', 'XOP', 'ZSL'],
+    # BATS 上市（ARK 系与 INDA 的 primaryExchange 被 IB 标为 BATS），实测可用
+    'BATS': ['AAAU', 'ARKG', 'ARKK', 'ARKQ', 'ARKX', 'INDA'],
+}
+# NASDAQ / NYSE 的 API 订阅未购 ⇒ 10089。东哥 2026-12-09 决定：这批不追，对冲腿走富途。
+EXCHANGE_NO = {
+    'NASDAQ': ['AIQ', 'AMD', 'ASML', 'AVGO', 'BOTZ', 'COMT', 'FINX', 'GOOGL', 'MU',
+               'NVDA', 'PDBA', 'PDBC', 'QQQ', 'SMH', 'SNDK', 'SOXQ', 'SOXX'],
+    'NYSE': ['TSM'],
+}
 
 FUT_OK = ['MCL', 'CL']
 FUT_NO = ['MES', 'MNQ', 'MGC', 'GC', 'NQ']
@@ -55,27 +76,29 @@ CN_FUT = [
     ('M0', 'SINA', 'ok', '新浪 nf_M0（东财无 DCE 通道）'),
 ]
 
-_NOTE_IB_NO = 'NASDAQ 独家交易，IB 报 354 未订阅（需另买 Network C）'
-_NOTE_FUT_NO = 'CME/COMEX 期货权限未订阅，IB 报 354'
+_NOTE_NO_API = ('IB 报 10089「对 API 需要额外订阅」（显示权限已有、API 权限未购）；'
+                '延迟数据可用。东哥定：不追这批，对冲腿走富途')
+_NOTE_FUT_NO = 'CME/COMEX 期货权限未订阅'
 _NOTE_FUT_UNK = 'IB 报 200 未找到证券定义，符号待确认'
-_NOTE_QQQ = 'NASDAQ 上市但 ARCA 有跨市场报价（实测价差 0.009%）'
 
 
 def _rows():
-    """(symbol, asset_type, venue, state, note, tested_at)"""
+    """(symbol, asset_type, venue, state, exchange, note, tested_at)"""
     out = []
-    for s in IB_OK:
-        out.append((s, 'ETF', 'IB', 'ok', _NOTE_QQQ if s == 'QQQ' else '', TESTED_AT))
-    for s in IB_NO:
-        out.append((s, 'ETF', 'NONE', 'no', _NOTE_IB_NO, TESTED_AT))
+    for exch, syms in EXCHANGE_OK.items():
+        for s in syms:
+            out.append((s, 'ETF', 'IB', 'ok', exch, '', TESTED_AT))
+    for exch, syms in EXCHANGE_NO.items():
+        for s in syms:
+            out.append((s, 'ETF', 'NONE', 'no', exch, _NOTE_NO_API, TESTED_AT))
     for s in FUT_OK:
-        out.append((s, 'FUT', 'IB', 'ok', 'NYMEX 原油系，实时可用', TESTED_AT))
+        out.append((s, 'FUT', 'IB', 'ok', 'NYMEX', 'NYMEX 原油系，实时可用', TESTED_AT))
     for s in FUT_NO:
-        out.append((s, 'FUT', 'NONE', 'no', _NOTE_FUT_NO, TESTED_AT))
+        out.append((s, 'FUT', 'NONE', 'no', '', _NOTE_FUT_NO, TESTED_AT))
     for s in FUT_UNKNOWN:
-        out.append((s, 'FUT', 'IB', 'unknown', _NOTE_FUT_UNK, TESTED_AT))
+        out.append((s, 'FUT', 'IB', 'unknown', '', _NOTE_FUT_UNK, TESTED_AT))
     for sym, venue, state, note in CN_FUT:
-        out.append((sym, 'FUT', venue, state, note, TESTED_AT))
+        out.append((sym, 'FUT', venue, state, '', note, TESTED_AT))
     return out
 
 
@@ -115,8 +138,10 @@ def main():
     rows = _rows()
     ovs = _overrides()
     print(f"[seed] 目标库: {db_path}")
-    print(f"[seed] quote_permission: {len(rows)} 行（IB={len(IB_OK)} 无权限={len(IB_NO)} "
-          f"期货可用={len(FUT_OK)} 期货无权限={len(FUT_NO)} 未知={len(FUT_UNKNOWN)}）")
+    _n_ok = sum(len(v) for v in EXCHANGE_OK.values())
+    _n_no = sum(len(v) for v in EXCHANGE_NO.values())
+    print(f"[seed] quote_permission: {len(rows)} 行（美股可用={_n_ok} 无API权限={_n_no} "
+          f"期货可用={len(FUT_OK)} 期货无权限={len(FUT_NO)} 未知={len(FUT_UNKNOWN)} 内盘={len(CN_FUT)}）")
     print(f"[seed] fund_quote_override: {len(ovs)} 行")
     if args.dry_run:
         for r in rows[:5]:
@@ -131,8 +156,14 @@ def main():
         con.execute('''CREATE TABLE IF NOT EXISTS quote_permission (
             symbol TEXT PRIMARY KEY, asset_type TEXT NOT NULL DEFAULT 'ETF',
             venue TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ok',
+            exchange TEXT DEFAULT '',
             note TEXT DEFAULT '', tested_at TEXT DEFAULT '',
             updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')))''')
+        # 旧库补 exchange 列
+        try:
+            con.execute("ALTER TABLE quote_permission ADD COLUMN exchange TEXT DEFAULT ''")
+        except Exception:
+            pass
         con.execute('''CREATE TABLE IF NOT EXISTS fund_quote_override (
             fund_code TEXT NOT NULL, kind TEXT NOT NULL, symbol TEXT NOT NULL DEFAULT '',
             state TEXT DEFAULT 'unknown', note TEXT DEFAULT '',
@@ -140,10 +171,11 @@ def main():
             PRIMARY KEY (fund_code, kind, symbol))''')
 
         con.executemany('''INSERT INTO quote_permission
-            (symbol, asset_type, venue, state, note, tested_at, updated_at)
-            VALUES (?,?,?,?,?,?, datetime('now','localtime'))
+            (symbol, asset_type, venue, state, exchange, note, tested_at, updated_at)
+            VALUES (?,?,?,?,?,?,?, datetime('now','localtime'))
             ON CONFLICT(symbol) DO UPDATE SET
                 asset_type=excluded.asset_type, venue=excluded.venue, state=excluded.state,
+                exchange=excluded.exchange,
                 note=excluded.note, tested_at=excluded.tested_at,
                 updated_at=datetime('now','localtime')''', rows)
         con.executemany('''INSERT INTO fund_quote_override

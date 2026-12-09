@@ -386,16 +386,28 @@ class DatabaseManager:
             # [AI-2026-12-09] 行情取源权限矩阵 —— 东哥定「数据源一律进库，YAML 逐步退役」。
             #   原来「哪只基金该用 IB、哪只该用富途」是人工审计表 + 临时脚本硬编码，
             #   现在落成两张表，成为「基础数据库」页面的唯一计算源。
-            #   venue: IB / FUTU / NONE；state: ok / no / delayed / unknown
+            #   venue: IB / FUTU / NONE / SINA / EASTSSE；state: ok / no / delayed / unknown
+            #   exchange: 该标的在 IB 的**真实上市地**（ARCA / BATS / NASDAQ / NYSE）。
+            #     [2026-12-09 21:35 东哥定·实测] 原来 `_pick_mkt_exchange()` 一律返回 SMART，
+            #     但 GLD 用 SMART 报 10168「没有订阅」，用 ARCA 立刻拿到真实盘口
+            #     （bid 346.00 / ask 346.09）。GLD 是 6 只基金的主标的/核心成分，
+            #     所以上市地必须按标的落库，不能靠 SMART 猜。
+            #     取值来自 reqContractDetails 的 primaryExchange（权威），不是人工推断。
             conn.execute('''CREATE TABLE IF NOT EXISTS quote_permission (
                 symbol TEXT PRIMARY KEY,
                 asset_type TEXT NOT NULL DEFAULT 'ETF',
                 venue TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'ok',
+                exchange TEXT DEFAULT '',
                 note TEXT DEFAULT '',
                 tested_at TEXT DEFAULT '',
                 updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime'))
             )''')
+            # 旧库补 exchange 列（CREATE IF NOT EXISTS 不会改已存在的表）
+            try:
+                conn.execute("ALTER TABLE quote_permission ADD COLUMN exchange TEXT DEFAULT ''")
+            except Exception:
+                pass
             # 基金级取源补充：配置列表达不了的东西
             #   kind='extra_future'  → 该基金实际会用、但不在 trade_future 里的合约（如 164824 → Nifty）
             #   kind='force_futu'    → 整只基金强制走富途，不做「试一下 IB」的无用功
