@@ -1,34 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把 YAML 里「估值方法 / 对冲腿」两个字段迁进数据库（一次性，幂等）
+"""把「估值方法 / 对冲腿」写进数据库（幂等）
 
-为什么要迁
-──────────
-「基金大盘点」弹窗（LOFTrader 5174 /system?tab=config）原先完全由**前端 JS** 按
-`lof_config.yaml` 的字段现推：
-    invStaticAlgo / invDynAlgo / invHedgeStr / invHedgeFallback / invVpStr
-而同一批基金在「行情取源基础数据库」里由**后端 Python** `quote_coverage.build_rows()`
-按数据库另算一遍。⇒ 两套数据源 + 两套推导逻辑，同一只基金可能给出两个不同结论。
+🔴 事实源 = 本文件 + 数据库，**不读 YAML**
+──────────────────────────────────────────
+东哥 2026-12-09 明确：「YAML 要被废弃，过几天就删除它，一切以数据库为准。」
+所以本脚本跟 `seed_quote_permission.py` 用同一种模式：**种子硬编码在 .py 里**，
+重灌时不碰 YAML。删掉 lof_config.yaml 之后本脚本照样能跑。
 
-2026-12-09 东哥定：两张表合并成一张，算法只算一次。合并前必须先把下面两个只在
-YAML 里的字段迁进库，否则后端算不出「估值算法」这一列。
+为什么要这两张表
+────────────────
+「基金大盘点」弹窗原先完全由前端 JS 按 YAML 现推（invStaticAlgo 等 5 个函数），
+与后端 `quote_coverage.build_rows()` 构成两套数据源 + 两套推导逻辑。
+2026-12-09 两表合并后，算法只由后端算一次，下面两个字段必须从库里来：
 
-迁什么
-──────
 1. `unified_fund_list.valuation_method`
    值域 index / etf / basket / futures / equity_asia / lof_domestic
-   来源 YAML `funds[].valuation_method`。
-
 2. `fund_hedge_legs`（新表）
-   来源 YAML `funds[].future_hedging[]`，每条含
-   symbol / delivery_month / weight / currency / exchange / name。
-   与 `unified_fund_list.trade_future` 分工：后者是「主腿」单值，前者是完整腿清单
-   （161815 = GC 75% + CL 25%，主腿列表达不了）。
+   一只基金可多条腿，如 161815 = MGC 75% + MCL 25%，而
+   `unified_fund_list.trade_future` 只能存一条主腿。
+
+[2026-12-09 东哥定] 161815 的对冲腿统一用微合约 MGC / MCL
+  （原 YAML 写 GC / CL，与 160719/161116/164701/165513 用 MGC、
+   501018/160723/161129 用 MCL 的口径不一致）。已落库，YAML 不再改。
 
 不迁什么
 ────────
-· `valuation_portfolio` —— 已经在 `fund_basket_weights` 里，无需再迁。
-· `holdings` / `holdings_portfolio` —— 季报持仓，另一条链路，与本表无关。
+· `valuation_portfolio` —— 已经在 `fund_basket_weights` 里
+· `holdings` / `holdings_portfolio` —— 季报持仓，另一条链路
 
 用法
 ────
@@ -46,68 +45,69 @@ if __package__ in (None, ''):
 
 from arbcore.database.db_manager import _resolve_db_path
 
-_YAML = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                     'config', 'lof_config.yaml')
-
-# YAML 里没有、但库里有的基金（东哥 2026-12-09：「161129 在库里、不在 YAML 里==无所谓了」）
-# 口径来源：与 501018 南方原油 / 160723 嘉实原油 同类同源（篮子含 USO / ^USO-EU / ^USO-HK），
-# 三只都是「篮子矩阵」，故补 'basket'。此处只补这一个已知缺口，不做任何猜测性推断。
-MANUAL = {
-    '161129': {
-        'valuation_method': 'basket',
-        'why': 'YAML 缺该基金；与 501018/160723 同类同源，篮子含 USO/^USO-EU/^USO-HK ⇒ basket',
-    },
+# ── 估值方法种子（52 只，2026-12-09 从库导出并复核）──
+#   其中 161129 原不在 YAML（东哥：「无所谓了」），按同类同源 501018/160723 = basket 补。
+VALUATION_METHOD = {
+    '159501': 'index',   '159502': 'etf',     '159513': 'index',
+    '159518': 'etf',     '159561': 'index',   '159612': 'index',
+    '159632': 'index',   '159655': 'index',   '159659': 'index',
+    '159660': 'index',   '159696': 'index',   '159866': 'index',
+    '159941': 'index',   '159985': 'futures', '160216': 'basket',
+    '160644': 'basket',  '160719': 'basket',  '160723': 'basket',
+    '161116': 'basket',  '161125': 'index',   '161126': 'etf',
+    '161127': 'etf',     '161128': 'etf',     '161129': 'basket',
+    '161130': 'index',   '161226': 'futures', '161815': 'basket',
+    '162411': 'etf',     '162415': 'etf',     '163208': 'basket',
+    '164701': 'basket',  '164824': 'basket',  '164906': 'etf',
+    '165513': 'basket',  '501018': 'basket',  '501225': 'basket',
+    '501300': 'etf',     '501312': 'basket',  '513000': 'index',
+    '513030': 'index',   '513080': 'index',   '513100': 'index',
+    '513110': 'index',   '513300': 'index',   '513350': 'etf',
+    '513390': 'index',   '513500': 'index',   '513520': 'index',
+    '513650': 'index',   '513800': 'index',   '513870': 'index',
+    '513880': 'index',
 }
+
+# ── 对冲腿种子（12 条 / 11 只基金）──
+#   字段：(fund_code, symbol, delivery_month, weight, currency, exchange, name, sort_order)
+HEDGE_LEGS = [
+    ('159985', '豆粕M', '2601', 100.0, 'CNY', 'DCE',   '大连商品交易所主连', 0),
+    ('160719', 'MGC',   '2604', 100.0, 'USD', 'SMART', '', 0),
+    ('160723', 'MCL',   '2604', 100.0, 'USD', 'SMART', '微原油期货', 0),
+    ('161116', 'MGC',   '2604', 100.0, 'USD', 'SMART', '', 0),
+    ('161125', 'MES',   '2604', 100.0, 'USD', 'SMART', '标普500微型期货', 0),
+    ('161130', 'MNQ',   '2604', 100.0, 'USD', 'SMART', '纳斯达克100微型期货', 0),
+    ('161226', '沪银Ag', '2604', 100.0, 'USD', 'SMART', '上海期货交易所主连', 0),
+    # [2026-12-09 东哥定] GC/CL → MGC/MCL，与其他黄金/原油基金同口径
+    ('161815', 'MGC',   '2606',  75.0, 'USD', 'SMART', '黄金', 0),
+    ('161815', 'MCL',   '2605',  25.0, 'USD', 'SMART', '原油', 1),
+    ('164701', 'MGC',   '2604', 100.0, 'USD', 'SMART', '', 0),
+    ('165513', 'MGC',   '',     100.0, 'USD', 'SMART', '', 0),
+    ('501018', 'MCL',   '2604', 100.0, 'USD', 'SMART', '微原油期货', 0),
+]
 
 VM_VALUES = {'index', 'etf', 'basket', 'futures', 'equity_asia', 'lof_domestic'}
 
 
-def _load_yaml_funds():
-    import yaml
-    with open(_YAML, encoding='utf-8') as f:
-        cfg = yaml.safe_load(f) or {}
-    return [x for x in (cfg.get('funds') or []) if x.get('code')]
-
-
 def main():
-    ap = argparse.ArgumentParser(description='迁 valuation_method / future_hedging 进库（幂等）')
+    ap = argparse.ArgumentParser(description='写估值方法/对冲腿进库（内置种子，不读 YAML）')
     ap.add_argument('--db', default=None)
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--report', action='store_true')
     args = ap.parse_args()
 
     db_path = os.path.abspath(args.db or os.environ.get('ARB_MASTER_DB') or _resolve_db_path())
-    funds = _load_yaml_funds()
-    print(f"[migrate] 目标库: {db_path}")
-    print(f"[migrate] YAML 基金: {len(funds)} 只（另有 {len(MANUAL)} 只手工补）")
+    print(f"[seed] 目标库: {db_path}")
+    print(f"[seed] 内置种子: valuation_method {len(VALUATION_METHOD)} 只，"
+          f"对冲腿 {len(HEDGE_LEGS)} 条 / {len(set(x[0] for x in HEDGE_LEGS))} 只基金")
 
-    # ── 组装待写数据 ──
-    vm_rows, leg_rows, bad = [], [], []
-    for f in funds:
-        code = str(f['code'])
-        vm = f.get('valuation_method')
-        vm = '' if vm in (None, 'None') else str(vm).strip()
-        if vm and vm not in VM_VALUES:
-            bad.append((code, f'valuation_method 非法值 {vm!r}'))
-        vm_rows.append((code, vm))
-        for i, h in enumerate(f.get('future_hedging') or []):
-            if not isinstance(h, dict) or not h.get('symbol'):
-                continue
-            try:
-                w = float(h.get('weight') or 0)
-            except (TypeError, ValueError):
-                w = 0.0
-            leg_rows.append((code, str(h['symbol']), str(h.get('delivery_month') or ''),
-                             w, str(h.get('currency') or ''), str(h.get('exchange') or ''),
-                             str(h.get('name') or ''), i))
-    for code, m in MANUAL.items():
-        vm_rows.append((code, m['valuation_method']))
-
+    bad = [(c, v) for c, v in VALUATION_METHOD.items() if v and v not in VM_VALUES]
     if bad:
-        print("[migrate] ❌ 有非法值，先修 YAML 再跑：")
-        for c, why in bad:
-            print('   ', c, why)
+        print("[seed] ❌ 种子里有非法 valuation_method：", bad)
         return 2
+    if args.dry_run:
+        print("[seed] dry-run，不写库")
+        return 0
 
     con = sqlite3.connect(db_path, timeout=30)
     try:
@@ -123,40 +123,28 @@ def main():
             pass
 
         db_codes = {r[0] for r in con.execute('SELECT fund_code FROM unified_fund_list')}
-        yaml_codes = {c for c, _ in vm_rows}
-        missing = sorted(db_codes - yaml_codes)
-        extra = sorted(yaml_codes - db_codes)
-        print(f"[migrate] 库内基金 {len(db_codes)} 只；库里有 YAML 无: {missing or '无'}；"
-              f"YAML 有库里无: {extra or '无'}")
-
-        if args.dry_run:
-            for c, vm in vm_rows[:6]:
-                print('   vm ', c, '→', vm or '(空)')
-            print('    ...')
-            for r in leg_rows[:6]:
-                print('   leg', r)
-            print(f"[migrate] 待写：valuation_method {len(vm_rows)} 行，对冲腿 {len(leg_rows)} 行")
-            return 0
+        seed_codes = set(VALUATION_METHOD)
+        missing = sorted(seed_codes - db_codes)
+        print(f"[seed] 库内基金 {len(db_codes)} 只；种子有库里无: {missing or '无'}；"
+              f"库里有种子无: {sorted(db_codes - seed_codes) or '无'}")
 
         con.executemany('UPDATE unified_fund_list SET valuation_method=? WHERE fund_code=?',
-                        [(vm, c) for c, vm in vm_rows])
-        # 对冲腿：先按基金清空再整批写入，避免 YAML 删腿后库里留残腿
+                        [(vm, c) for c, vm in VALUATION_METHOD.items()])
+        # 按基金清空再整批写，避免删腿后库里留残腿
         con.executemany('DELETE FROM fund_hedge_legs WHERE fund_code=?',
-                        [(c,) for c, _ in vm_rows])
+                        [(c,) for c in seed_codes])
         con.executemany('''INSERT INTO fund_hedge_legs
             (fund_code, symbol, delivery_month, weight, currency, exchange, name, sort_order, updated_at)
-            VALUES (?,?,?,?,?,?,?,?, datetime('now','localtime'))''', leg_rows)
+            VALUES (?,?,?,?,?,?,?,?, datetime('now','localtime'))''', HEDGE_LEGS)
         con.commit()
 
         n_vm = con.execute("SELECT COUNT(*) FROM unified_fund_list "
                            "WHERE valuation_method IS NOT NULL AND valuation_method<>''").fetchone()[0]
         n_leg = con.execute('SELECT COUNT(*) FROM fund_hedge_legs').fetchone()[0]
-        n_fund_leg = con.execute('SELECT COUNT(DISTINCT fund_code) FROM fund_hedge_legs').fetchone()[0]
-        print(f"[migrate] ✅ valuation_method 已写 {n_vm}/{len(db_codes)} 只；"
-              f"对冲腿 {n_leg} 条 / {n_fund_leg} 只基金")
+        print(f"[seed] ✅ valuation_method {n_vm}/{len(db_codes)} 只；对冲腿 {n_leg} 条")
 
         if args.report:
-            print("\n[migrate] 逐只对照（代码 / 估值方法 / 对冲腿）:")
+            print("\n[seed] 逐只对照:")
             for r in con.execute('''
                 SELECT f.fund_code, f.fund_name, f.category,
                        COALESCE(f.valuation_method,'') vm,
