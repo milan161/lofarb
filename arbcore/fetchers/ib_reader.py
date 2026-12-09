@@ -19,6 +19,40 @@ logging.getLogger('ibapi.utils').setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
+
+# ============================================================================
+# [2026-12-09 东哥定] IB 行情订阅总开关 —— 默认停用，改走富途
+# ----------------------------------------------------------------------------
+# 【为什么停】
+#   本账号**没有买 IB 美股实时行情订阅**（IB 错误码 10168「您的账号无美股实时
+#   行情订阅权限」）。09:00-10:00 还能拿到数据，是因为 EARLY 盘前时段 IB 免费给；
+#   10:00 一到 `_pick_mkt_exchange()` 切 SMART，就必然零 tick。
+#   2026-12-09 实测：10:00:04 最后一次 tick → 10:10:10 看门狗才动（606s）→
+#   10:20:10 又动一次（1206s）→ 10:20:32 手动重启才恢复。**哑火整整 20 分钟**。
+#   期间所有盘口/折价全靠富途供数（富途每 30s 推一次 GLD，交易未受影响）。
+#
+# 【停用范围 —— 只停"行情订阅"，绝不动"下单"】
+#   ✅ 停：reqMktData 订阅、死订阅重订、陈旧数据看门狗、10168 权限噪音
+#   ❌ 保留：TCP 连接、place_us_order / cancel_all_orders / execDetails /
+#            orderStatus / commissionReport / fetch_executions / nextValidId
+#   原因：SmartMonitor 的对冲腿下单走的是**同一个 IBReader 实例**
+#        （`lazy_trader.ib_reader.place_us_order`），连接一断对冲就废。
+#
+# 【恢复方法 —— 代码一行没删，随时可切回】
+#   富途的免费行情是推广期，一旦停止收费/停服，按下面两步原样回 IB：
+#     1) 买 IB 美股实时行情订阅（Snapshot + US Securities Snapshot Bundle）；
+#     2) 环境变量设 `ARB_IB_QUOTE_ENABLED=1` 重启 8000 即可，
+#        **不需要改任何代码**（下面所有行情逻辑都是原封不动的）。
+#   届时还可以顺手修这两个已知缺陷（本次按"先停用不修"处理）：
+#     · `_polling_loop_inner` 第 522 行 `if sym not in self.symbol_req_ids` 只订阅
+#       一次，10:00 跨时段不会主动切 EARLY→SMART，要等 300s 死订阅检测才被动重订；
+#     · `stale_reconnect_threshold = 600` 太慢（10 分钟），建议降到 120s，
+#       并把看门狗状态暴露到前端顶栏（现在只在日志里，用户看不见行情卡了）。
+# ============================================================================
+IB_QUOTE_ENABLED = os.environ.get('ARB_IB_QUOTE_ENABLED', '0').strip().lower() \
+    not in ('0', 'false', 'off', 'no', '')
+
+
 # Windows GBK encoding safe print helper
 # 同时兜住 OSError（WinError 1 等）：Windows 控制台 stdout 异常时 builtins.print
 # 会抛 OSError，不兜住会导致轮询线程崩溃 → 重连 → 又崩的无限循环（2026-08-20 实测）。
@@ -354,7 +388,8 @@ class IBReader(EWrapper, EClient):
             self.polling_thread.start()
             print("[IBReader] 启动 IB 后台轮询线程")
         # [AI-2026-08-02] 陈旧数据看门狗随轮询一同启动（独立线程，避免自 join 死锁）
-        if not self._stale_watchdog_running:
+        # [2026-12-09 东哥定] 行情停用时不建线程（连空转都省掉），见文件头 IB_QUOTE_ENABLED
+        if IB_QUOTE_ENABLED and not self._stale_watchdog_running:
             self._stale_watchdog_running = True
             self._stale_watchdog_thread = threading.Thread(target=self._stale_watchdog_loop, daemon=True)
             self._stale_watchdog_thread.start()
@@ -386,6 +421,15 @@ class IBReader(EWrapper, EClient):
           红线约束（disconnect_from_ib/reconnect）在 Job1 自动重连时同样严守：
           - 即时停用开关：环境变量 ARB_IB_STALE_GUARD=0 可不经改代码关闭本看门狗。
         """
+        # [2026-12-09 东哥定] 行情已停用 → 看门狗整条不启动。
+        #   看门狗的唯一职责是"行情断了/僵了去重连"，行情既然不订阅，它只会空转，
+        #   且在无订阅权限时反复 reconnect 纯属噪音（12-09 实测 10:10/10:20 各触发一次）。
+        #   ⚠️ 注意：这里只跳过看门狗，**不影响**轮询循环里的断线自愈重连
+        #      （`_polling_loop_inner` 顶部 `if not self.connected` 那段），下单通道照常。
+        if not IB_QUOTE_ENABLED:
+            self._stale_watchdog_running = False
+            logger.info("[IB] 行情订阅已停用（走富途），陈旧数据看门狗不启动")
+            return
         # 即时停用开关：无需改代码即可关闭看门狗
         if os.environ.get('ARB_IB_STALE_GUARD', '1') == '0':
             self._stale_watchdog_running = False
@@ -493,6 +537,26 @@ class IBReader(EWrapper, EClient):
                 continue
             
             self.fetch_prev_closes_once()
+
+            # [2026-12-09 东哥定] 行情订阅已停用（见文件头 IB_QUOTE_ENABLED 注释）。
+            #   本分支只做一件事：把可能残留的行情订阅清干净，然后空转维持连接。
+            #   ⚠️ 连接不在这里断：下一轮顶部的 `if not self.connected` 会继续自愈重连，
+            #      place_us_order / execDetails 等下单通道依赖它，绝不能停。
+            #   要恢复行情：环境变量 ARB_IB_QUOTE_ENABLED=1 重启即可，本分支自动不进入。
+            if not IB_QUOTE_ENABLED:
+                if self.symbol_req_ids or self.mkt_req_ids:
+                    for _rid in list(self.mkt_req_ids.keys()):
+                        try:
+                            self.cancelMktData(_rid)
+                        except Exception:
+                            pass
+                    self.mkt_req_ids.clear()
+                    self.symbol_req_ids.clear()
+                    self.subscribe_time.clear()
+                    logger.info("[IB] 行情订阅已停用（走富途），已清空全部行情订阅；下单通道保留")
+                # 降低空转频率，避免无谓 CPU/日志
+                time.sleep(self.polling_interval * 2)
+                continue
 
             is_night = self.is_us_night_session()
             
