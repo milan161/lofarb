@@ -500,6 +500,43 @@ class MarketDataService:
         except Exception:
             return True
 
+    def _stale_quote_result(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """[2026-12-09 东哥定·残档 fail-closed] 该标的是"富途无实时报价"时返回占位结果，否则 None。
+
+        背景（实测，见 futu_reader._fetch_snapshot_sanity 注释）：富途对 XOP 这类标的的
+        ORDER_BOOK 会给几小时前的残档（167.65/172.86，价差 3.06%），而 get_market_snapshot
+        的 bid_price/ask_price 都是 0。残档一旦进估值，折溢价率会整块跑偏
+        （162411 从真实的 +0.995% 偏到 +1.793% / −1.123%），危害是"假没机会"导致漏平仓。
+
+        返回语义：
+          - `bid`/`ask`/`price` = 0  ⇒ 算不出折溢价率，也不会被当成"有价"
+          - `stale` = True           ⇒ 调用方据此拒算/标注（唯一的语义载体）
+          - `source` = '富途无报价'  ⇒ 界面据此明确标注，而不是显示一个假的"富途"价
+
+        ⚠️ bid/ask 用 0 而不是 None：全仓有多处 `q.get('bid', 0) > 0` 的写法，
+        key 存在而值为 None 时 `get` 的默认值不生效，会抛 TypeError（Python3 里 None > 0）。
+        用 0 数值上处处安全，语义由 stale 标记承载。
+        """
+        if not self.futu_reader:
+            return None
+        try:
+            if not self.futu_reader.is_stale(symbol):
+                return None
+        except Exception:
+            # is_stale 不可用（老版本 reader / 属性缺失）时退回旧行为，绝不因此阻断取价
+            return None
+        return {
+            'symbol': symbol,
+            'price': 0,
+            'bid': 0,
+            'ask': 0,
+            'bid_size': 0,
+            'ask_size': 0,
+            'amount': 0,
+            'source': '富途无报价',
+            'stale': True,
+        }
+
     def get_realtime_quote(self, symbol: str) -> Optional[Dict[str, Any]]:
         """[2026-12-06] 统一入口：先判标的市场是否开市，休市则零网络请求直接 None。"""
         _sym = self._norm_symbol(symbol)
@@ -621,6 +658,12 @@ class MarketDataService:
                     # [AI-2026-07-15] 熔断或禁用状态直接跳过，避免调 get_prices 返回"禁用"产生刷屏 WARNING
                     logger.debug(f"🔴 富途已熔断/禁用，跳过兜底 {symbol}")
                     return None
+                # [2026-12-09 东哥定·残档 fail-closed] 已知该标的富途无实时报价 ⇒ 直接返回
+                # "无报价"占位，连 get_prices 都不必调（futu_reader 那边也会跳过它的 ORDER_BOOK）。
+                # 放在这里而不是 get_prices 之后，是为了连"计一次熔断失败"都免掉。
+                _stale = self._stale_quote_result(symbol)
+                if _stale is not None:
+                    return _stale
                 try:
                     success, msg, prices = self.futu_reader.get_prices([symbol])
                     if success and symbol in prices:
@@ -656,6 +699,11 @@ class MarketDataService:
                             # 拿不到价属预期，不计熔断、不刷 WARNING，避免禁用↔恢复抖动
                             if not self.futu_reader.is_subscribable(symbol):
                                 logger.debug(f"[富途] {symbol} 不在订阅白名单，不计熔断")
+                            elif self.futu_reader.is_stale(symbol):
+                                # [2026-12-09 东哥定·残档 fail-closed] 残档是富途对这只票的
+                                # 固有缺陷（不是链路故障），计失败只会把好好的富途熔断掉，
+                                # 连带把 GLD/SPY 这些正常标的的取价一起打死。
+                                logger.debug(f"[富途] {symbol} 残档（富途无报价），不计熔断")
                             else:
                                 self._circuit_record_failure('富途')
                                 now = time.time()
@@ -688,6 +736,10 @@ class MarketDataService:
             if self._circuit_is_tripped('富途') or getattr(self.futu_reader, 'disabled', False):
                 logger.debug(f"🔴 富途已熔断/禁用，跳过 {symbol}")
                 return None
+            # [2026-12-09 东哥定·残档 fail-closed] 同 IB 分支：已知残档直接返回"无报价"占位
+            _stale = self._stale_quote_result(symbol)
+            if _stale is not None:
+                return _stale
             # 直接走富途通道
             if self.futu_reader:
                 try:
@@ -720,6 +772,9 @@ class MarketDataService:
                             # 拿不到价属预期，不计熔断、不刷 WARNING，避免禁用↔恢复抖动
                             if not self.futu_reader.is_subscribable(symbol):
                                 logger.debug(f"[富途] {symbol} 不在订阅白名单，不计熔断")
+                            elif self.futu_reader.is_stale(symbol):
+                                # [2026-12-09 东哥定·残档 fail-closed] 同 IB 分支，残档不计熔断
+                                logger.debug(f"[富途] {symbol} 残档（富途无报价），不计熔断")
                             else:
                                 self._circuit_record_failure('富途')
                                 # [V10.1] 去重：同一 symbol 300 秒内只记一次 warning

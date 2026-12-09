@@ -335,6 +335,34 @@ class DynamicValuationCalculator:
             sym: (q.get('bid') or q.get('price') or 0)
             for sym, q in current_quotes.items()
         }
+
+        # [2026-12-09 东哥定·残档 fail-closed] 篮子成分里有"富途无报价"的标的 ⇒ 整只基金不出估值。
+        #
+        # 为什么必须在这里拦，不能只靠上游不返回残档价：
+        #   assemble_dynamic_components 对"实时价缺失"的组件会**退化成 T-1 基准价**
+        #   （valuation_data_engine.py 第 176-180 行 `c_price = base_data[...+'_mkt'] or b_price`），
+        #   于是 rt_val 变成一条直线，折溢价率跟着 LOF 价格 1:1 平移——
+        #   看着像一个正常数字，实际是拿昨天的 ETF 价算今天的溢价率。
+        #   这比"没有数字"危险得多：它会把开仓/平仓机会算成"没有"，直接导致漏平仓。
+        #   ⇒ 宁可不显示，也不显示一个假数字。
+        #
+        # 只有带 stale 标记的（富途明确说没报价）才拦；普通缺失（未订阅标的、指数符号、
+        # 美股休市）仍走原有的退化逻辑，不改变既有行为。
+        _stale_in_basket = []
+        for _p in (fund_config.get('valuation_portfolio') or []):
+            _s = str((_p or {}).get('symbol', '')).lstrip('^')
+            for _suf in ('-EU', '-JP', '-HK'):
+                if _s.endswith(_suf):
+                    _s = _s[:-len(_suf)]
+                    break
+            if _s and (current_quotes.get(_s) or {}).get('stale'):
+                _stale_in_basket.append(_s)
+        if _stale_in_basket:
+            logger.info(
+                f"[{code}] 篮子成分 {','.join(_stale_in_basket)} 富途无报价（残档）"
+                f" → 本轮不出估值/折溢价率（fail-closed）")
+            return None
+
         assembled = assemble_dynamic_components(fund_config, base_data, current_prices)
         if not assembled['ok']:
             return None

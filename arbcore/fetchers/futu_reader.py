@@ -61,6 +61,21 @@ class FutuReader:
     # 故硬上限从 50 升至 100，对齐富途平台 100 额度上限。
     FUTU_MAX_SUBSCRIBABLE = 100
 
+    # [2026-12-09 东哥定·残档 fail-closed] 同一标的两次"报价是否还活着"的校验间隔。
+    # 判据见 _fetch_snapshot_sanity 的 docstring。60s 意味着最坏 60s 后才发现某标的变残档，
+    # 相比"残档能骗 10 小时"已经是数量级改善；再短就纯烧接口额度了。
+    STALE_CHECK_INTERVAL = 60.0
+
+    # [2026-12-09 东哥定·残档 fail-closed] 盘口价差超过该百分比 ⇒ 视为"富途没给出可用盘口"。
+    # 阈值依据（2026-12-09 17:58 北京实测 18 只标的的快照价差）：
+    #   可信一侧：GLD/SPY/QQQ/USO/SLV/TLT/IWM 0.01~0.04、EEM 0.31、XBI 0.64、XLY 0.76、XLE 0.77
+    #   垃圾一侧：VGT 1.29、PDBC 1.53、XOP 1.76、OIH 4.15、DBA 19.3、PDBA 28.0、COMT 27.9
+    #   分界线落在 0.77 与 1.29 之间 ⇒ 取 1.0，两侧各留 ~0.25pp 余量。
+    # 宁可误拦（界面显示"富途无报价"、不算折溢价率）也不能误放：
+    # 拿 1.76% 的假价差去算折溢价率，会把 162411 的溢价率从 +0.995% 算成 +1.793%/−1.123%，
+    # 制造"假没机会"从而漏掉平仓——这才是真正的钱。
+    STALE_SPREAD_MAX_PCT = 1.0
+
     @staticmethod
     def to_futu_code(symbol):
         """标的符号 → 富途代码（US.XXX / HK.XXXXX）；不适用富途返回 None。
@@ -155,6 +170,19 @@ class FutuReader:
         # None = 不启用（保持旧行为）；非 None = 只允许订阅集合内标的，白名单外直接丢弃。
         self.subscription_allowlist = None
         self._blocked_logged = set()  # 白名单拦截日志去重（每进程每标的一次，防盘中刷屏）
+        # [2026-12-09 东哥定·残档 fail-closed] 富途对部分美股 ETF（XOP/OIH/XLE…）的 ORDER_BOOK
+        #   会给"残档"：bid/ask 是几小时前 RTH 收盘那一刻的缓存值，且长时间纹丝不动。
+        #   实测 XOP：ORDER_BOOK 恒 167.65/172.86（价差 3.06%），而 get_market_snapshot 的
+        #   bid_price/ask_price 都是 0 —— 富途自己都不认为它有有效买一卖一。
+        #   这种价一旦进估值，折溢价率会整块跑偏（162411 实测从真实的 +0.995%
+        #   偏到 +1.793%（用残档 bid）或 −1.123%（用残档 ask）），危害是"假没机会"，
+        #   比拿不到价更危险。故一律 fail-closed：从 self.prices 剔除，绝不下发。
+        #   _book_stale:      {富途代码: 最近一次快照校验的结论(True=残档)}
+        #   _book_stale_ts:   {富途代码: 判定为残档的时刻}，供上游/界面标注"富途无报价"
+        #   _stale_check_ts:  {富途代码: 上次校验时刻}，做 STALE_CHECK_INTERVAL 节流
+        self._book_stale = {}
+        self._book_stale_ts = {}
+        self._stale_check_ts = {}
         self.last_connect_time = 0
         self.last_log_time = 0
         self.connected = False  # [AI-2026-07-15] 实时连接标志（与 IB 一致），reconnect 成功=True，断开=False
@@ -442,8 +470,19 @@ class FutuReader:
             # market_data_service 的 `last if last > 0 else bid` 自动退化为 bid。
             # 每标的额度 2→1，FUTU_MAX_SUBSCRIBABLE 50→100。
             got_any = False
+            # [2026-12-09 东哥定·残档 fail-closed] 本轮先做一次"报价是否还活着"的校验
+            #   （按 STALE_CHECK_INTERVAL 节流，只有到期的标的才真去问 snapshot）。
+            #   命中残档的标的在下面循环里直接跳过，不写进 self.prices。
+            self._fetch_snapshot_sanity(futu_codes)
             for futu_code in futu_codes:
                 code = futu_code.replace('US.', '').replace('HK.', '')
+
+                # 已判残档：连 ORDER_BOOK 都不必再问（省一次请求），直接跳过。
+                # 结论每 STALE_CHECK_INTERVAL 会被 _fetch_snapshot_sanity 重新评估，
+                # 报价恢复了自然会重新进 self.prices。
+                if self._book_stale.get(futu_code):
+                    continue
+
                 ob_bid, ob_ask, ob_bid_sz, ob_ask_sz, ob_bids, ob_asks = self._fetch_order_book(futu_code)
 
                 bid = ob_bid if ob_bid and ob_bid > 0 else 0.0
@@ -483,6 +522,11 @@ class FutuReader:
             # [AI-2026-08-26] 判定基于本轮 got_any 而非 self.prices：断连后缓存保留旧价，
             # 不能把旧缓存当成"本轮成功"，否则上游会误判行情新鲜。
             if not got_any:
+                # [2026-12-09] 区分"残档"与"真没数据"：全批都是残档时给出可读原因，
+                # 上游（market_data_service）据此不记熔断失败——那是富途对这几只票的
+                # 固有缺陷，不是链路故障，计失败只会把好好的富途熔断掉。
+                if futu_codes and all(self._book_stale.get(c) for c in futu_codes):
+                    return False, "标的无实时报价（富途残档，已 fail-closed）", self.prices
                 return False, "本轮未获取到真实盘口数据", self.prices
             return True, "成功获取富途价格", self.prices
                 
@@ -564,6 +608,119 @@ class FutuReader:
         except Exception as e:
             logger.warning(f"[富途] _rebuild_order_book_subscriptions 异常: {e}")
             return False
+
+    # [2026-12-09 东哥定·残档 fail-closed] 用 get_market_snapshot 做"富途到底给没给可用盘口"的权威校验。
+    #
+    # 为什么是 snapshot 而不是别的字段（三条都已实测排除）：
+    #   ① ORDER_BOOK 自身的 bid/ask —— 残档的就是它，拿它判自己等于没判。
+    #   ② ob['svr_recv_time_bid'] —— XOP 实测 00:54:26（比真实盘口早 1 小时），
+    #      但 ask 侧 01:50:08 只有 8 分钟前，阈值卡不住，不能当判据。
+    #   ③ snapshot['update_time'] —— 延长时段根本不刷新，GLD/SPY/XOP 全是 RTH 收盘 15:59:xx，
+    #      会把所有标的都误判成残档。
+    #
+    # 🔴 判据有两条，缺一不可（同一天实测到两种形态，只判其一必漏）：
+    #   形态 A（14:59 北京）：snapshot bid_price=ask_price=0，ORDER_BOOK 却给 167.65/172.86
+    #   形态 B（17:58 北京）：snapshot 变成 168.21/171.20 —— bid 侧其实是真的
+    #       （与 overnight_price 168.20 只差 0.006%），但 ask 侧仍是垃圾（比 overnight 高 1.78%）
+    #   ⇒ ① bid/ask 有任一 <= 0  ⇒ 没报价
+    #      ② 价差 (ask-bid)/mid > STALE_SPREAD_MAX_PCT ⇒ 盘口不可用
+    #   两条合并后，18 只标的的实测分离度：可信侧最宽 0.77%（XLE），垃圾侧最窄 1.29%（VGT），
+    #   阈值 1.0% 正好卡在中间。
+    #
+    # 成本：get_market_snapshot 不占订阅额度、支持批量，且这里按 STALE_CHECK_INTERVAL 节流，
+    #   正常标的 60s 才问一次，不构成负担。
+    def _fetch_snapshot_sanity(self, futu_codes):
+        """刷新 _book_stale 结论（仅刷新到期的标的），返回本轮实际校验过的代码集合。
+
+        ret != 0 / 异常一律"不改变结论"——校验本身失败不该把标的误判成残档，
+        也不该把已判残档的标的放出来（fail-closed 方向永远是"继续不给价"）。
+        """
+        if self.ctx is None or not futu_codes:
+            return set()
+        now = time.time()
+        due = [c for c in futu_codes
+               if now - self._stale_check_ts.get(c, 0.0) >= self.STALE_CHECK_INTERVAL]
+        if not due:
+            return set()
+        try:
+            ret, snap = self._call_with_timeout(
+                lambda: self.ctx.get_market_snapshot(due), timeout=10)
+        except TimeoutError:
+            # 连接半开：上抛给 get_prices 统一清 ctx 重连（与 _fetch_order_book 同策略），
+            # 这里若吞掉会让整轮采样在死连接上空转。
+            raise
+        except Exception as e:
+            logger.debug(f"[富途] 残档校验失败（不影响取价）: {e}")
+            return set()
+        if ret != 0:
+            logger.debug(f"[富途] 残档校验 ret={ret}: {snap}")
+            return set()
+        try:
+            rows = snap.to_dict('records') if hasattr(snap, 'to_dict') else []
+        except Exception:
+            return set()
+        checked = set()
+        for row in rows:
+            code = row.get('code')
+            if not code:
+                continue
+            try:
+                bp = float(row.get('bid_price') or 0)
+                ap = float(row.get('ask_price') or 0)
+            except (TypeError, ValueError):
+                continue
+            # 判据 ①：任一侧没有报价
+            stale = (bp <= 0 or ap <= 0)
+            spread_pct = 0.0
+            if not stale:
+                mid = (bp + ap) / 2.0
+                spread_pct = ((ap - bp) / mid * 100.0) if mid > 0 else 0.0
+                # 判据 ②：价差宽到不可能是真实盘口（见 STALE_SPREAD_MAX_PCT 的实测依据）
+                if spread_pct > self.STALE_SPREAD_MAX_PCT:
+                    stale = True
+            was = self._book_stale.get(code)
+            self._book_stale[code] = stale
+            self._stale_check_ts[code] = now
+            checked.add(code)
+            if stale:
+                if was is not True:
+                    self._book_stale_ts[code] = now
+                    # 判定当刻就把旧值从缓存里摘掉：任何绕过采样循环直接读 self.prices
+                    # 的调用方（get_price / get_realtime_quote）也不许再看到残档。
+                    bare = code.replace('US.', '').replace('HK.', '')
+                    self.prices.pop(bare, None)
+                    logger.warning(
+                        f"[富途] {code} 无可用实时报价（snapshot bid={bp} ask={ap} "
+                        f"价差={spread_pct:.2f}%）→ 残档，已剔除其盘口，不再参与估值/下单")
+            elif was is True:
+                logger.info(f"[富途] {code} 实时报价已恢复（snapshot bid={bp} ask={ap} "
+                            f"价差={spread_pct:.2f}%）")
+        return checked
+
+    def is_stale(self, symbol) -> bool:
+        """该标的是否被判为"富途无实时报价"（残档）。
+
+        [2026-12-09 东哥定·fail-closed] 供上游区分两种"拿不到价"：
+          - 链路故障（该计熔断、该告警）
+          - 源头就是残档（是富途对这只票的固有缺陷，不该算故障、不该刷告警）
+        界面据此显示"富途无报价"，并且**不显示任何折溢价率数字**。
+        """
+        code = self.to_futu_code(symbol) or str(symbol or '').strip().lstrip('^')
+        return bool(self._book_stale.get(code, False))
+
+    def get_stale_info(self):
+        """返回当前所有"富途无报价"标的：{裸代码: {'since': 判定时刻, 'secs': 已持续秒数}}。"""
+        now = time.time()
+        out = {}
+        for code, stale in list(self._book_stale.items()):
+            if not stale:
+                continue
+            since = self._book_stale_ts.get(code, 0.0)
+            out[code.replace('US.', '').replace('HK.', '')] = {
+                'since': since,
+                'secs': (now - since) if since else 0,
+            }
+        return out
 
     # [AI-2026-08-03] 富途 QUOTE 快照不含买一卖一，必须 ORDER_BOOK 订阅 + get_order_book 取真实盘口。
     # [AI-2026-08-17] 扩展为多档：返回 (bid, ask, bid_size, ask_size, bid_levels, ask_levels)。

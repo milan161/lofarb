@@ -209,7 +209,16 @@ class DashboardAggregatorMixin:
                         for sym_base in required_bases:
                             try:
                                 q = self.market_data_service.get_realtime_quote(sym_base)
-                                if q and (q.get('bid', 0) > 0 or q.get('price', 0) > 0):
+                                # [2026-12-09 东哥定·残档 fail-closed] 残档标的（富途无报价）
+                                #   必须**放进来**，交给 calculate_detail 的残档闸整只基金拒算。
+                                #   若在这里就按"没价"丢掉，calculate_detail 根本看不见它，
+                                #   assemble_dynamic_components 会把缺失的实时价退化成 T-1 基准价，
+                                #   算出一个"冻结但看着合理"的假折溢价率——比没有数字危险得多。
+                                #   另外 q.get('bid') 现在是 None（不是 0），必须先 or 0 再比较，
+                                #   否则 `None > 0` 在 Python3 会抛 TypeError。
+                                if q and (q.get('stale')
+                                          or (q.get('bid') or 0) > 0
+                                          or (q.get('price') or 0) > 0):
                                     current_quotes[sym_base] = q
                             except Exception as e:
                                 logger.debug(f"[{code}] 取 {sym_base} 行情失败: {e}")
@@ -692,6 +701,24 @@ class DashboardAggregatorMixin:
                 "FROM fund_intraday_quotes "
                 "WHERE fund_code=? AND date=? ORDER BY time ASC",
                 (fund_code, _d)).fetchall()
+            # [2026-12-09 东哥拍板] 164824 持仓穿透曲线加 Nifty 价格线（第三轴绝对价）：
+            #   GIFT 快照落本机 gift_nifty_quotes（IB clientId=92 每5分钟一条），按分钟「前向匹配」
+            #   （取 <= 该分钟的最近一条快照）贴到每个曲线点，前端加第三根 yAxis 画 26000 量级绝对价。
+            #   表不存在 / 无当日数据 → 静默留空，不造假点，不影响 v1/v2 主口径。
+            _gift_minutes, _gift_prices = [], []
+            if fund_code == '164824':
+                try:
+                    import bisect as _bisect
+                    for _gr in conn.execute(
+                        "SELECT quote_ts_bj, price FROM gift_nifty_quotes "
+                        "WHERE substr(quote_ts_bj,1,10)=? AND price IS NOT NULL AND price>0 "
+                        "ORDER BY quote_ts_bj ASC", (_d,)).fetchall():
+                        _hm = str(_gr[0])[11:16]
+                        if len(_hm) == 5 and _hm[2] == ':':
+                            _gift_minutes.append(int(_hm[:2]) * 60 + int(_hm[3:5]))
+                            _gift_prices.append(float(_gr[1]))
+                except Exception as _ge:
+                    silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.gift', _ge)
             _pts = []
             for r in _rows:
                 _t, _p = r[0], r[1]
@@ -731,6 +758,15 @@ class DashboardAggregatorMixin:
                     }
                     for _k, _i in (('rt_val', 2), ('lof_bid1', 7), ('lof_ask1', 8), ('open_premium', 4), ('close_premium', 5)):
                         _pt[_k] = round(float(r[_i]), 4) if r[_i] is not None else None
+                    # GIFT 绝对价（前向匹配最近的 5 分钟快照）：只对 164824 有值，前端第三轴画
+                    if _gift_minutes:
+                        try:
+                            import bisect as _bisect
+                            _tmin = int(str(_t)[:2]) * 60 + int(str(_t)[3:5])
+                            _idx = _bisect.bisect_right(_gift_minutes, _tmin) - 1
+                            _pt['gift_price'] = _gift_prices[_idx] if _idx >= 0 else None
+                        except (ValueError, IndexError):
+                            _pt['gift_price'] = None
                     _pts.append(_pt)
                 except (TypeError, ValueError, ZeroDivisionError):
                     continue

@@ -456,6 +456,38 @@ class IntradaySamplerService:
             logger.warning(f"采样读取DB篮子失败 {fund_code}: {e}")
             return []
 
+    def _basket_stale_symbols(self, portfolio):
+        """[2026-12-09 东哥定·残档 fail-closed] 篮子里"富途无报价"的成分（无则空列表）。
+
+        为什么要在进 calculate 之前再拦一道（源头已经拦过一次了）：
+          `calculator.calculate(fund, fx, current_etfs)` 收到的 current_etfs 只有"价格"、
+          没有"来源"标记，缺失的实时价会被 assemble_dynamic_components **退化成 T-1 基准价**
+          （valuation_data_engine.py 第 176-180 行），于是 rt_val 变成一条直线，
+          折溢价率跟着 LOF 价格 1:1 平移——看着像一个正常数字，实际是拿昨天的 ETF 价
+          算今天的溢价率。残档标的正会触发这条路，所以必须整只基金跳过：本分钟不落库。
+
+        只认带 stale 标记的（富途明确说没报价）；普通缺失（未订阅标的、指数符号、
+        美股休市）仍走原有退化逻辑，不改变既有行为。
+        """
+        try:
+            fr = getattr(self.market_data, 'futu_reader', None)
+            if fr is None or not hasattr(fr, 'is_stale'):
+                return []
+            out = []
+            for item in (portfolio or []):
+                sym = str((item or {}).get('symbol', '') or '').lstrip('^')
+                for _suf in ('-EU', '-JP', '-HK'):
+                    if sym.endswith(_suf):
+                        sym = sym[:-len(_suf)]
+                        break
+                if sym and fr.is_stale(sym):
+                    out.append(sym)
+            return out
+        except Exception as e:
+            # 检查失败不能拖垮采样：退回旧行为（照常算），只是少了这层保护
+            logger.debug(f"[采样] 残档检查失败: {e}")
+            return []
+
     def _ensure_woody_cols(self):
         """[2026-12-08 东哥拍板] 幂等给 fund_intraday_quotes 加 woody 三列（本机+ARM 两侧各自会执行）。
         不改 db_manager 公共建表，避免波及其它程序；ADD COLUMN IF NOT EXISTS 用 try/except 兼容老 SQLite。"""
@@ -816,6 +848,17 @@ class IntradaySamplerService:
                             continue
                         rt_val, premium, open_premium, close_premium, etf_bid, etf_ask, off_val = jp
                     else:
+                        # [AI-2026-09-22 第2步断源] 主标的改取 DB 篮子权重最大者（与计算口径一致）
+                        portfolio = self._load_db_basket(code)
+                        # [2026-12-09 东哥定·残档 fail-closed] 篮子里有"富途无报价"的标的
+                        #   ⇒ 本分钟直接不落库。理由见 _basket_stale_symbols 的 docstring：
+                        #   calculate() 拿到的只有价格、没有来源标记，缺失的实时价会被
+                        #   退化成 T-1 基准价，算出一个"冻结但看着合理"的假折溢价率。
+                        _stale_syms = self._basket_stale_symbols(portfolio)
+                        if _stale_syms:
+                            logger.info(f"[采样] {code} 篮子成分 {','.join(_stale_syms)} "
+                                        f"富途无报价（残档）→ 本分钟不落库（宁缺毋假）")
+                            continue
                         # 计算实时估值（传入完整符号格式的current_etfs）
                         res = self.calculator.calculate(fund, current_fx, current_etfs)
                         if not (res and res.get('rt_val') and res['rt_val'] > 0):
@@ -830,8 +873,6 @@ class IntradaySamplerService:
                         #   开仓时卖空ETF吃买一（低价），成本保守→估值偏低→溢价偏高
                         # backendRtValPeg: 用ETF卖一价（ask）计算
                         #   平仓时买平ETF吃卖一（高价），成本激进→估值偏高→溢价偏低
-                        # [AI-2026-09-22 第2步断源] 主标的改取 DB 篮子权重最大者（与计算口径一致）
-                        portfolio = self._load_db_basket(code)
                         etf_symbol = portfolio[0].get('symbol', '') if portfolio else ''
                         etf_bid = _scalar_level(self.etf_prices.get(etf_symbol, {}).get('bid', 0)) if etf_symbol else 0
                         etf_ask = _scalar_level(self.etf_prices.get(etf_symbol, {}).get('ask', 0)) if etf_symbol else 0
