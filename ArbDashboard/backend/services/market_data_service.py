@@ -585,21 +585,29 @@ class MarketDataService:
             # IB 分支已有 `bid>0 且 bid!=ask` 真实盘口门槛（无推送自然落到富途兜底/等待数据），无需时间判断。
             # 不影响 Lazy_trader 夜盘下单（其直连 ib_reader，不经此路径）。
             # [2026-12-09 东哥定·美股行情一律走富途，IB 只用于下单] 见文件顶部 USE_FUTU_FOR_US_QUOTES 注释。
-            #   开关打开时**整个 IB 取价分支被跳过**：is_ib_night 强制 False，熔断检查也不做
+            #   开关打开时**整个 IB 取价分支被跳过**：in_window 强制 False，熔断检查也不做
             #   （IB 熔断与"用不用它取价"已无关），直接落到下面的富途通道。
             #   这样连 `_circuit_is_tripped('IB') → return None` 这条早退也一并绕过 —— 否则
             #   IB 一熔断就整只标的取不到价，等于把行情生死绑在一条我们已不用的链路上。
-            is_ib_night = False
+            # [2026-12-09 东哥定] 原 is_ib_night 名字叫「夜盘」，实际答的是「A 股交易窗口」。
+            #   旧判据 = 北京 09:00–16:50（冬）/ 08:00–15:50（夏），成立前提是「没买 IB 订阅、
+            #   只有 EARLY 段免费给数据」。东哥 2026-12-09 19:07 已购 NYSE Network B（ARCA），
+            #   且 IB 时段模型改为 EARLY(美东20-21点) + 扩展(21:00→20:00 T+1) 24h 连续，
+            #   旧前提全部消失 ⇒ 语义正名为 in_window（业务窗口）。
+            in_window = False
             if not USE_FUTU_FOR_US_QUOTES:
-                if self.ib_reader and hasattr(self.ib_reader, 'is_us_night_session'):
-                    is_ib_night = self.ib_reader.is_us_night_session()
+                if self.ib_reader:
+                    fn = getattr(self.ib_reader, 'is_a_share_session', None) \
+                        or getattr(self.ib_reader, 'is_us_night_session', None)
+                    if callable(fn):
+                        in_window = fn()
                 # [V10.1] 熔断检查
                 if self._circuit_is_tripped('IB'):
                     logger.debug(f"🔴 IB 已熔断，跳过 {symbol}")
                     return None
 
             # 1. 尝试从 IB 获取（仅夜盘时段，IB 没有行情订阅）
-            if (not USE_FUTU_FOR_US_QUOTES) and is_ib_night and self.ib_reader and self.ib_reader.connected:
+            if (not USE_FUTU_FOR_US_QUOTES) and in_window and self.ib_reader and self.ib_reader.connected:
                 prices = getattr(self.ib_reader, 'prices', {})
                 if symbol in prices and prices[symbol]:
                     price_data = prices[symbol]
@@ -640,7 +648,7 @@ class MarketDataService:
                 # IB 有数据但没盘口 → 不返回，继续走富途备用源
             elif USE_FUTU_FOR_US_QUOTES:
                 logger.debug(f"[MDS] 美股行情走富途（东哥定：IB 只用于下单）{symbol}")
-            elif not is_ib_night and self.ib_reader and self.ib_reader.connected:
+            elif not in_window and self.ib_reader and self.ib_reader.connected:
                 logger.debug(f"[MDS] 非夜盘时段，跳过IB直接走富途 {symbol}")
             elif self.ib_reader and not self.ib_reader.connected:
                 logger.debug(f"⚠️ IB未连接（待手动连接），美股ETF{symbol}尝试回退至富途")
@@ -717,7 +725,7 @@ class MarketDataService:
                     logger.error(f"⚠️ 富途备用源获取{symbol}异常: {e}")
             
             # 3. 都拿不到数据：区分原因返回
-            if is_ib_night:
+            if in_window:
                 return None  # 夜盘：IB+富途都失败，正常返回None
             if self.ib_reader and self.ib_reader.connected:
                 return {       # 非夜盘：IB有连接但没行情，富途也无数据

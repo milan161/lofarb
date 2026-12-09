@@ -268,24 +268,61 @@ class IBReader(EWrapper, EClient):
             _ORIG_THREAD_EXCEPTHOOK = threading.excepthook
             threading.excepthook = _ib_thread_excepthook
 
-    def is_us_night_session(self):
-        """判断当前是否为IBKR美股夜盘交易时段 (北京时间)"""
+    # ══════════════════════════════════════════════════════════════════════
+    # [2026-12-09 东哥定] 原 `is_us_night_session()` 一函数担两义，已拆开。
+    #
+    # 【为什么拆】旧函数名说「美股夜盘」，实际答的是「A股交易时段」：
+    #   旧逻辑 = 北京 09:00–16:50（冬）/ 08:00–15:50（夏），即美东 20:00 起那段。
+    #   当初这么写，是因为**没买 IB 订阅**、只有 EARLY 段免费给数据，
+    #   过了那段必然零 tick，于是拿「夜盘」当开关把订阅掐掉。
+    #   ⇒ 前提已全部消失：东哥 2026-12-09 19:07 已购 NYSE Network B（ARCA），
+    #     且 IB 的时段模型也变了（见下），再叫「夜盘」会误导后来人。
+    #
+    # 【新时段模型（东哥 2026-12-09 21:53 确认）】
+    #   美东 20:00–21:00  = EARLY   （小交易所，即原 overnight/Blue Ocean）
+    #   美东 21:00–20:00T+1 = 扩展时段
+    #   两者首尾相接 ⇒ **24 小时连续**，中间没有空档。
+    #   换算北京（冬令时 ET+13）：EARLY = 09:00–10:00，其余全属扩展时段。
+    #   ⇒ 东哥的 09:15–15:05 正好跨 EARLY + 扩展，全覆盖。
+    #
+    # 【两个问题必须分开问】
+    #   ① 我现在要不要美股实时价？  → is_a_share_session()（业务窗口）
+    #   ② 美股现在在哪个段？        → us_session()（决定 exchange 参数）
+    # ══════════════════════════════════════════════════════════════════════
+
+    # A 股交易窗口（本地时间分钟数）—— 与 LOFTrader 的 trading_session_gate 同口径
+    _A_SHARE_OPEN = 9 * 60 + 15
+    _A_SHARE_CLOSE = 15 * 60 + 5
+
+    def is_a_share_session(self):
+        """现在是否处于需要美股实时价的业务窗口：工作日 北京 09:15–15:05。
+
+        取代旧的 `is_us_night_session()`。它回答的是**业务问题**
+        （A 股在交易 ⇒ 估值/对冲需要美股实时价），不是美股开盘状态。
+        """
         now = datetime.now()
-        current_time = now.time()
-        # 夏令时：3月第二个周日到11月第一个周日。简单处理为3-11月。
-        is_summer_time = 3 <= now.month <= 11
-        if is_summer_time:
-            # 美东时间 20:00 - 03:50 -> 北京时间 08:00 - 15:50
-            night_start = datetime.strptime("08:00", "%H:%M").time()
-            night_end = datetime.strptime("15:50", "%H:%M").time()
-        else:
-            # 美东时间 20:00 - 03:50 -> 北京时间 09:00 - 16:50
-            night_start = datetime.strptime("09:00", "%H:%M").time()
-            night_end = datetime.strptime("16:50", "%H:%M").time()
-        
-        # 周一到周五
-        is_weekday = 0 <= now.weekday() <= 4
-        return is_weekday and (night_start <= current_time < night_end)
+        mins = now.hour * 60 + now.minute
+        return (0 <= now.weekday() <= 4) and (self._A_SHARE_OPEN <= mins <= self._A_SHARE_CLOSE)
+
+    def us_session(self):
+        """美股当前时段：'EARLY' | 'EXTENDED'。
+
+        EARLY    = 美东 20:00–21:00（小交易所/Blue Ocean），冬令时=北京 09:00–10:00，
+                   夏令时=北京 08:00–09:00。行情订阅需 exchange='EARLY'。
+        EXTENDED = 美东 21:00–20:00(T+1)，覆盖其余全部小时，行情订阅用**真实上市地**。
+        """
+        now = datetime.now()
+        # 夏令时 3-11 月：美东 UTC-4，EARLY(20:00 ET)=北京 08:00；冬令时差 13h=北京 09:00
+        early_hour = 8 if 3 <= now.month <= 11 else 9
+        return 'EARLY' if now.hour == early_hour else 'EXTENDED'
+
+    def is_us_night_session(self):
+        """[已废弃 · 2026-12-09] 保留别名，语义已改为 A 股交易窗口。
+
+        仅为兼容尚未迁移的调用方（如 market_data_service 的 hasattr 探测）。
+        新代码请直接用 `is_a_share_session()` / `us_session()`。
+        """
+        return self.is_a_share_session()
 
     def _exchange_map(self):
         """symbol -> IB 真实上市地（ARCA / BATS / NASDAQ / NYSE）。
@@ -332,11 +369,12 @@ class IBReader(EWrapper, EClient):
         （quote_permission.exchange）。实测 SMART 对 GLD 报 10168 拿不到数据，
         而 ARCA 正常；SMART 的跨市场路由假设在这里是错的。
         表里没有该标的时回退 SMART（保持旧行为，不至于取不到价）。
+
+        ⚠️ EARLY 段（北京 09:00–10:00）仍返回 "EARLY" —— 该段是 IB 的小交易所
+        （原 overnight / Blue Ocean），行情要用 exchange="EARLY" 才拿得到。
+        买订阅后这段能不能直接用真实上市地，**待 2026-12-10 09:00–10:00 实测**。
         """
-        now = datetime.now()
-        # 夏令时 3-11 月：美东 UTC-4，EARLY(20:00 ET)=北京 08:00；冬令时差 13h=北京 09:00
-        early_hour = 8 if 3 <= now.month <= 11 else 9
-        if now.hour == early_hour:
+        if self.us_session() == 'EARLY':
             return "EARLY"
         exch = self._exchange_map().get(str(symbol or '').upper(), '')
         return exch or "SMART"
@@ -485,7 +523,7 @@ class IBReader(EWrapper, EClient):
 
         唯一触发条件（满足才动作）：
           - self.connected / EClient.isConnected() 为假（连接确实断了）
-            且当前为美股夜盘时段 is_us_night_session()
+            且当前处于 A 股交易窗口 is_a_share_session()（原「夜盘」判据，2026-12-09 更正）
           → 自动重连（自愈隔夜/盘中掉线）。
 
         [AI-2026-08-07] 移除原"情况A：已连接但停滞600s强制断开重连"分支。
@@ -517,12 +555,12 @@ class IBReader(EWrapper, EClient):
                 # [AI-2026-08-05] 情况B：连接彻底断了(非"连着无tick")。隔夜数据农场掉线后，
                 # self.connected 变 False，原逻辑直接 continue 跳过 → 需手动点IB按钮。
                 # 改为：夜盘时段 + 未连接 + 冷却已过 → 自动重连，实现"隔夜断连早上自愈"。
-                if (not self.connected or not self.isConnected()) and self.is_us_night_session():
+                if (not self.connected or not self.isConnected()) and self.is_a_share_session():
                     now_ts = time.time()
                     if now_ts - self._last_auto_reconnect < self.auto_reconnect_cooldown:
                         continue
                     self._last_auto_reconnect = now_ts
-                    logger.info("[IB] 看门狗：检测到未连接且处于夜盘时段，尝试自动重连(自愈断连)")
+                    logger.info("[IB] 看门狗：检测到未连接且处于 A 股交易窗口，尝试自动重连(自愈断连)")
                     try:
                         # reconnect() 内含 disconnect_from_ib()(已修僵尸socket) + 重订阅；
                         # 若 IB Gateway 已恢复则成功，否则失败(下个冷却周期再试)。
@@ -540,7 +578,7 @@ class IBReader(EWrapper, EClient):
                 #
                 # [AI-2026-09-15] 补充：若连接存活但零 tick 超过阈值，用 subscribe_time 最早
                 # 订阅时间 fallback（last_tick_time 为空时 min() 会崩溃）。
-                if self.connected and self.isConnected() and self.is_us_night_session():
+                if self.connected and self.isConnected() and self.is_a_share_session():
                     now_ts = time.time()
                     # 优先用 last_tick_time 中最晚更新的时间判陈旧
                     if self.last_tick_time:
@@ -634,16 +672,23 @@ class IBReader(EWrapper, EClient):
                 time.sleep(self.polling_interval * 2)
                 continue
 
-            is_night = self.is_us_night_session()
-            
-            if not is_night:
+            # [2026-12-09 东哥定] 判据从「美股夜盘」改为「A 股交易窗口」。
+            #   旧逻辑的初衷是「没买订阅、只有 EARLY 免费，过了就零 tick，不如掐掉」，
+            #   前提已消失（已购 ARCA 行情、EARLY+扩展 24h 连续）。
+            #   保留「窗口外取消订阅」本身仍有价值，但理由变了：
+            #     · 窗口外 tick 恒为 0，留着只会让「死订阅重订」反复触发、刷日志；
+            #     · 周末连推 0 tick 更明显（周五四 20:00 ET 收盘后到周日 21:00 才开）。
+            #   ⇒ 语义 = 省资源 / 防误重订，**不再是**「没数据所以放弃」。
+            in_window = self.is_a_share_session()
+
+            if not in_window:
                 self.prices, self.sources, self.last_update_time = {}, {}, datetime.now()
-                # 非夜盘期间，取消所有订阅以释放资源
+                # A 股窗口外：取消所有订阅以释放资源（见上注释，非「没订阅」）
                 for req_id in list(self.mkt_req_ids.keys()):
                     self.cancelMktData(req_id)
                 self.mkt_req_ids.clear()
                 self.symbol_req_ids.clear()
-                time.sleep(self.polling_interval * 2) # 非夜盘时段降低轮询频率
+                time.sleep(self.polling_interval * 2)  # 窗口外降低轮询频率
                 continue
 
             # [AI-2026-08-06] 订阅门禁：未连接握手完成(行情农场 2104/2106 就绪)前不订阅，
@@ -1029,11 +1074,22 @@ class IBReader(EWrapper, EClient):
         order.lmtPrice = float(price)
         order.tif = "DAY"
         order.outsideRth = True # 允许盘外交易（extended 段仍需；官方仅禁"直接 exchange=EARLY"单带此标志，我们走 SMART 不受限）
-        # [AI-2026-12-04] 23×5：夜盘(北京 9:00-16:50 = 美东 20:00 起)开 includeEarly，
-        # 使 SMART 单覆盖 EARLY(20:00-21:00 ET) + extended(21:00-20:00 T+1)，完整包住 A 股 9:30-15:00 对冲窗口。
-        # 非夜盘(常规盘)不开——SMART 原本就覆盖 RTH，无需 EARLY 段。
-        if self.is_us_night_session():
-            order.includeEarly = True
+        # [2026-12-09 东哥定] includeEarly **恒 True**，不再按时间切。
+        #
+        # 历史：原按 is_us_night_session() 判断（北京 09:00–16:50 才开），理由是
+        #   「非夜盘=常规盘，SMART 本来就覆盖 RTH，不需要 EARLY 段」。
+        #
+        # 改因（东哥 2026-12-09 21:53 确认的时段模型）：
+        #   EARLY   = 美东 20:00–21:00（小交易所/Blue Ocean）
+        #   扩展时段 = 美东 21:00–20:00(T+1)
+        #   两者首尾相接 ⇒ 24h 连续。IB 官方给出的正解就是
+        #   `Contract.exchange="SMART"` + `Order.includeEarly=True` 覆盖全天
+        #   （见 2026-12-09 IB 邮件「Extended trading hours are now 21:00-20:00 (T+1)」，
+        #    并注明 EARLY 专用功能需 TWS API 10.53.01 / client 228+；本项目 ibapi=1053.1 已满足）。
+        #   ⇒ 恒 True 后任何时刻下单都覆盖 EARLY + 扩展，不必再判断时段。
+        #   ⚠️ 待验证：SMART + includeEarly + outsideRth 三者同开能否被 IB 受理 ——
+        #      用 backend/tests/test_ib_includeearly_alltime.py（paper 4002）验，东哥定明天测。
+        order.includeEarly = True
         # [AI-2026-07-02] 显式清零 EtradeOnly，防部分 TWS/Gateway 版本拒单 (Error 10268)
         order.eTradeOnly = False
         order.firmQuoteOnly = False
