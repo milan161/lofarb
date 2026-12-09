@@ -82,23 +82,43 @@ _NOTE_FUT_NO = 'CME/COMEX 期货权限未订阅'
 _NOTE_FUT_UNK = 'IB 报 200 未找到证券定义，符号待确认'
 
 
+def _initial_route(asset_type, venue, state):
+    """新行入库时的初始「主标的取源」
+
+    [2026-12-09 东哥定] route 是**东哥的决定**，不是实测结果：
+      · venue 由本脚本按实测写死，AI/人都不该随手改
+      · route  由前端单选写，重灌本脚本**不得覆盖**（见 main() 的 ON CONFLICT 子句）
+    初始值取「实测能拿到实时 L1 就走 IB」，拿不到就走富途 —— 与 quote_coverage
+    汇报给东哥的 val_ib / val_futu 口径一致（东哥 2026-12-09 审核通过）。
+    内盘期货（AG0/M0）走专用链路，route 对其无意义，留 'FUTU' 不影响任何分支。
+    """
+    if asset_type == 'ETF' and venue == 'IB' and state == 'ok':
+        return 'IB'
+    return 'FUTU'
+
+
 def _rows():
-    """(symbol, asset_type, venue, state, exchange, note, tested_at)"""
+    """(symbol, asset_type, venue, state, exchange, route, note, tested_at)"""
     out = []
+
+    def _add(sym, atype, venue, state, exch, note):
+        out.append((sym, atype, venue, state, exch, _initial_route(atype, venue, state),
+                    note, TESTED_AT))
+
     for exch, syms in EXCHANGE_OK.items():
         for s in syms:
-            out.append((s, 'ETF', 'IB', 'ok', exch, '', TESTED_AT))
+            _add(s, 'ETF', 'IB', 'ok', exch, '')
     for exch, syms in EXCHANGE_NO.items():
         for s in syms:
-            out.append((s, 'ETF', 'NONE', 'no', exch, _NOTE_NO_API, TESTED_AT))
+            _add(s, 'ETF', 'NONE', 'no', exch, _NOTE_NO_API)
     for s in FUT_OK:
-        out.append((s, 'FUT', 'IB', 'ok', 'NYMEX', 'NYMEX 原油系，实时可用', TESTED_AT))
+        _add(s, 'FUT', 'IB', 'ok', 'NYMEX', 'NYMEX 原油系，实时可用')
     for s in FUT_NO:
-        out.append((s, 'FUT', 'NONE', 'no', '', _NOTE_FUT_NO, TESTED_AT))
+        _add(s, 'FUT', 'NONE', 'no', '', _NOTE_FUT_NO)
     for s in FUT_UNKNOWN:
-        out.append((s, 'FUT', 'IB', 'unknown', '', _NOTE_FUT_UNK, TESTED_AT))
+        _add(s, 'FUT', 'IB', 'unknown', '', _NOTE_FUT_UNK)
     for sym, venue, state, note in CN_FUT:
-        out.append((sym, 'FUT', venue, state, '', note, TESTED_AT))
+        _add(sym, 'FUT', venue, state, '', note)
     return out
 
 
@@ -157,11 +177,17 @@ def main():
             symbol TEXT PRIMARY KEY, asset_type TEXT NOT NULL DEFAULT 'ETF',
             venue TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ok',
             exchange TEXT DEFAULT '',
+            route TEXT NOT NULL DEFAULT 'FUTU',
             note TEXT DEFAULT '', tested_at TEXT DEFAULT '',
             updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')))''')
         # 旧库补 exchange 列
         try:
             con.execute("ALTER TABLE quote_permission ADD COLUMN exchange TEXT DEFAULT ''")
+        except Exception:
+            pass
+        # 旧库补 route 列（= 当前选用通道，前端单选写入；默认 FUTU = 改造前行为）
+        try:
+            con.execute("ALTER TABLE quote_permission ADD COLUMN route TEXT NOT NULL DEFAULT 'FUTU'")
         except Exception:
             pass
         con.execute('''CREATE TABLE IF NOT EXISTS fund_quote_override (
@@ -170,9 +196,11 @@ def main():
             updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')),
             PRIMARY KEY (fund_code, kind, symbol))''')
 
+        # 🔴 ON CONFLICT 子句里**故意不写 route** —— 重灌实测结果只更新 venue/state/exchange，
+        #    东哥在前端点过的取源选择必须原样保留，否则一次重测就把他的人工决定冲掉。
         con.executemany('''INSERT INTO quote_permission
-            (symbol, asset_type, venue, state, exchange, note, tested_at, updated_at)
-            VALUES (?,?,?,?,?,?,?, datetime('now','localtime'))
+            (symbol, asset_type, venue, state, exchange, route, note, tested_at, updated_at)
+            VALUES (?,?,?,?,?,?,?,?, datetime('now','localtime'))
             ON CONFLICT(symbol) DO UPDATE SET
                 asset_type=excluded.asset_type, venue=excluded.venue, state=excluded.state,
                 exchange=excluded.exchange,

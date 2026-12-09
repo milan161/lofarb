@@ -325,6 +325,33 @@ class DatabaseManager:
                 if 'duplicate column' not in str(e).lower():
                     silent_failures.note('arbcore.database.db_manager.init_db', e)
 
+            # [2026-12-09 东哥定] 「基金大盘点」并入「行情取源基础数据库」的前置迁库。
+            #   大盘点原先完全由前端 JS 按 lof_config.yaml 的字段现推（invStaticAlgo 等 5 个函数），
+            #   与后端 quote_coverage.build_rows() 构成**两套推导逻辑 + 两套数据源**，
+            #   同一只基金可能给出两个不同结论。现把这两个 YAML 字段迁进库，算法只算一次。
+            #   valuation_method: 估值方法，值域 index / etf / basket / futures / equity_asia / lof_domestic
+            #     ''  = 未标注（前端旧逻辑会退化到按 valuation_portfolio 长度猜）
+            try: conn.execute("ALTER TABLE unified_fund_list ADD COLUMN valuation_method TEXT DEFAULT ''")
+            except sqlite3.OperationalError as e:
+                if 'duplicate column' not in str(e).lower():
+                    silent_failures.note('arbcore.database.db_manager.init_db', e)
+            # fund_hedge_legs: 对冲腿明细（一只基金可多条，如 161815 = GC 75% + CL 25%）
+            #   与 unified_fund_list.trade_future（单值主腿）分工：
+            #     trade_future     表格「对冲」列主行显示的那一条
+            #     fund_hedge_legs  完整腿清单（含权重/交割月/交易所），供展开与下单参考
+            conn.execute('''CREATE TABLE IF NOT EXISTS fund_hedge_legs (
+                fund_code TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                delivery_month TEXT DEFAULT '',
+                weight REAL DEFAULT 0,
+                currency TEXT DEFAULT '',
+                exchange TEXT DEFAULT '',
+                name TEXT DEFAULT '',
+                sort_order INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')),
+                PRIMARY KEY (fund_code, symbol, delivery_month)
+            )''')
+
             # JSL Index history and realtime tables
             conn.execute('''CREATE TABLE IF NOT EXISTS index_history (symbol TEXT NOT NULL, date TEXT NOT NULL, close REAL, source TEXT, PRIMARY KEY (symbol, date))''')
             conn.execute('''CREATE TABLE IF NOT EXISTS index_realtime_quotes (symbol TEXT PRIMARY KEY, name TEXT, last_price REAL, prev_close REAL, pct_change REAL, quote_time TEXT, source TEXT, updated_at TEXT)''')
@@ -399,6 +426,7 @@ class DatabaseManager:
                 venue TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'ok',
                 exchange TEXT DEFAULT '',
+                route TEXT NOT NULL DEFAULT 'FUTU',
                 note TEXT DEFAULT '',
                 tested_at TEXT DEFAULT '',
                 updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime'))
@@ -406,6 +434,15 @@ class DatabaseManager:
             # 旧库补 exchange 列（CREATE IF NOT EXISTS 不会改已存在的表）
             try:
                 conn.execute("ALTER TABLE quote_permission ADD COLUMN exchange TEXT DEFAULT ''")
+            except Exception:
+                pass
+            # route = **当前选用**通道（IB / FUTU），与 venue（实测可用）分工：
+            #   venue  由 seed 脚本按实测结果写，AI/人都不该随手改
+            #   route  由前端 radio 写，是东哥的决定
+            #   ⇒ `ib_core_symbols` 不再单独维护 = SELECT symbol WHERE route='IB'
+            #   ⇒ 旧常量 USE_FUTU_FOR_US_QUOTES 已删除（2026-12-09），路由只认这张表
+            try:
+                conn.execute("ALTER TABLE quote_permission ADD COLUMN route TEXT NOT NULL DEFAULT 'FUTU'")
             except Exception:
                 pass
             # 基金级取源补充：配置列表达不了的东西
