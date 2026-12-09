@@ -173,84 +173,11 @@ def get_fund_categories():
         return {"status": "error", "message": str(e)}
 
 
-@router.get("/api/config/ib_core_symbols")
-async def get_ib_core_symbols():
-    """获取 IB 核心套利标的白名单"""
-    from arbcore.config.source_routing import IB_CORE_ARBITRAGE_SYMBOLS
-    return {"status": "ok", "data": IB_CORE_ARBITRAGE_SYMBOLS}
-
-
-@router.post("/api/config/ib_core_symbols")
-async def update_ib_core_symbols(request: Request):
-    """更新 IB 核心套利标的白名单（写回 lof_config.yaml 持久化，重启不丢）"""
-    from arbcore.config.source_routing import IB_CORE_ARBITRAGE_SYMBOLS, SOURCE_SYMBOL_MAP, US_ETF_MAP
-    try:
-        data = await request.json()
-        symbols = data.get('symbols', [])
-        
-        if not symbols:
-            return {"status": "error", "message": "标的列表不能为空"}
-        
-        # 验证：所有标的必须在 US_ETF_MAP 中
-        for sym in symbols:
-            if sym not in US_ETF_MAP:
-                return {"status": "error", "message": f"标的 {sym} 不在美股 ETF 映射表中"}
-        
-        # 更新全局变量
-        IB_CORE_ARBITRAGE_SYMBOLS.clear()
-        IB_CORE_ARBITRAGE_SYMBOLS.extend(symbols)
-        
-        # 重建 SOURCE_SYMBOL_MAP
-        SOURCE_SYMBOL_MAP['IB'] = list(symbols)
-        SOURCE_SYMBOL_MAP['IB_CORE_ONLY'] = list(symbols)
-        
-        # 重新分流：非核心标的归入 FUTU
-        for symbol, source in {**US_ETF_MAP}.items():
-            if source == 'IB' and symbol not in symbols:
-                if symbol not in SOURCE_SYMBOL_MAP['FUTU']:
-                    SOURCE_SYMBOL_MAP['FUTU'].append(symbol)
-        
-        # 去重排序
-        for source in SOURCE_SYMBOL_MAP:
-            SOURCE_SYMBOL_MAP[source] = sorted(set(SOURCE_SYMBOL_MAP[source]))
-
-        # [AI-2026-08-05] 持久化写回 lof_config.yaml 的 ib_core_symbols，避免重启丢失
-        # 仅替换 ib_core_symbols 块内的列表项，保留文件其余部分与注释
-        try:
-            import os as _os
-            _yaml_path = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), '..', '..', 'arbcore', 'config', 'lof_config.yaml'))
-            with open(_yaml_path, encoding='utf-8') as _f:
-                _lines = _f.readlines()
-            _out, _i, _in_block = [], 0, False
-            while _i < len(_lines):
-                _line = _lines[_i]
-                if _line.strip() == 'ib_core_symbols:' or _line.startswith('ib_core_symbols:'):
-                    _out.append(_line)
-                    _in_block = True
-                    _i += 1
-                    continue
-                if _in_block:
-                    if _line.strip().startswith('- '):
-                        _i += 1
-                        continue  # 跳过旧列表项
-                    for _s in symbols:
-                        _out.append(f'- {_s}\n')
-                    _in_block = False
-                _out.append(_line)
-                _i += 1
-            if _in_block:
-                for _s in symbols:
-                    _out.append(f'- {_s}\n')
-            with open(_yaml_path, 'w', encoding='utf-8') as _f:
-                _f.writelines(_out)
-            logger.info(f"[AI-2026-08-05] IB核心标的已写回YAML: {symbols}")
-        except Exception as _e:
-            logger.warning(f"IB核心标的写回YAML失败(仅内存生效): {_e}")
-
-        return {"status": "ok", "message": f"IB 核心标的已更新为 {len(symbols)} 只（已持久化）", "data": symbols}
-    except Exception as e:
-        logger.error(f"更新 IB 核心标的失败: {e}")
-        return {"status": "error", "message": str(e)}
+# [2026-12-09 东哥定] 原此处有 GET/POST /api/config/ib_core_symbols —— 已删除。
+# 那两个端点把「IB 订阅白名单」写回 lof_config.yaml，与「YAML 已淘汰、一切以数据库为准」
+# 直接冲突，且 8000/8001 前端均已不再调用（LOFTrader 的「IB 核心套利标的」卡片已于
+# 2026-12-09 删除）。现在 IB 订阅池 = SELECT symbol FROM quote_permission WHERE route='IB'
+# 由前端「主标的取源」单选直接写库，见 arbcore/config/source_routing.py:get_ib_route_symbols()。
 
 
 @router.get("/api/config/quote_coverage")
@@ -275,6 +202,59 @@ async def get_quote_coverage():
     except Exception as e:
         logger.error(f"获取行情取源矩阵失败: {e}", exc_info=True)
         return {"status": "error", "message": str(e)}
+
+
+@router.patch("/api/config/quote_route")
+async def patch_quote_route(request: Request):
+    """改某只标的的取价通道 —— 前端「主标的取源」单选框的后端。
+
+    body: {"symbol": "GLD", "route": "IB"}      route ∈ IB / FUTU
+
+    [2026-12-09 东哥定] 这一列取代了原来的两个东西：
+      · lof_config.yaml 的 `ib_core_symbols` 白名单（已删）
+      · market_data_service.USE_FUTU_FOR_US_QUOTES 全局开关（已删）
+    为什么要校验 venue：venue 是**实测**能不能拿到（IB 权限事实），route 是**选用**哪条。
+    venue='NONE' 的标的（17 只 NASDAQ + TSM）选了 IB 也拿不到价，只会静默落富途，
+    与其让人以为"我明明点了 IB"，不如直接拒绝。
+    写完立刻让 route 缓存失效，下一轮取价就用上新值，**不用重启 8000**。
+    """
+    import sqlite3
+    from arbcore.database.db_manager import _resolve_db_path
+    from arbcore.config.source_routing import invalidate_route_cache
+
+    try:
+        data = await request.json()
+    except Exception:
+        return {"status": "error", "message": "请求体必须是 JSON"}
+
+    sym = str(data.get('symbol') or '').strip().upper()
+    route = str(data.get('route') or '').strip().upper()
+    if not sym:
+        return {"status": "error", "message": "symbol 不能为空"}
+    if route not in ('IB', 'FUTU'):
+        return {"status": "error", "message": f"route 只能是 IB / FUTU，收到 {route!r}"}
+
+    con = sqlite3.connect(_resolve_db_path(), timeout=15)
+    try:
+        row = con.execute('SELECT venue, state, exchange FROM quote_permission WHERE symbol=?',
+                          (sym,)).fetchone()
+        if not row:
+            return {"status": "error",
+                    "message": f"{sym} 不在 quote_permission 表里，不能直接设取源"}
+        venue, state, exchange = row[0], row[1], row[2] or ''
+        if route == 'IB' and venue != 'IB':
+            return {"status": "error",
+                    "message": f"{sym} 实测 IB 无权限（venue={venue}, state={state}），"
+                               f"选 IB 也拿不到价；请先买对应交易所行情再重测"}
+        con.execute("UPDATE quote_permission SET route=?, "
+                    "updated_at=datetime('now','localtime') WHERE symbol=?", (route, sym))
+        con.commit()
+    finally:
+        con.close()
+
+    invalidate_route_cache()
+    logger.info(f"[quote_route] {sym} 取源 → {route}（交易所 {exchange or '—'}），缓存已失效")
+    return {"status": "ok", "data": {"symbol": sym, "route": route, "exchange": exchange}}
 
 
 # [2026-12-07 东哥确认后删除] 原此处有 3 个账本端点：#   GET  /api/config/fees/{code}     -> ledger_service.get_fund_fees

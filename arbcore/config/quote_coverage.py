@@ -3,14 +3,21 @@
 
 🔴 唯一数据源 = 数据库，不读 YAML
 ──────────────────────────────────
-  · 基金主数据   `unified_fund_list`（category / fund_name / trade_etf / trade_future / related_index）
+  · 基金主数据   `unified_fund_list`（category / fund_name / trade_etf / trade_future /
+                  related_index / valuation_method）
   · 估值篮子     `fund_basket_weights`（每只基金自身最新日期）
-  · 行情权限     `quote_permission`（venue: IB / FUTU / NONE / SINA / EASTSSE）
+  · 行情权限     `quote_permission`（venue 实测可用 / route 当前选用 / exchange 上市地）
+  · 对冲腿明细   `fund_hedge_legs`（一只基金可多条，如 161815 = GC 75% + CL 25%）
   · 基金级例外   `fund_quote_override`（kind: hrv_future / extra_future / force_futu）
 
   [2026-12-09 东哥定] YAML 已淘汰，一切以库为准。本模块**不得**再 import lof_config.yaml。
-  唯一残留是 `ib_core_symbols`（IB 订阅白名单，前端 POST 直接写 YAML），
-  它迁库后 `_ib_core_symbols()` 改成查表即可，其余逻辑不动。
+
+[2026-12-09 东哥定·合并表]
+──────────────────────────
+原「基金大盘点」弹窗（前端 JS 按 YAML 现推算法）与本表（后端按库算通道）是
+**两套数据源 + 两套推导逻辑**，同一只基金可能给出两个结论。东哥决定合并成一张表，
+算法只算一次 ⇒ 本模块接管原前端的 `invStaticAlgo` / `invDynAlgo` / `invHedgeStr`，
+输出 `algo_static` / `algo_dyn` / `hedge_tools` 等字段，前端不再自己推。
 
 口径（东哥 2026-12-09 逐条确认，勿擅自改）
 ──────────────────────────────────────────
@@ -25,15 +32,8 @@
   篮子只要有一个 IB 无权限成分，就必须靠富途补 ⇒ 富途。
 · **对冲源** = 只看主标的这一条腿走哪条通道。
   所以 161815 会出现「估值源=富途 / 对冲源=IB」：篮子缺 COMT 等，但 GLD 主腿 IB 拿得到。
-
-⚠️ 关于「表里写 IB，看板却显示无」
-──────────────────────────────────
-本表描述的是**配置应有路由**。当前全局开关 `USE_FUTU_FOR_US_QUOTES=True`
-（market_data_service），所有美股实时价实际都走富途；富途对 DBA / DBB / OIH / XOP /
-RSPH / AGG / ARKK 等会返回**残档**（2026-12-09 盘前实测价差 1.7%~25.8%），
-残档命中即 fail-closed ⇒ 该基金实时估值显示「无」。
-典型：160216 国泰大宗商品 —— IB 权限完整（无缺口），但篮子含 DBA/DBB/OIH/XOP 四个残档，
-所以看板一直是「无」。这不是本表的错，是「还没切回 IB」的代价。
+· **route vs venue**：venue 是「实测能不能拿到」（事实，seed 脚本写），
+  route 是「现在选哪条」（东哥的决定，前端单选写）。通道判定一律看 route。
 """
 from __future__ import annotations
 
@@ -52,24 +52,21 @@ _NON_US_PREFIX = ('znb_', '^')
 _NON_US_SUFFIX = ('-EU', '-JP', '-HK', '.L', '.T')
 _NON_US_EXACT = {'NK', 'NKY', 'N225', 'DAX', 'CAC', 'TPX', 'TOPIX', 'AG0', 'M0'}
 
+# 估值算法短标签（合并表主行用；完整描述放 algo_*_full 供 hover）
+ALGO_SHORT = {
+    'index': '指数公式',
+    'equity_asia': '指数公式',
+    'lof_domestic': '指数公式',
+    'etf': 'ETF魔法',
+    'basket': '篮子矩阵',
+    'futures': '商品期货',
+}
+
 
 def _conn() -> sqlite3.Connection:
     con = sqlite3.connect(_resolve_db_path(), timeout=15)
     con.row_factory = sqlite3.Row
     return con
-
-
-def _ib_core_symbols() -> List[str]:
-    """IB 订阅白名单。
-
-    ⚠️ 本模块唯一还碰 YAML 的地方：`ib_core_symbols` 至今由 lof_config.yaml 持有
-    （`source_routing.py` import 时读入，前端 POST 写回 YAML）。等它迁库后改成查表即可。
-    """
-    try:
-        from arbcore.config.source_routing import IB_CORE_ARBITRAGE_SYMBOLS
-        return list(IB_CORE_ARBITRAGE_SYMBOLS)
-    except Exception:
-        return []
 
 
 def _is_real_symbol(s: str) -> bool:
@@ -91,15 +88,18 @@ def _looks_non_us(s: str) -> bool:
 
 def _load(con: sqlite3.Connection):
     funds = con.execute(
-        'SELECT fund_code, fund_name, category, trade_etf, trade_future, related_index, paused '
-        'FROM unified_fund_list ORDER BY fund_code'
+        'SELECT fund_code, fund_name, category, trade_etf, trade_future, related_index, '
+        '       valuation_method, paused FROM unified_fund_list ORDER BY fund_code'
     ).fetchall()
 
     perm: Dict[str, Dict[str, Any]] = {}
-    for r in con.execute('SELECT symbol, asset_type, venue, state, note FROM quote_permission'):
+    for r in con.execute('SELECT symbol, asset_type, venue, state, exchange, route, note '
+                         'FROM quote_permission'):
         perm[r['symbol']] = {
             'asset_type': r['asset_type'], 'venue': r['venue'],
-            'state': r['state'], 'note': r['note'] or '',
+            'state': r['state'], 'exchange': r['exchange'] or '',
+            'route': (r['route'] or 'FUTU').strip().upper(),
+            'note': r['note'] or '',
         }
 
     baskets: Dict[str, List[Tuple[str, float]]] = {}
@@ -114,16 +114,26 @@ def _load(con: sqlite3.Connection):
             w = 0.0
         baskets.setdefault(r['fund_code'], []).append((r['underlying_symbol'], w))
 
+    legs: Dict[str, List[Dict[str, Any]]] = {}
+    for r in con.execute('SELECT fund_code, symbol, delivery_month, weight, currency, exchange, '
+                         'name, sort_order FROM fund_hedge_legs '
+                         'ORDER BY fund_code, sort_order'):
+        legs.setdefault(r['fund_code'], []).append({
+            'symbol': r['symbol'] or '', 'delivery_month': r['delivery_month'] or '',
+            'weight': r['weight'] or 0, 'currency': r['currency'] or '',
+            'exchange': r['exchange'] or '', 'name': r['name'] or '',
+        })
+
     overrides: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for r in con.execute('SELECT fund_code, kind, symbol, state, note FROM fund_quote_override'):
         overrides.setdefault(r['fund_code'], {}).setdefault(r['kind'], []).append(
             {'symbol': r['symbol'] or '', 'state': r['state'] or 'unknown', 'note': r['note'] or ''}
         )
-    return funds, perm, baskets, overrides
+    return funds, perm, baskets, legs, overrides
 
 
 def _channel(symbol: str, extra: List[str], perm: Dict[str, Dict[str, Any]],
-             ib_core: set, force_futu: bool = False) -> str:
+             force_futu: bool = False) -> str:
     """某条取价路径走哪个源。
 
     extra = 这条路径**还依赖**的其它标的（估值路径传整个篮子，对冲路径传空）。
@@ -134,7 +144,8 @@ def _channel(symbol: str, extra: List[str], perm: Dict[str, Dict[str, Any]],
     if not symbol:
         return ''
 
-    venue = (perm.get(symbol) or {}).get('venue') or ''
+    p = perm.get(symbol) or {}
+    venue = p.get('venue') or ''
 
     # 内盘 / 指定源（AG0 东财SSE、M0 新浪）—— 直连，不参与 IB/富途 判断
     if venue in ('EASTSSE', 'SINA'):
@@ -144,10 +155,11 @@ def _channel(symbol: str, extra: List[str], perm: Dict[str, Dict[str, Any]],
     if venue == 'NONE':
         return '富途'
 
-    # IB 有权限：还得真的订阅了，且这条路径的其它成分不能有缺口
     if venue == 'IB':
-        if symbol not in ib_core:
-            return '富途'          # 有权限但不在订阅白名单 ⇒ 实际走富途
+        # [2026-12-09] 判据从「在不在 YAML 白名单」改为「route 选的是谁」。
+        #   route='FUTU' = 东哥主动选了富途（或还没切成 IB）⇒ 走富途，不做无用功。
+        if p.get('route') != 'IB':
+            return '富途'
         if any((perm.get(s) or {}).get('venue') == 'NONE' for s in extra):
             return '富途'          # 篮子有 IB 拿不到的成分，必须富途补
         return 'IB'
@@ -156,14 +168,58 @@ def _channel(symbol: str, extra: List[str], perm: Dict[str, Dict[str, Any]],
     return '新浪' if _looks_non_us(symbol) else '富途'
 
 
+def _algo_labels(vm: str, category: str, related_index: str,
+                 basket: List[Tuple[str, float]]) -> Tuple[str, str, str, str]:
+    """返回 (静态短标签, 静态全描述, 实时短标签, 实时全描述)
+
+    规则移植自原「基金大盘点」前端的 invStaticAlgo / invDynAlgo，但**由后端算一次**，
+    不再让前端按 YAML 现推。差异只有一处：原前端对黄金原油整类硬编码成
+    「矩阵(篮子)标准公式 / woody API」，这里改为按 valuation_method 走统一映射
+    —— 黄金原油 13 只的 vm 本来全是 basket，结果等价，但不再有第二套特例逻辑。
+    """
+    vm = (vm or '').strip()
+    ri = related_index or ''
+    n = len(basket)
+
+    # QDII 日本：静态看日经 225 指数，实时看 NK 期货（新浪 hf_NK）
+    if category == 'QDII日本':
+        return ('日经指数', '指数公式(N225)：日经225点位（Yahoo/新浪）',
+                'NK期货', 'NK 期货标准公式：新浪 hf_NK 实时价 + futures_daily NK 结算价 + 日元在岸价')
+
+    s_short = ALGO_SHORT.get(vm, '')
+    if vm == 'etf' or (not vm and n == 1):
+        s_full = '魔法公式(单一ETF+hedge)；hedge 缺失 → 矩阵(篮子)标准公式'
+        d_short, d_full = 'ETF魔法+篮子', (
+            'Tier1 魔法公式(单一ETF+hedge)；Tier2 矩阵(篮子)标准公式。'
+            'Tier1: 主标的实时价 + Woody hedge；Tier2: 各 ETF 净值 + 篮子权重')
+    elif vm == 'basket' or (not vm and n > 1):
+        s_full = '矩阵(篮子)标准公式：各 ETF 净值 + 篮子权重'
+        d_short, d_full = '篮子矩阵', '矩阵(篮子)标准公式：各 ETF 实时价 + 基准价 + 篮子权重'
+    elif vm == 'futures':
+        s_full = '商品期货标准公式：期货结算价 + 持仓比例'
+        d_short, d_full = '商品期货', '商品期货标准公式：期货实时价 + 持仓比例'
+    elif vm in ('index', 'equity_asia', 'lof_domestic'):
+        s_full = f'指数公式({ri or "指数"})：指数点位（新浪/东财）'
+        if n == 1:
+            d_short, d_full = 'ETF魔法+篮子', (
+                'Tier1 魔法公式(单一ETF+hedge)；Tier2 矩阵(篮子)标准公式。'
+                'Tier1: 主标的实时价 + Woody hedge；Tier2: 各 ETF 净值 + 篮子权重')
+        else:
+            d_short, d_full = '指数公式', f'指数公式({ri or "指数"})：指数点位（新浪/东财）'
+    else:
+        s_short, s_full = '待确认', '待确认（valuation_method 为空且无法按篮子推断）'
+        d_short, d_full = '待确认', '待确认'
+
+    return (s_short or '待确认', s_full, d_short, d_full)
+
+
 def build_rows() -> List[Dict[str, Any]]:
     con = _conn()
     try:
-        funds, perm, baskets, overrides = _load(con)
+        funds, perm, baskets, legs, overrides = _load(con)
     finally:
         con.close()
 
-    ib_core = set(_ib_core_symbols())
     rows: List[Dict[str, Any]] = []
 
     for f in funds:
@@ -171,6 +227,7 @@ def build_rows() -> List[Dict[str, Any]]:
         ov = overrides.get(code, {})
         force_futu = bool(ov.get('force_futu'))
         basket = baskets.get(code, [])
+        vm = str(f['valuation_method'] or '')
 
         # ── 主标的：trade_etf → related_index → trade_future → 篮子最大真实成分
         main, main_from = '', ''
@@ -187,15 +244,45 @@ def build_rows() -> List[Dict[str, Any]]:
         # 篮子缺口 = IB 无权限的成分（富途能拿到，不是「两边都没数据」）
         gap = [s for s in basket_syms if (perm.get(s) or {}).get('venue') == 'NONE']
 
+        # 篮子逐成分明细（合并表点击展开用），每个成分带上它自己走哪条通道
+        basket_detail = [{
+            'symbol': s,
+            'weight': round(w, 2),
+            'channel': _channel(s, [], perm, force_futu),
+            'venue': (perm.get(s) or {}).get('venue') or '',
+            'real': _is_real_symbol(s),
+        } for s, w in basket]
+
         # ── HRV 标的（原油 MCL / 印度 Nifty），已落库 fund_quote_override
         hrv = next((x for x in ov.get('hrv_future', []) if x['symbol']), None)
         hrv_symbol = hrv['symbol'] if hrv else ''
         hrv_state = hrv['state'] if hrv else ''
 
         # ── 两条通道：估值看整条路径，对冲只看主腿
-        val_src = _channel(main, basket_syms, perm, ib_core, force_futu)
-        hedge_src = _channel(main, [], perm, ib_core, force_futu)
+        val_src = _channel(main, basket_syms, perm, force_futu)
+        hedge_src = _channel(main, [], perm, force_futu)
 
+        # ── 对冲工具串（移植前端 invHedgeStr）
+        te = str(f['trade_etf'] or '').strip()
+        tf = str(f['trade_future'] or '').strip()
+        leg_list = legs.get(code, [])
+        parts = []
+        if te:
+            parts.append(f'ETF {te}')
+        if tf:
+            parts.append(f'期货 {tf}')
+        else:
+            for h in leg_list:
+                if h['symbol']:
+                    parts.append(f'期货 {h["symbol"]}')
+        hedge_tools = ' / '.join(parts) if parts else '未配置'
+        if str(f['category'] or '') in ('QDII亚洲', '国内LOF'):
+            hedge_tools = '无法对冲'
+
+        s_short, s_full, d_short, d_full = _algo_labels(vm, str(f['category'] or ''),
+                                                        str(f['related_index'] or ''), basket)
+
+        mp = perm.get(main) or {}
         if gap or val_src == '富途':
             level = 'warn'
         elif not main:
@@ -209,15 +296,32 @@ def build_rows() -> List[Dict[str, Any]]:
             'code': code,
             'name': f['fund_name'] or '',
             'category': f['category'] or '其他',
+            'paused': bool(f['paused']),
+            # 估值算法（短标签 + 全描述）
+            'vm': vm,
+            'algo_static': s_short,
+            'algo_static_full': s_full,
+            'algo_dyn': d_short,
+            'algo_dyn_full': d_full,
+            # 主标的（含当前取源，供前端单选）
             'val_main': main,
             'val_main_from': main_from,
-            'hrv_symbol': hrv_symbol,
-            'hrv_state': hrv_state,
+            'val_main_venue': mp.get('venue') or '',
+            'val_main_route': mp.get('route') or '',
+            'val_main_exchange': mp.get('exchange') or '',
+            # 篮子
+            'basket_n': len(basket),
+            'basket': basket_detail,
             'gap': gap,
+            # 通道
             'val_src': val_src,
             'hedge_src': hedge_src,
+            'hedge_tools': hedge_tools,
+            'hedge_legs': leg_list,
+            # HRV
+            'hrv_symbol': hrv_symbol,
+            'hrv_state': hrv_state,
             'level': level,
-            'paused': bool(f['paused']),
         })
 
     rows.sort(key=lambda r: (
@@ -241,13 +345,15 @@ def get_matrix() -> Dict[str, Any]:
                       and (venue is None or p['venue'] == venue)
                       and (state is None or p['state'] == state))
 
+    ib_route = sorted(s for s, p in perm.items() if (p.get('route') or '').upper() == 'IB')
     return {
         'ib_ok': pick('ETF', venue='IB'),
         'ib_no': pick('ETF', venue='NONE'),
         'fut_ok': pick('FUT', state='ok'),
         'fut_no': pick('FUT', state='no'),
         'fut_unknown': pick('FUT', state='unknown'),
-        'ib_core_symbols': _ib_core_symbols(),
+        'ib_route_symbols': ib_route,
+        'tested_at': max((str(p.get('tested_at') or '') for p in perm.values()), default=''),
         'notes': {s: p['note'] for s, p in perm.items() if p.get('note')},
     }
 

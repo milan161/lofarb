@@ -38,27 +38,39 @@ class _ForceIPv4Adapter(HTTPAdapter):
 US_SYMBOL_PATTERN = re.compile(r'^[A-Z]{2,6}$')
 
 # ══════════════════════════════════════════════════════════════════════════
-# [2026-12-09 东哥定·美股行情一律走富途，IB 只用于下单]
+# [2026-12-09 东哥定·最终版] 全局开关 `USE_FUTU_FOR_US_QUOTES` 已**删除**
 #
-# 事故：12-09 10:01 平仓对冲挂 BUY LMT GLD 30 @343.08，真实卖一 343.90，
-#       挂 6 分钟不成交，单腿裸空 30 股 GLD（≈$10,292）。根因链：
-#   ① IB 免费实时行情**只在 EARLY 段有效**（美东 20:00–21:00 = 北京 09:00–10:00 冬令时），
-#      北京 10:00 之后进 DAY 段需付费订阅 —— 东哥没买 ⇒ 订阅静默停推。
+# 它原是「美股一律走富途、IB 只用于下单」的总闸。当初立这个闸的事故链是：
+#   12-09 10:01 平仓对冲挂 BUY LMT GLD 30 @343.08，真实卖一 343.90，
+#   挂 6 分钟不成交，单腿裸空 30 股 GLD（≈$10,292）。根因：
+#   ① IB 免费实时行情**只在 EARLY 段有效**（北京 09:00–10:00 冬令时），
+#      10:00 之后进 DAY 段需付费订阅 —— 当时没买 ⇒ 订阅静默停推；
 #   ② `ib_reader` 的"死订阅自愈"只判 `last_tick_time.get(sym) is None`，
-#      即**只覆盖"从未收到 tick"**；收过 tick 之后再冻，永远发现不了。
-#   ③ 本文件原 IB 分支只判 `bid > 0 and bid != ask`，不看这个 tick 是几秒前的
-#      ⇒ 把冻在 343.08 的价当"真实卖一"返回。
+#      即**只覆盖"从未收到 tick"**；收过 tick 之后再冻，永远发现不了；
+#   ③ 本文件 IB 分支只判 `bid > 0 and bid != ask`，不看这个 tick 是几秒前的
+#      ⇒ 把冻在 343.08 的价当"真实卖一"返回；
 #   ④ SmartMonitor `_get_etf_price()` 拿 343.08 去挂"打对手价"的限价单。
 #
-# 东哥原话：「程序所有的查询美股一律切换到富途，IB 只用于下单」
-# ⇒ 本开关 = True 时，source='IB' 的美股标的一律**跳过整个 IB 分支**，直接走富途通道。
-#   富途（FutuReader）有付费实时行情，全时段可用，且本就是 8000 侧采样落库
-#   （fund_intraday_quotes.etf_bid1/etf_ask1）的数据源 —— 与看板显示同源。
+# 现在这两个前提都消失了：
+#   · 东哥 2026-12-09 19:07 已购 **NYSE Network B（ARCA）**，31 只标的实时可用；
+#   · 根因③ 已修 —— 见下方 `IB_STALE_SEC` 陈旧闸门，冻价会被判为无报价。
+#
+# ⇒ 取价走 IB 还是富途，不再由全局布尔决定，**逐标的**由库表
+#   `quote_permission.route` 决定（前端「主标的取源」单选，`source_routing.get_symbol_source`
+#   查表）。要全走富途，前端把它们都点成富途即可，不用改代码、不用重启。
 #
 # 🔴 IB 仍然保留的能力（不要一并删掉）：place_us_order 下单、execDetails 成交回执、
-#    commissionReport 佣金、持仓查询。**只有"取价"这一件事不再走 IB。**
+#    commissionReport 佣金、持仓查询。
 # ══════════════════════════════════════════════════════════════════════════
-USE_FUTU_FOR_US_QUOTES = True
+
+# IB 报价陈旧闸门（秒）。
+#   `ib_reader.last_tick_time[sym]` 每收到一个 tick（bid/ask/last 任一）就打点，
+#   本闸门判「这个 tick 是不是太老了」。超过阈值一律视为**无报价**，落富途兜底。
+#   180s 的取法：RTH/扩展时段流动性好的标的每秒都有 tick，180s 已经是极端宽松；
+#   而薄盘口标的（PSI / DBB 这类）tick 本来就稀，阈值再小会误杀真实盘口。
+#   ⚠️ 宁可误判为陈旧（→ 走富途，富途自己有残档闸门）也不能把冻价当真实卖一。
+IB_STALE_SEC = 180
+
 
 class MarketDataService:
     # [V10.1] 熔断器：连续失败 N 次后自动 disabled
@@ -202,13 +214,12 @@ class MarketDataService:
             # 与 config_service 等处的取连接方式对齐。
             _con = self.db._get_conn()
             try:
-                # [AI-2026-09-22] IB 核心池改读 yaml 顶层 ib_core_symbols —— 该配置的唯一权威源
-                # （前端设置页 GET/POST /api/config/ib_core_symbols 直接读写它，main.py:1529-1570）。
-                # 旧实现读 DB data_source_config.ib_config.whitelist，而那份只是 6 只的陈旧副本
-                # （GLD/USO/XOP/SPY/QQQ/INDA），缺 SLV/XBI/VGT/XLY/KWEB → 富途作为 IB 备份
-                # 覆盖不了 IB 核心池，IB 真出问题切不过去。又一处双重真相源，现予消除。
-                from arbcore.config.source_routing import IB_CORE_ARBITRAGE_SYMBOLS
-                syms += list(IB_CORE_ARBITRAGE_SYMBOLS)
+                # [2026-12-09 东哥定] IB 核心池来源从 YAML `ib_core_symbols` 改为库表
+                # `quote_permission.route='IB'`（前端「主标的取源」单选写这一列）。
+                # ⚠️ 这批标的**必须**留在富途订阅白名单里：IB 拿不到价时要落富途兜底，
+                #    兜底走的是 futu_reader.get_prices()，没订阅就兜不住。
+                from arbcore.config.source_routing import get_ib_route_symbols
+                syms += list(get_ib_route_symbols())
 
                 # 每只基金自身最新日期的篮子成分（DB 唯一权威口径，不读 yaml/json 旧篮子）
                 # [AI-2026-09-22] 排除 unified_fund_list.paused=1 的基金 —— 这些基金不订阅任何标的，
@@ -582,38 +593,55 @@ class MarketDataService:
         # [FIX] 根据 source 决定是否走美股通道
         if source == 'IB':
             # [AI-2026-10-09 东哥拍板] 取消 is_quote_window 时间门禁：程序估值与时间无关，行情展示数据驱动。
-            # IB 分支已有 `bid>0 且 bid!=ask` 真实盘口门槛（无推送自然落到富途兜底/等待数据），无需时间判断。
+            # IB 分支已有 `bid>0 且 bid!=ask` 真实盘口门槛 + 下面的陈旧闸门，无需时间判断。
             # 不影响 Lazy_trader 夜盘下单（其直连 ib_reader，不经此路径）。
-            # [2026-12-09 东哥定·美股行情一律走富途，IB 只用于下单] 见文件顶部 USE_FUTU_FOR_US_QUOTES 注释。
-            #   开关打开时**整个 IB 取价分支被跳过**：in_window 强制 False，熔断检查也不做
-            #   （IB 熔断与"用不用它取价"已无关），直接落到下面的富途通道。
-            #   这样连 `_circuit_is_tripped('IB') → return None` 这条早退也一并绕过 —— 否则
-            #   IB 一熔断就整只标的取不到价，等于把行情生死绑在一条我们已不用的链路上。
+            # [2026-12-09 东哥定·最终版] 全局开关 USE_FUTU_FOR_US_QUOTES 已删除（见文件头）。
+            #   能不能走到这里，完全由 `source_routing.get_symbol_source()` 查库表
+            #   `quote_permission.route` 决定 —— route='IB' 才会进本分支。
             # [2026-12-09 东哥定] 原 is_ib_night 名字叫「夜盘」，实际答的是「A 股交易窗口」。
             #   旧判据 = 北京 09:00–16:50（冬）/ 08:00–15:50（夏），成立前提是「没买 IB 订阅、
             #   只有 EARLY 段免费给数据」。东哥 2026-12-09 19:07 已购 NYSE Network B（ARCA），
             #   且 IB 时段模型改为 EARLY(美东20-21点) + 扩展(21:00→20:00 T+1) 24h 连续，
             #   旧前提全部消失 ⇒ 语义正名为 in_window（业务窗口）。
             in_window = False
-            if not USE_FUTU_FOR_US_QUOTES:
-                if self.ib_reader:
-                    fn = getattr(self.ib_reader, 'is_a_share_session', None) \
-                        or getattr(self.ib_reader, 'is_us_night_session', None)
-                    if callable(fn):
-                        in_window = fn()
-                # [V10.1] 熔断检查
-                if self._circuit_is_tripped('IB'):
-                    logger.debug(f"🔴 IB 已熔断，跳过 {symbol}")
-                    return None
+            if self.ib_reader:
+                fn = getattr(self.ib_reader, 'is_a_share_session', None) \
+                    or getattr(self.ib_reader, 'is_us_night_session', None)
+                if callable(fn):
+                    in_window = fn()
+            # [V10.1] 熔断检查
+            if self._circuit_is_tripped('IB'):
+                logger.debug(f"🔴 IB 已熔断，跳过 {symbol}")
+                return None
 
-            # 1. 尝试从 IB 获取（仅夜盘时段，IB 没有行情订阅）
-            if (not USE_FUTU_FOR_US_QUOTES) and in_window and self.ib_reader and self.ib_reader.connected:
+            # 1. 尝试从 IB 获取
+            if in_window and self.ib_reader and self.ib_reader.connected:
                 prices = getattr(self.ib_reader, 'prices', {})
                 if symbol in prices and prices[symbol]:
                     price_data = prices[symbol]
                     bid = price_data.get('bid', 0) if isinstance(price_data, dict) else 0
                     ask = price_data.get('ask', 0) if isinstance(price_data, dict) else 0
                     last = price_data.get('last', 0) if isinstance(price_data, dict) else 0
+                    # 🔴 [2026-12-09 东哥定] 报价陈旧闸门 —— 切回 IB 的**前置条件**。
+                    #   事故复盘（12-09 10:01 裸空 30 股 GLD）：原判据只有 `bid>0 and bid!=ask`，
+                    #   而 IB 停推之后 `prices[sym]` 里的旧值**永远不会变**，
+                    #   于是一个冻在 343.08 的价被当成"真实卖一"返回，拿去挂了 6 分钟不成交的限价单。
+                    #   `ib_reader.last_tick_time[sym]` 每收到一个 tick 就打点（含 bid/ask/last 任一），
+                    #   这里判"这个 tick 是几秒前的"，超时一律视为无报价 ⇒ 落富途兜底。
+                    #   ⚠️ 宁可误判陈旧（富途有自己的残档闸门兜着），也不能把冻价当真实盘口。
+                    _tick_ts = (getattr(self.ib_reader, 'last_tick_time', {}) or {}).get(symbol, 0)
+                    _age = (time.time() - _tick_ts) if _tick_ts else None
+                    if _age is None or _age > IB_STALE_SEC:
+                        _now = time.time()
+                        if not hasattr(self, '_ib_stale_log_time'):
+                            self._ib_stale_log_time = {}
+                        if _now - self._ib_stale_log_time.get(symbol, 0) > 300:
+                            self._ib_stale_log_time[symbol] = _now
+                            logger.warning(
+                                f"⏳ [IB陈旧] {symbol} 最后一次 tick "
+                                f"{'从未收到' if _age is None else f'{int(_age)}s 前'}"
+                                f"（阈值 {IB_STALE_SEC}s）⇒ 判为无报价，落富途兜底")
+                        bid = ask = last = 0
                     # [AI-2026-08-03] 仅当长连接推送了真实盘口（买一价≠卖一价）才返回 IB 实时盘口。
                     # bid==ask 说明长连接未推送真实盘口（仅历史成交价快照或无数据），严禁把成交价
                     # 伪装成买一卖一返回（违反 014 文档红线11：禁止只保留 tickType=4 丢弃 1/2）。
@@ -632,7 +660,8 @@ class MarketDataService:
                             'bid_size': bid_size,
                             'ask_size': ask_size,
                             'amount': bid_size,
-                            'source': 'IB'
+                            'source': 'IB',
+                            'stale': False,
                         }
                     # bid==ask 或 bid<=0：无真实盘口，不返回 IB（不伪装成交价）
                 # IB已连接但prices中没有该symbol，启动轮询线程
@@ -646,10 +675,8 @@ class MarketDataService:
                     logger.info(f"⏳ IB正在获取{symbol}，请稍后...")
                     self._ib_wait_log_time[symbol] = now
                 # IB 有数据但没盘口 → 不返回，继续走富途备用源
-            elif USE_FUTU_FOR_US_QUOTES:
-                logger.debug(f"[MDS] 美股行情走富途（东哥定：IB 只用于下单）{symbol}")
             elif not in_window and self.ib_reader and self.ib_reader.connected:
-                logger.debug(f"[MDS] 非夜盘时段，跳过IB直接走富途 {symbol}")
+                logger.debug(f"[MDS] 非 A 股交易窗口，跳过IB直接走富途 {symbol}")
             elif self.ib_reader and not self.ib_reader.connected:
                 logger.debug(f"⚠️ IB未连接（待手动连接），美股ETF{symbol}尝试回退至富途")
             else:
@@ -726,15 +753,15 @@ class MarketDataService:
             
             # 3. 都拿不到数据：区分原因返回
             if in_window:
-                return None  # 夜盘：IB+富途都失败，正常返回None
+                return None  # 交易窗口内：IB+富途都失败，正常返回None
             if self.ib_reader and self.ib_reader.connected:
-                return {       # 非夜盘：IB有连接但没行情，富途也无数据
+                return {       # 窗口外：IB有连接但没行情，富途也无数据
                     'symbol': symbol,
                     'price': 0,
                     'bid': None,
                     'ask': None,
                     'amount': 0,
-                    'source': '非夜盘时段'
+                    'source': '窗口外无报价'
                 }
             return None # [FIX] 美股不能继续往下走A股引擎
                     

@@ -21,69 +21,53 @@ logger = logging.getLogger(__name__)
 
 
 # ============================================================================
-# [2026-12-09 东哥定] IB 行情订阅总开关 —— 默认停用，改走富途
+# [2026-12-09 东哥定·最终版] 全局开关 `IB_QUOTE_ENABLED` 已**删除**
 # ----------------------------------------------------------------------------
-# 【为什么停】
-#   ~~本账号没有买 IB 美股实时行情订阅~~ —— **此前提已于 2026-12-09 19:07 失效**：
-#   东哥当日购买了 **NYSE Network B（ARCA）**，21:35 用 clientId=97 只读复测，
-#   31 只 ARCA/BATS 标的拿到真实 bid/ask/last（含 XOP / GLD / USO / SLV / SPY）。
-#   剩下的 18 只报 **10089**「对 API 需要额外订阅」（17 只 NASDAQ + TSM 的 NYSE），
-#   东哥定：这批不追，对冲腿走富途。
+# 它原本是「没买 IB 订阅 ⇒ 干脆不订阅行情，全走富途」的总闸。该前提已于
+# 2026-12-09 19:07 失效：东哥购买了 **NYSE Network B（ARCA）**，21:35 用 clientId=97
+# 只读复测，31 只 ARCA/BATS 标的拿到真实 bid/ask/last（含 XOP / GLD / USO / SLV / SPY）。
+# 剩下 18 只报 **10089**「对 API 需要额外订阅」（17 只 NASDAQ + TSM 的 NYSE），
+# 东哥定：这批不追，对冲腿走富途。
 #
-#   ⚠️ 但开关**暂时仍保持停用**，原因是切回 IB 前必须先把这两件事修完（否则会重演事故）：
-#     ① `_pick_mkt_exchange()` 原对非 EARLY 段一律返回 SMART，而实测 **GLD 用 SMART
-#        报 10168 拿不到数据、用 ARCA 正常**（bid 346.00 / ask 346.09）。已改为按
-#        `quote_permission.exchange`（reqContractDetails 的 primaryExchange）查表。
-#     ② IB 侧缺**报价陈旧检测**：`last_tick_time[sym]` 每 tick 都在打点，但消费端
-#        (`market_data_service.get_realtime_quote` 的 IB 分支) 只判 `bid>0 且 bid!=ask`，
-#        冻价会被当成真实卖一 —— 这正是 12-09 10:01 裸空 30 股 GLD 的根因。
-#     两件都修完、且盘中实测稳定后，才设 `ARB_IB_QUOTE_ENABLED=1`。
+# ⇒ 现在**没有全局开关**了。行情要不要订阅，逐标的由库表决定：
+#      quote_permission.venue  = 实测能不能拿到（IB 权限事实）
+#      quote_permission.route  = 现在选哪条通道（前端「主标的取源」单选，东哥的决定）
+#   订阅池 = `source_routing.get_ib_route_symbols()` = SELECT symbol WHERE route='IB'
+#   改一只标的不必改代码、不必重启，最多 60 秒（route 缓存 TTL）自动生效。
 #
-#   历史背景（EARLY 免费期，保留备查）：
+# 切回 IB 前必须已完成的两件事（均已完成，勿回滚）：
+#   ① `_pick_mkt_exchange()` 按 `quote_permission.exchange` 查真实上市地
+#      （GLD 用 SMART 报 10168 拿不到数据、用 ARCA 正常：bid 346.00 / ask 346.09）
+#   ② IB 侧**报价陈旧检测**：`market_data_service` 的 IB 分支加了 `IB_STALE_SEC` 闸门，
+#      超时视为无报价 → 落富途兜底。原缺陷：只判 `bid>0 且 bid!=ask`，
+#      冻价会被当成真实卖一 —— 这正是 12-09 10:01 裸空 30 股 GLD 的根因。
+#
+# 历史背景（EARLY 免费期，保留备查）：
 #   09:00-10:00 还能拿到数据，是因为 EARLY 盘前时段 IB 免费给；
 #   10:00 一到 `_pick_mkt_exchange()` 切 SMART，就必然零 tick。
 #   2026-12-09 实测：10:00:04 最后一次 tick → 10:10:10 看门狗才动（606s）→
 #   10:20:10 又动一次（1206s）→ 10:20:32 手动重启才恢复。**哑火整整 20 分钟**。
 #   期间所有盘口/折价全靠富途供数（富途每 30s 推一次 GLD，交易未受影响）。
 #
-# 【停用范围 —— 只停"行情订阅"，绝不动"下单"】
-#   ✅ 停：reqMktData 订阅、死订阅重订、陈旧数据看门狗、10168 权限噪音
-#   ❌ 保留：TCP 连接、place_us_order / cancel_all_orders / execDetails /
-#            orderStatus / commissionReport / fetch_executions / nextValidId
-#   原因：SmartMonitor 的对冲腿下单走的是**同一个 IBReader 实例**
-#        （`lazy_trader.ib_reader.place_us_order`），连接一断对冲就废。
-#
-# 🔴🔴 【本开关**碰不到**的两条独立 IB 连接 —— 以后别再误伤】
-#   本模块（clientId=2）只是 IB 三条连接之一，另外两条各开各的：
+# 🔴🔴 【本模块（clientId=2）只是 IB 三条连接之一 —— 以后别再误伤】
 #     ① GIFT Nifty 延迟流：`arbcore/fetchers/ib_gift_collector.py`，**clientId=92**，
-#        `reqMarketDataType(3)` 免费延迟快照，每 5 分钟写本机 `arb_master.db`
-#        的 `gift_nifty_quotes` 表 → 推 ARM → 喂 **164824 印度基金**的 HRV 曲线。
-#        **本开关对它零影响**（该文件里 `IB_QUOTE_ENABLED` 引用数 = 0）。
+#        `reqMarketDataType(3)` 免费延迟快照，每 5 分钟写 `gift_nifty_quotes` 表
+#        → 喂 **164824 印度基金**的 HRV 曲线。只喂曲线趋势，**不驱动下单**。
 #        ⚠️ 它自己的注释写明「绝不在 clientId=2 上设 type3 —— 会降级 XOP 夜盘免费实时盘口」，
 #           所以它必须是独立连接，不能合并进本模块。
 #     ② MCL 原油期货：`services/ib_mcl_quote.py`，**clientId=96**，
-#        喂 160723 / 161129 / 501018 三只原油的 MCL 行情。同样**零影响**。
-#   2026-12-09 13:22 实证（本开关已生效、8000 于 12:09 重启后）：
-#     · `gift_nifty_quotes` 仍按 12:54 / 12:59 / 13:04 / 13:09 / 13:14 / **13:19:44** 每 5 分钟稳定写入；
-#     · `/api/fund/164824/holding-realtime` 正常返回 hrv=1.3684、gift_price=26051.5、gift_quote_ts=13:19:44。
-#   ⇒ **「停 IB 美股行情」≠「停 GIFT」≠「停 MCL」。** 东哥 13:22 专门问过这件事。
-#   另注：GIFT 延迟流只喂**曲线趋势**（图2/图3），**不驱动下单** ——
-#     真正下单读本地 3s 盘口实时价（见 LOFarb `docs/004_8_164824印度基金_套利实战与盘口流动性.md` §5）。
+#        喂 160723 / 161129 / 501018 三只原油的 MCL 行情。
+#   ⇒ **「改 IB 美股行情」≠「动 GIFT」≠「动 MCL」。** 东哥 2026-12-09 13:22 专门确认过。
+#   下单通道（place_us_order / execDetails / orderStatus / commissionReport /
+#   fetch_executions / nextValidId / TCP 连接）与本模块的行情订阅**无关**，
+#   SmartMonitor 的对冲腿走的是**同一个 IBReader 实例**，连接一断对冲就废。
+#
+# 还剩两个已知缺陷（未修，属稳健性改进，不阻塞）：
+#   · `_polling_loop_inner` 只订阅一次，跨时段不会主动切 exchange，
+#     要等 300s 死订阅检测才被动重订；
+#   · `stale_reconnect_threshold = 600` 太慢（10 分钟），建议降到 120s，
+#     并把看门狗状态暴露到前端顶栏（现在只在日志里，用户看不见行情卡了）。
 # ============================================================================
-# 【恢复方法 —— 代码一行没删，随时可切回】
-#   ① 行情订阅：**已于 2026-12-09 19:07 购买 NYSE Network B（ARCA）** ✅
-#      剩余缺口 = NASDAQ（17 只）+ NYSE（TSM），报 10089，需另买 API 附加项；
-#      东哥定不追，这批对冲腿走富途。
-#   ② 开关：环境变量设 `ARB_IB_QUOTE_ENABLED=1` 重启 8000 即可，不需改代码。
-#      🔴 但**先修完上面「为什么停」里的 ① ②** 再打开。
-#   ③ 还剩两个已知缺陷（未修，属稳健性改进，不阻塞）：
-#      · `_polling_loop_inner` 只订阅一次，跨时段不会主动切 exchange，
-#        要等 300s 死订阅检测才被动重订；
-#      · `stale_reconnect_threshold = 600` 太慢（10 分钟），建议降到 120s，
-#        并把看门狗状态暴露到前端顶栏（现在只在日志里，用户看不见行情卡了）。
-# ============================================================================
-IB_QUOTE_ENABLED = os.environ.get('ARB_IB_QUOTE_ENABLED', '0').strip().lower() \
-    not in ('0', 'false', 'off', 'no', '')
 
 
 # Windows GBK encoding safe print helper
@@ -502,8 +486,7 @@ class IBReader(EWrapper, EClient):
             self.polling_thread.start()
             print("[IBReader] 启动 IB 后台轮询线程")
         # [AI-2026-08-02] 陈旧数据看门狗随轮询一同启动（独立线程，避免自 join 死锁）
-        # [2026-12-09 东哥定] 行情停用时不建线程（连空转都省掉），见文件头 IB_QUOTE_ENABLED
-        if IB_QUOTE_ENABLED and not self._stale_watchdog_running:
+        if not self._stale_watchdog_running:
             self._stale_watchdog_running = True
             self._stale_watchdog_thread = threading.Thread(target=self._stale_watchdog_loop, daemon=True)
             self._stale_watchdog_thread.start()
@@ -535,16 +518,10 @@ class IBReader(EWrapper, EClient):
           红线约束（disconnect_from_ib/reconnect）在 Job1 自动重连时同样严守：
           - 即时停用开关：环境变量 ARB_IB_STALE_GUARD=0 可不经改代码关闭本看门狗。
         """
-        # [2026-12-09 东哥定] 行情已停用 → 看门狗整条不启动。
-        #   看门狗的唯一职责是"行情断了/僵了去重连"，行情既然不订阅，它只会空转，
-        #   且在无订阅权限时反复 reconnect 纯属噪音（12-09 实测 10:10/10:20 各触发一次）。
-        #   ⚠️ 注意：这里只跳过看门狗，**不影响**轮询循环里的断线自愈重连
-        #      （`_polling_loop_inner` 顶部 `if not self.connected` 那段），下单通道照常。
-        if not IB_QUOTE_ENABLED:
-            self._stale_watchdog_running = False
-            logger.info("[IB] 行情订阅已停用（走富途），陈旧数据看门狗不启动")
-            return
-        # 即时停用开关：无需改代码即可关闭看门狗
+        # [2026-12-09 东哥定·最终版] 全局开关 IB_QUOTE_ENABLED 已**删除**。
+        #   行情要不要订阅，不再由一个全局布尔决定，而是逐标的由库表
+        #   `quote_permission.route` 决定（前端「主标的取源」单选）。
+        #   下面这句只保留环境变量级的应急刹车，默认开。
         if os.environ.get('ARB_IB_STALE_GUARD', '1') == '0':
             self._stale_watchdog_running = False
             logger.info("[IB] 陈旧数据看门狗已被环境变量 ARB_IB_STALE_GUARD=0 禁用")
@@ -618,9 +595,10 @@ class IBReader(EWrapper, EClient):
             # 兼容原有的 YAML 动态读取，并且优先支持从数据库加载白名单
             try:
                 # [V7.3] IB 只订阅核心套利标的，不拉取全量 SYMBOL_SOURCE_MAP
-                # 核心标的列表从配置读取，支持用户自定义
-                from arbcore.config.source_routing import IB_CORE_ARBITRAGE_SYMBOLS
-                new_symbols = list(IB_CORE_ARBITRAGE_SYMBOLS)
+                # [2026-12-09 东哥定] 名单来源从 YAML `ib_core_symbols` 改为库表
+                #   `quote_permission.route='IB'`（前端「主标的取源」单选写这一列）。
+                from arbcore.config.source_routing import get_ib_route_symbols
+                new_symbols = list(get_ib_route_symbols())
                 # [AI-2026-08-06] 仅当标的列表变化时才打印，避免每 5s 轮询循环反复刷屏
                 if new_symbols != getattr(self, '_last_printed_symbols', None):
                     self._last_printed_symbols = new_symbols
@@ -652,25 +630,11 @@ class IBReader(EWrapper, EClient):
             
             self.fetch_prev_closes_once()
 
-            # [2026-12-09 东哥定] 行情订阅已停用（见文件头 IB_QUOTE_ENABLED 注释）。
-            #   本分支只做一件事：把可能残留的行情订阅清干净，然后空转维持连接。
-            #   ⚠️ 连接不在这里断：下一轮顶部的 `if not self.connected` 会继续自愈重连，
-            #      place_us_order / execDetails 等下单通道依赖它，绝不能停。
-            #   要恢复行情：环境变量 ARB_IB_QUOTE_ENABLED=1 重启即可，本分支自动不进入。
-            if not IB_QUOTE_ENABLED:
-                if self.symbol_req_ids or self.mkt_req_ids:
-                    for _rid in list(self.mkt_req_ids.keys()):
-                        try:
-                            self.cancelMktData(_rid)
-                        except Exception:
-                            pass
-                    self.mkt_req_ids.clear()
-                    self.symbol_req_ids.clear()
-                    self.subscribe_time.clear()
-                    logger.info("[IB] 行情订阅已停用（走富途），已清空全部行情订阅；下单通道保留")
-                # 降低空转频率，避免无谓 CPU/日志
-                time.sleep(self.polling_interval * 2)
-                continue
+            # [2026-12-09 东哥定] 全局开关 IB_QUOTE_ENABLED 已删除（见文件头）。
+            #   行情订阅不再有「总闸」，逐标的由 quote_permission.route 决定：
+            #   route='IB' 的标的进订阅池，其余走富途。要全停就前端把它们都点成富途。
+            #   订阅池每轮（5s）重新读一次 route 缓存（source_routing 内部 60s TTL），
+            #   所以东哥点完单选最多 60 秒自动生效，不用重启。
 
             # [2026-12-09 东哥定] 判据从「美股夜盘」改为「A 股交易窗口」。
             #   旧逻辑的初衷是「没买订阅、只有 EARLY 免费，过了就零 tick，不如掐掉」，
