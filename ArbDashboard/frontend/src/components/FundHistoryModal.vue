@@ -43,6 +43,18 @@
           <div class="hd-rt-head">
             <span class="hd-rt-title">{{ curveTitle }}</span>
             <span class="hd-rt-sub">{{ curveSub }}</span>
+            <!-- [2026-12-10 东哥定] N 日连续拼接周期切换，照 8001 实时监控页 1/5/10/20+全部；
+                 原生 button + 内联 style 强控选中底色（naive n-button 内部变量会盖掉内联背景）。 -->
+            <span class="hd-curve-days">
+              <button
+                v-for="n in CURVE_DAY_OPTIONS"
+                :key="n"
+                type="button"
+                :style="curveDayBtnStyle(n)"
+                :title="n === 120 ? '全部：ARM 有多少个采样日就画多少天，缺采样日留空' : `最近 ${n} 个交易日连续拼接`"
+                @click="setCurveDays(n)"
+              >{{ n === 120 ? '全部' : `${n}日` }}</button>
+            </span>
           </div>
           <v-chart v-if="chartTicks.length" class="hd-rt-chart" :option="rtChartOption" autoresize />
           <div v-else class="hd-rt-empty">{{ curveArmMissing ? 'ARM未采集（该基金不在分钟采样白名单）' : 'ARM分钟数据加载中…' }}</div>
@@ -491,20 +503,29 @@ const fxRows = computed<any[]>(() => {
 // 曲线从 09:30 连续到 15:00，不依赖是否打开页面、不依赖浏览器缓存；关窗即停轮询。
 // 不在 ARM 采集白名单的基金 → arm_missing=true → 显示「ARM未采集」空白，不造假。
 // v1/v2 口径（后端已组装）：商品=参考/官方溢价、日本=单线溢价、其它=砸单开仓/平仓。
-interface RtTick { t: string; price: number | null; v1: number | null; v2: number | null }
+interface RtTick { t: string; date?: string; price: number | null; v1: number | null; v2: number | null }
 const chartTicks = ref<RtTick[]>([])
 const curveDate = ref('')
 const curveArmMissing = ref(false)
+// [2026-12-10 东哥定] N 日连续拼接：1/5/10/20/全部，与 8001 实时监控页同口径。
+// 120 = 全部（后端上限 120，实际画库里所有可用日；ARM 有多少天画多少天，缺采样日留空不占窗口）。
+const CURVE_DAY_OPTIONS = [1, 5, 10, 20, 120]
+const curveDays = ref(1)
+const curveDayBtnStyle = (n: number) => curveDays.value === n
+  ? 'font-size:11px;font-weight:bold;padding:2px 8px;border-radius:4px;border:1px solid #2563eb;background:#2563eb;color:#fff;cursor:pointer;'
+  : 'font-size:11px;padding:2px 8px;border-radius:4px;border:1px solid #e2e8f0;background:#f8fafc;color:#475569;cursor:pointer;'
+const setCurveDays = (n: number) => { if (curveDays.value === n) return; curveDays.value = n; rtFetch() }
 let rtTimer: ReturnType<typeof setInterval> | null = null
 
 const rtFetch = async () => {
   if (!props.fundCode) return
   const code = props.fundCode
+  const days = curveDays.value
   try {
     // [2026-12-08 东哥拍板] 图1详情弹窗走 woody 口径：四只穿透基金(三原油+164824)读 woody/USO/INDA 列，
     // 其余基金 rt_val 本就是 woody 不变；图2持仓穿透仍走默认 holding(HRV)，两图口径就此分开。
-    const res = await getMinuteCurve(code, 1, 'woody')
-    if (code !== props.fundCode) return // 切换基金竞态：旧请求丢弃
+    const res = await getMinuteCurve(code, days, 'woody')
+    if (code !== props.fundCode || days !== curveDays.value) return // 切基金/切周期竞态：旧请求丢弃
     const d = res.data?.data
     if (!d) return
     if (d.arm_missing) {
@@ -514,7 +535,7 @@ const rtFetch = async () => {
     }
     curveArmMissing.value = false
     curveDate.value = d.date || ''
-    chartTicks.value = (d.points || []).map((p: any) => ({ t: p.t, price: p.price, v1: p.v1, v2: p.v2 }))
+    chartTicks.value = (d.points || []).map((p: any) => ({ t: p.t, date: p.date, price: p.price, v1: p.v1, v2: p.v2 }))
   } catch {}
 }
 const rtStop = () => { if (rtTimer) { clearInterval(rtTimer); rtTimer = null } }
@@ -526,11 +547,13 @@ const rtStart = () => {
   rtTimer = setInterval(rtFetch, 60000)  // 分钟点，60s 拉一次即可；盘中后端内置按需同步
 }
 
+const curvePeriodLabel = computed(() => curveDays.value === 120 ? '全部' : `${curveDays.value}日`)
 const curveTitle = computed(() => {
   if (curveArmMissing.value) return '折价曲线'
-  if (isJapanFund.value) return `ARM分钟溢价曲线 · ${curveDate.value}`
-  if (isCommodityFund.value) return `ARM分钟折价曲线（参考/官方口径）· ${curveDate.value}`
-  return `ARM分钟折价曲线（砸单口径）· ${curveDate.value}`
+  const p = ` · ${curvePeriodLabel.value}连续`
+  if (isJapanFund.value) return `ARM分钟溢价曲线${p} · ${curveDate.value}`
+  if (isCommodityFund.value) return `ARM分钟折价曲线（参考/官方口径）${p} · ${curveDate.value}`
+  return `ARM分钟折价曲线（砸单口径）${p} · ${curveDate.value}`
 })
 const curveSub = computed(() => {
   if (curveArmMissing.value) return ''
@@ -539,11 +562,45 @@ const curveSub = computed(() => {
   return '开仓 = LOF卖一/Safe−1 · 平仓 = LOF买一/Peg−1 · ARM 分钟点'
 })
 
+// [2026-12-10 东哥定] 多日横轴：category data = MM-DD HH:MM（连续拼接），
+// 日期分隔标签只标每天首点（09:25/09:30），中午/尾盘另标 11:00、14:00，20 日以上按 step 抽稀防糊。
+const curveAxisLabels = computed(() => chartTicks.value.map(p =>
+  p.date ? `${p.date.slice(5)} ${p.t}` : p.t))
+const curveMultiDay = computed(() => curveDays.value > 1)
+const curveLabelDays = computed(() => {
+  const days: string[] = []
+  for (const p of chartTicks.value) if (p.date && !days.includes(p.date)) days.push(p.date)
+  return days
+})
+
 const rtChartOption = computed(() => ({
-  grid: { left: 56, right: 56, top: 28, bottom: 24 },
+  grid: { left: 56, right: 56, top: 28, bottom: curveMultiDay.value ? 34 : 24 },
   legend: { top: 0, left: 56, itemWidth: 14, itemHeight: 2, textStyle: { fontSize: 11, color: '#4b5d52' } },
   tooltip: { trigger: 'axis', textStyle: { fontSize: 11 } },
-  xAxis: { type: 'category', data: chartTicks.value.map(p => p.t), axisLabel: { fontSize: 10, color: '#6b7d70' }, axisLine: { lineStyle: { color: '#cfd8d2' } } },
+  xAxis: {
+    type: 'category',
+    data: curveAxisLabels.value,
+    boundaryGap: false,
+    axisLine: { lineStyle: { color: '#cfd8d2' } },
+    axisLabel: curveMultiDay.value
+      ? {
+          fontSize: 10, color: '#6b7d70',
+          interval: (idx: number) => {
+            const label = curveAxisLabels.value[idx] || ''
+            const t = label.slice(6)          // HH:MM
+            const day = chartTicks.value[idx]?.date || ''
+            const allDays = curveLabelDays.value
+            // 日期行：每天首点 + 11:00 + 14:00；天数多时按 step 只标部分日期
+            const step = Math.max(1, Math.ceil(allDays.length / 8))
+            const dayIdx = allDays.indexOf(day)
+            const showDay = dayIdx >= 0 && (dayIdx === 0 || dayIdx === allDays.length - 1 || dayIdx % step === 0)
+            if (showDay && (t === '09:25' || t === '09:30')) return true
+            return t === '11:00' || t === '14:00'
+          },
+          formatter: (v: string) => v,
+        }
+      : { fontSize: 10, color: '#6b7d70' },
+  },
   yAxis: [
     { type: 'value', scale: true, axisLabel: { fontSize: 10, color: '#6b7d70' }, splitLine: { lineStyle: { color: '#eef2ef' } } },
     { type: 'value', scale: true, position: 'right', axisLabel: { fontSize: 10, color: '#6b7d70', formatter: (v: number) => v.toFixed(2) + '%' }, splitLine: { show: false } },
@@ -573,6 +630,7 @@ watch([() => props.show, () => props.fundCode], ([v]) => {
     return
   }
   historyView.value = 'detail'
+  curveDays.value = 1   // [2026-12-10] 切基金重置周期到 1 日，避免沿用上一支的 N 日视图
   if (props.fundCode) fundStore.fetchFundHistory(props.fundCode)
   if (!(props.fund && props.fund.price != null) && tableData.value.length === 0) {
     fundStore.fetchDashboard(true).catch(() => {})
@@ -668,6 +726,7 @@ const reconcileStaticValHandler = async () => {
 .hd-rt-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 2px; }
 .hd-rt-title { font-size: var(--co-fs-sm); font-weight: 700; color: var(--co-text); }
 .hd-rt-sub { font-size: var(--co-fs-xs); color: var(--co-text-3); }
+.hd-curve-days { display: inline-flex; gap: 3px; margin-left: auto; align-self: center; white-space: nowrap; }
 .hd-rt-chart { width: 100%; height: 200px; }
 .hd-rt-empty { height: 60px; display: flex; align-items: center; justify-content: center; font-size: var(--co-fs-sm); color: var(--co-text-3); }
 .hd-error-foot {

@@ -618,8 +618,16 @@ class DashboardAggregatorMixin:
     # 不碰后台定时红线（后台仍交易时段零 ARM 交互）；仅在打开曲线时由前端触发。
     _curve_sync_ts = {}
     _CURVE_SYNC_TTL = 60.0
+    # [2026-12-10 东哥定] N 日视图：按单基金补最近 N 个交易日缺失分钟点，5 分钟节流一次
+    #（历史日不常变；与当天 60s 同步分开，避免多日切档反复 ssh）。
+    _curve_history_sync_ts = {}
+    _CURVE_HISTORY_SYNC_TTL = 300.0
+    # [2026-12-10 修] 4 只日经225 ETF 自 12-08 起 ARM 已采分钟点（JAPAN_NK_CODES），
+    #   12-08 曲线重构时白名单沿用旧 13 只漏加日本 ⇒ 513000 被误拦成「ARM未采集」。现补入。
+    #   513800=TOPIX 不采（ARM 0 行），仍留在白名单外，显示「ARM未采集」属实。
     _CURVE_ARM_FUNDS = ('162411', '164701', '161116', '160719', '513350', '159518', '161127',
-                        '160723', '161129', '501018', '161226', '159985', '164824')
+                        '160723', '161129', '501018', '161226', '159985', '164824',
+                        '513000', '513520', '159866', '513880')
     _CURVE_JAPAN = ('513000', '513520', '159866', '513880', '513800')
     _CURVE_COMMODITY = ('161226', '159985')
 
@@ -642,6 +650,9 @@ class DashboardAggregatorMixin:
               * 三原油+164824：图1 读 woody_* 列、图2 读原 open/close_premium（HRV：CL 三档/GIFT）
           - arm_missing=True：基金不在 ARM 采集白名单 → 前端显示「ARM未采集」空白，不造假。
           - 盘中当天数据陈旧时按需同步一次 ARM 分钟到本机（60s 节流，线程池外由同步 def 端点调用）。
+        - days>1（N 日连续拼接，2026-12-10 东哥定）：按最近 N 个有数据交易日升序拼接成一条连续曲线，
+          每点带 date 字段（前端横轴拼 MM-DD HH:MM）；多日先按单基金补缺失历史（5 分钟节流）。
+          N 上限 120（按钮 1/5/10/20/全部，「全部」= 库里所有可用日），ARM 有多少天画多少天，缺采样日留空不占窗口。
         """
         # 图1 woody 口径只对这四只分流（它们的原列是 HRV）；其余基金两图同列。
         _woody_split = curve == 'woody' and fund_code in ('160723', '161129', '501018', '164824')
@@ -684,17 +695,24 @@ class DashboardAggregatorMixin:
         except Exception as _e:
             silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.sync_guard', _e)
 
-        days = max(1, min(int(days or 1), 5))
-        conn = self.db._get_conn()
-        try:
-            _dates = [r[0] for r in conn.execute(
-                "SELECT DISTINCT date FROM fund_intraday_quotes WHERE fund_code=? "
-                "ORDER BY date DESC LIMIT ?", (fund_code, days)).fetchall()]
-            if not _dates:
-                return out
-            _d = _dates[0]  # 最新交易日
-            _is_jp = fund_code in self._CURVE_JAPAN
-            _is_cm = fund_code in self._CURVE_COMMODITY
+        days = max(1, min(int(days or 1), 120))   # [2026-12-10] 放开：ARM 有多少天画多少天（按钮「全部」传 120）
+        _is_jp = fund_code in self._CURVE_JAPAN
+        _is_cm = fund_code in self._CURVE_COMMODITY
+
+        # 多日视图：按单基金补最近 N 个交易日缺失分钟点（5 分钟节流）。
+        # 单日不变（当天点仍靠上面 60s 按需同步）；补数只补历史日，INSERT OR IGNORE 幂等。
+        if days > 1:
+            now_mono = time.monotonic()
+            if now_mono - self._curve_history_sync_ts.get(fund_code, 0) >= self._CURVE_HISTORY_SYNC_TTL:
+                self._curve_history_sync_ts[fund_code] = now_mono
+                try:
+                    from services.intraday.arm_sync_service import sync_fund_recent_days
+                    sync_fund_recent_days(fund_code, days)
+                except Exception as _he:
+                    silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.history_sync', _he)
+
+        def _assemble_day(conn, _d):
+            """单日点组装（口径逻辑只此一处，单日/多日共用）。返回当日的点列表。"""
             _rows = conn.execute(
                 "SELECT time, price, rt_val, off_val, open_premium, close_premium, premium, "
                 "lof_bid1, lof_ask1, woody_val, woody_open_premium, woody_close_premium "
@@ -708,7 +726,6 @@ class DashboardAggregatorMixin:
             _gift_minutes, _gift_prices = [], []
             if fund_code == '164824':
                 try:
-                    import bisect as _bisect
                     for _gr in conn.execute(
                         "SELECT quote_ts_bj, price FROM gift_nifty_quotes "
                         "WHERE substr(quote_ts_bj,1,10)=? AND price IS NOT NULL AND price>0 "
@@ -770,7 +787,25 @@ class DashboardAggregatorMixin:
                     _pts.append(_pt)
                 except (TypeError, ValueError, ZeroDivisionError):
                     continue
-            out.update({'ok': bool(_pts), 'date': _d, 'points': _pts,
+            return _pts
+
+        conn = self.db._get_conn()
+        try:
+            _dates = [r[0] for r in conn.execute(
+                "SELECT DISTINCT date FROM fund_intraday_quotes WHERE fund_code=? "
+                "ORDER BY date DESC LIMIT ?", (fund_code, days)).fetchall()]
+            if not _dates:
+                return out
+            _asc = list(reversed(_dates))  # 升序：老→新，拼接成连续时间轴
+            _pts = []
+            for _d in _asc:
+                _day_pts = _assemble_day(conn, _d)
+                if days > 1:
+                    for _pt in _day_pts:
+                        _pt['date'] = _d          # 多日横轴带日期（前端拼 MM-DD HH:MM）
+                _pts.extend(_day_pts)
+            _d_label = _asc[-1] if days == 1 else f"{_asc[0]}~{_asc[-1]}"
+            out.update({'ok': bool(_pts), 'date': _d_label, 'points': _pts,
                         'kind': 'commodity' if _is_cm else ('japan' if _is_jp else 'etf')})
             return out
         finally:

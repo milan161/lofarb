@@ -45,8 +45,12 @@ ARM_REMOTE_DB = '/home/ubuntu/arbtest/database/arb_master.db'
 #   增量推 ARM，ARM sampler 用 HRV=HSV(T−1)×(1+GIFT当日涨跌) 落分钟线（无 β、绝不用 INDA 代理）。
 #   从此 5/10/20 日历史曲线可回看；11-30 之前无数据属预期，不回填。
 # [2026-12-07 东哥定] 160719 嘉实黄金加入：ARM 分钟采样落库后同步回本机，供折溢价曲线与雷达历史统计。
+# [2026-12-10 修] 4 只日经225 ETF (513000/513520/159866/513880) 自 12-08 起 ARM 已采分钟点，
+#   但本清单漏加 ⇒ 本机库一直 0 行、跨日历史拉不回。现补入（曲线白名单同步补）。
+#   513800=TOPIX 不采，不加。
 ARM_SYNC_FUNDS = ['162411', '164701', '161116', '160719', '513350', '159518', '161127',
-                  '160723', '161129', '501018', '161226', '159985', '164824']
+                  '160723', '161129', '501018', '161226', '159985', '164824',
+                  '513000', '513520', '159866', '513880']
 
 # 与 fund_intraday_quotes 表列顺序严格一致（SELECT 与本地 INSERT 共用）
 _INTRADAY_COLS = [
@@ -258,6 +262,54 @@ def sync_missing_history_dates(fund_codes=None):
         conn.close()
         return {'status': 'ok', 'updated': updated, 'dates': missing,
                 'message': f'补 {len(missing)} 个缺失日期 {updated} 条'}
+    except Exception as e:
+        return {'status': 'error', 'message': str(e)}
+
+
+def sync_fund_recent_days(fund_code, days):
+    """[2026-12-10 东哥定] 曲线「N 日视图」专用：按【单基金】补最近 N 个交易日缺失的分钟点。
+
+    与 sync_missing_history_dates 的区别：后者按「全局日期差集」判断缺失（本机只要有任何基金
+    有某日即不算缺），补不到「本基金缺、别的基金有」的日期——日本 4 只 12-08/09 正是这种情况
+    （本机 161226 等有这些日，但日本基金只同步了 12-10）。本函数按本基金自己的日期判断，
+    一次 ssh 拉回缺失日期，INSERT OR IGNORE 幂等、不删本机已有行、不覆盖。
+    今天的点由现有单日按需同步负责（本函数查询窗口排除今天，与 _arm_history_dates 同规）。
+
+    返回 dict(status, updated, dates, message)，失败不抛异常。"""
+    try:
+        days = max(1, min(int(days or 1), 120))   # [2026-12-10] 放开到 120，配合曲线「全部」档有多少画多少
+        arm_dates = _arm_history_dates()          # 升序、不含今天（全局日期，够用）
+        recent = arm_dates[-days:]
+        if not recent:
+            return {'status': 'ok', 'updated': 0, 'dates': [], 'message': 'ARM 无历史日期'}
+        conn = sqlite3.connect(LOCAL_DB)
+        try:
+            local = {r[0] for r in conn.execute(
+                'SELECT DISTINCT date FROM fund_intraday_quotes WHERE fund_code=?', (fund_code,))}
+        finally:
+            conn.close()
+        missing = [d for d in recent if d not in local]
+        if not missing:
+            return {'status': 'ok', 'updated': 0, 'dates': [], 'message': '本基金最近日期无缺失'}
+        rows = _fetch_from_arm_multi([fund_code], missing)
+        if not rows:
+            return {'status': 'ok', 'updated': 0, 'dates': missing, 'message': 'ARM 缺失日期无数据'}
+        conn = sqlite3.connect(LOCAL_DB)
+        cur = conn.cursor()
+        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        updated = 0
+        for row in rows:
+            cur.execute('''
+                INSERT OR IGNORE INTO fund_intraday_quotes
+                (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
+                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (*row, now))
+            updated += max(0, cur.rowcount)
+        conn.commit()
+        conn.close()
+        return {'status': 'ok', 'updated': updated, 'dates': missing,
+                'message': f'本基金补 {len(missing)} 日 {updated} 条'}
     except Exception as e:
         return {'status': 'error', 'message': str(e)}
 
