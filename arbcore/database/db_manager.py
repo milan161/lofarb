@@ -458,6 +458,20 @@ class DatabaseManager:
                 PRIMARY KEY (fund_code, kind, symbol)
             )''')
 
+            # [2026-12-10] 标的->数据源路由表 —— 替代 lof_config.yaml 的 symbol_sources。
+            #   东哥定「YAML 已淘汰，一切以数据库为准」；本表是 get_symbol_source 的唯一真相源。
+            #   kind: symbol(逐标的) / prefix(前缀规则) / ib_core(退役白名单，仅读库失败兜底)
+            #   source: IB / FUTU / TDX / SINA / TENCENT / WOODY / QMT_YH / QMT_GJ
+            #   注意：IB/FUTU 只表示「这是美股通道候选」，最终走哪条由 quote_permission.route 决定。
+            conn.execute('''CREATE TABLE IF NOT EXISTS symbol_source_map (
+                symbol TEXT NOT NULL,
+                source TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'symbol',
+                note TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')),
+                PRIMARY KEY (kind, symbol)
+            )''')
+
             # [V3.8] 新增分时采样表，用于展示深度分析的分时曲线
             conn.execute('''
                 CREATE TABLE IF NOT EXISTS fund_intraday_quotes (
