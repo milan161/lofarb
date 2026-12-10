@@ -262,7 +262,7 @@ class DynamicValuationCalculator:
 
         [AI-2026-07-27] 重构：直调统一估值核心 basket_valuation（估值引擎 + 数据引擎分离）。
         - 数据装配（组件价格解析、hedge 路由、仓位回溯）全部下沉到 assemble_dynamic_components；
-          hedge 是否可用由 lof_config.yaml `valuation_routing` 的 dynamic_hedge 列驱动
+          hedge 是否可用由主库 `valuation_routing` 的 dynamic_hedge 列驱动（2026-12-10 迁库）
           （实时路径取的是交易标的价 SPY/QQQ/XOP，与 woody hedge 计价标的一致，index 类允许魔法）。
         - basket_valuation 内部自动路由：hedge>0 且单组件 → 魔法公式；否则矩阵(篮子)标准公式。
           与旧「先试魔法、失败落矩阵」两段式逻辑数学等价。

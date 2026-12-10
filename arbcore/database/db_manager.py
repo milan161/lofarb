@@ -472,6 +472,23 @@ class DatabaseManager:
                 PRIMARY KEY (kind, symbol)
             )''')
 
+            # [2026-12-10] 估值路由表 —— 替代 lof_config.yaml 的 valuation_routing。
+            #   route_type='method'           → route_key=估值方法，static_hedge/dynamic_hedge 决定
+            #                                  静态/实时路径能否消费 hedge（魔法公式）
+            #   route_type='category_fallback' → route_key=基金分类，fallback_method=兜底估值方法
+            #   🔴 种子只灌 YAML 实际存在的行（6 methods + 1 fallback：QDII日本→index）；
+            #      内置 _DEFAULT_ROUTING 的另外 3 条 fallback 不是生产事实，别混进来。
+            conn.execute('''CREATE TABLE IF NOT EXISTS valuation_routing (
+                route_type TEXT NOT NULL,
+                route_key TEXT NOT NULL,
+                static_hedge INTEGER,
+                dynamic_hedge INTEGER,
+                fallback_method TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                updated_at TIMESTAMP DEFAULT (datetime('now', 'localtime')),
+                PRIMARY KEY (route_type, route_key)
+            )''')
+
             # [V3.8] 新增分时采样表，用于展示深度分析的分时曲线
             conn.execute('''
                 CREATE TABLE IF NOT EXISTS fund_intraday_quotes (

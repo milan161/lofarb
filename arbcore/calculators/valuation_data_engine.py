@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 # valuation_data_engine.py — 数据引擎（采集与计算分离）
 #
-# 本模块不连接任何数据源、不爬网、不读库。
+# 本模块不连接任何行情源、不爬网、不读行情库。
 # 它只定义「估值核心需要哪些输入」，并提供一个纯函数把调用方已取到的
 # 价格 / 汇率 / 权重 整形为 unified_valuation.basket_valuation 需要的 components。
+# 唯一例外：估值路由配置（hedge 开关 / category 兜底）从主库 valuation_routing 读，
+#           2026-12-10 起不再读 lof_config.yaml。
 #
 # 调用方（static_valuation / dynamic_valuation / fund_service 实时入口）负责：
 #   - 从数据库历史表取静态基准价
@@ -15,20 +17,23 @@
 # 这就是 woody EstNetValue 的 arSrc 注入模式：估值函数只认 {symbol: 现价}。
 
 from typing import Optional, List, Dict, Any
-import os
+import time
 from arbcore.utils import silent_failures
 
 # 区域后缀：^USO-EU / ^GLD-JP / ^HSI-HK 去掉后缀得到基础代码
 _REGION_SUFFIXES = ('-EU', '-JP', '-HK')
 
 # ─────────────────────────────────────────────────────────────
-# [AI-2026-07-27] 估值类型路由：由 lof_config.yaml `valuation_routing` 节驱动
-# yaml 缺失该节时用 _DEFAULT_ROUTING 备用（与 yaml 中内容保持一致）。
+# [AI-2026-07-27 / 2026-12-10 迁库] 估值类型路由：由主库 `valuation_routing` 表驱动
+# 🔴 唯一真相源 = DB（seed_valuation_routing.py 从 YAML 逐条迁入）；
+#    _DEFAULT_ROUTING 只在 DB 读不到时应急，不再从任何 YAML 文件读取。
 # hedge 语义（2026-07-27 用 woody API JSON 数值核对）：
 #   hedge = calibration / position（含仓位）；calibration = 基准价×基准汇率/净值（不含仓位）；
 #   hedge 计价标的因基金而异（162411=XOP、161125=SPY、161130=QQQ、513000=NKY期货），
 #   故是否可用取决于「当前估值路径取的价格标的」是否与 hedge 计价标的一致——由本路由表决策。
 # ─────────────────────────────────────────────────────────────
+# 应急默认：注意 category_fallback 有 4 条，而生产 YAML/DB 只有 QDII日本 1 条。
+# 这里刻意不改成 1 条——DB 读不到时宁可让 QDII亚洲/国内LOF 走更保守的 Hedge=False。
 _DEFAULT_ROUTING = {
     'methods': {
         '':             {'static_hedge': True,  'dynamic_hedge': True},
@@ -46,30 +51,57 @@ _DEFAULT_ROUTING = {
     },
 }
 
+_ROUTING_TTL = 60.0
 _routing_cache = None
+_routing_cache_ts = 0.0
+
+
+def _load_routing_from_db() -> Dict[str, Any]:
+    """读主库 valuation_routing；表不存在或空表视为故障，由调用方落应急默认。"""
+    import sqlite3
+    from arbcore.database.db_manager import _resolve_db_path
+
+    con = sqlite3.connect(_resolve_db_path(), timeout=5)
+    try:
+        rows = con.execute(
+            'SELECT route_type, route_key, static_hedge, dynamic_hedge, fallback_method '
+            'FROM valuation_routing').fetchall()
+    finally:
+        con.close()
+    methods, fallback = {}, {}
+    for route_type, key, static_hedge, dynamic_hedge, fallback_method in rows:
+        if route_type == 'method':
+            methods[str(key)] = {
+                'static_hedge': bool(static_hedge),
+                'dynamic_hedge': bool(dynamic_hedge),
+            }
+        elif route_type == 'category_fallback':
+            fallback[str(key)] = str(fallback_method or '')
+    if not methods:
+        raise ValueError('valuation_routing 表无 method 行，拒绝用空路由跑估值')
+    return {'methods': methods, 'category_fallback': fallback}
 
 
 def load_valuation_routing() -> Dict[str, Any]:
-    """从 lof_config.yaml 读取 valuation_routing 节（模块级缓存；失败则用内置默认）。"""
-    global _routing_cache
-    if _routing_cache is not None:
+    """从主库 valuation_routing 读估值路由（60s TTL 缓存；库异常沿用旧值/内置默认）。"""
+    global _routing_cache, _routing_cache_ts
+    now = time.monotonic()
+    if _routing_cache is not None and (now - _routing_cache_ts) < _ROUTING_TTL:
         return _routing_cache
-    routing = _DEFAULT_ROUTING
     try:
-        import yaml as _yaml
-        cfg_path = os.path.join(os.path.dirname(__file__), '..', 'config', 'lof_config.yaml')
-        with open(cfg_path, 'r', encoding='utf-8') as f:
-            cfg = _yaml.safe_load(f)
-        r = cfg.get('valuation_routing') if isinstance(cfg, dict) else None
-        if isinstance(r, dict) and isinstance(r.get('methods'), dict):
-            routing = {
-                'methods': {str(k): dict(v) for k, v in r['methods'].items() if isinstance(v, dict)},
-                'category_fallback': dict(r.get('category_fallback') or {}),
-            }
+        routing = _load_routing_from_db()
     except Exception as e:
         silent_failures.note('arbcore.calculators.valuation_data_engine.load_valuation_routing', e)
+        routing = _routing_cache or _DEFAULT_ROUTING
     _routing_cache = routing
+    _routing_cache_ts = now
     return routing
+
+
+def invalidate_valuation_routing_cache():
+    """写完 valuation_routing 后立刻失效，下一轮估值就用上新值。"""
+    global _routing_cache_ts
+    _routing_cache_ts = 0.0
 
 
 def resolve_method(valuation_method: str, category: str = '') -> str:
@@ -137,7 +169,7 @@ def assemble_dynamic_components(
       current_prices: 调用方已取到的实时价 {基础代码: 现价}，如 {'XOP': 110.2, 'NKY': 38000.0}
                       —— QDII日本 由调用方把 NK 期货价注入到 'NKY'（或对应 portfolio symbol）。
 
-    [AI-2026-07-27] hedge 路由改为 yaml valuation_routing 驱动（dynamic_hedge 列）：
+    [AI-2026-07-27] hedge 路由改为 DB valuation_routing 驱动（dynamic_hedge 列）：
       - 实时路径取的是 portfolio 交易标的价（SPY/QQQ/XOP…），与 woody hedge 计价标的一致，
         故 index 类（161125/161130）实时允许魔法公式（与旧 valuation_method != 'basket' 行为一致）。
       - 仅当 portfolio 恰为 1 个组件时才携带 hedge（魔法公式仅对单组件成立）。
@@ -155,7 +187,7 @@ def assemble_dynamic_components(
     fx_base = _clean_float(base_data.get('exchange_rate'))
     fx_now = None  # 由调用方在 calculate 时单独传入
 
-    # hedge 路由（yaml 驱动）：dynamic 列 + 单组件守卫
+    # hedge 路由（DB 驱动）：dynamic 列 + 单组件守卫
     hedge = None
     if len(portfolio) == 1 and hedge_allowed(
         fund_cfg.get('valuation_method', ''), fund_cfg.get('category', ''), mode='dynamic'
@@ -212,10 +244,10 @@ def assemble_static_components(
       row / base_row : 当日 / T-1 基准行的字典（含各 portfolio symbol 价、related_index 价、exchange_rate、nav、hedge）
       portfolio      : 基金持仓列表
       related_index : 跟踪指数代码（QDII日本=N225、QDII亚洲=HSI 等）；空表示无
-      valuation_method : 来自 lof_config.yaml，决定 hedge 是否可用
-      category       : 基金类别；valuation_method 为空串时按 yaml category_fallback 备用路由
+      valuation_method : 来自基金配置（DB），决定 hedge 是否可用
+      category       : 基金类别；valuation_method 为空串时按 DB category_fallback 备用路由
 
-    [AI-2026-07-27] hedge 路由改为 yaml valuation_routing 驱动（static_hedge 列）：
+    [AI-2026-07-27] hedge 路由改为 DB valuation_routing 驱动（static_hedge 列）：
       - 'index' / 'equity_asia' / 'lof_domestic'：hedge 强制 None（走指数/单组件矩阵公式）。
         原因：静态路径取的是指数价（.INX/.NDX/N225），而 woody hedge 以 SPY/QQQ/NKY期货 计价，
         标的不一致，误用会差 10 倍/41 倍（161125/161130）或引入期现基差（513000）。
@@ -258,7 +290,7 @@ def assemble_static_components(
                 'weight': 1.0,
             })
 
-    # hedge 路由（关键安全点，yaml valuation_routing 驱动）：index/亚洲/国内LOF 绝不消费 hedge
+    # hedge 路由（关键安全点，DB valuation_routing 驱动）：index/亚洲/国内LOF 绝不消费 hedge
     hedge = None
     if hedge_allowed(valuation_method, category, mode='static'):
         h = _clean_float(base_row.get('hedge'))
