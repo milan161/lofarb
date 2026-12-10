@@ -11,6 +11,12 @@
 
 用法： python arbcore/database/seed_symbol_source.py
 重灌策略：INSERT OR IGNORE —— 不覆盖东哥/前端在库里改过的路由。
+
+[2026-12-10 核对结论] 375 条全部保留，包括 ^GLD-EU 等 9 条 WOODY：
+  · 东哥明确：区域变种符号本就走 WOODY，不是过期数据。AI 曾据「无代码消费返回值」
+    判断可删，属误判，已撤回。
+  · IB/FUTU 111 条是美股标的准入标记（删了 get_symbol_source 会 KeyError）。
+  · AG0 / M0 的口径由 quote_permission.venue 专用分支决定，本表仅供路由兜底。
 """
 import os
 import sqlite3
