@@ -93,8 +93,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, h, computed, onMounted, onUnmounted } from 'vue'
-import { RouterLink } from 'vue-router'
+import { ref, h, computed, onMounted, onUnmounted, watch } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { 
   NLayout, 
@@ -115,7 +115,17 @@ import {
 import { useAppStore, useMarketStore } from '../store'
 
 const collapsed = ref(false)
-const activeKey = ref('dashboard')
+// [2026-12-09 东哥反馈] 进入「持仓穿透」后左上阴影仍停在「套利看板」：
+//   activeKey 写死 'dashboard'，且菜单 label 用 RouterLink（router-link 点击不触发 n-menu 的 update:value）。
+//   改为跟随真实路由派生：/dashboard→套利看板、/penetration 或 /holding-analysis 等→持仓穿透、/etf-rotation→ETF轮动。
+const route = useRoute()
+const _pathToMenuKey = (p: string): string => {
+  if (p.startsWith('/etf-rotation')) return 'etf-rotation'
+  if (p.startsWith('/penetration') || p.startsWith('/holding-analysis')) return 'penetration'
+  return 'dashboard'
+}
+const activeKey = ref(_pathToMenuKey(route.path))
+watch(() => route.path, (p) => { activeKey.value = _pathToMenuKey(p) })
 
 // [AI-2026-08-07] 压缩菜单行高：naive-ui 菜单项高度由主题变量 itemHeight 控制(默认42px)，
 // 单改 padding 无效(项高固定、内容垂直居中)，必须覆写 itemHeight 才能真正变矮。
