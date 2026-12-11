@@ -16,7 +16,7 @@ import yaml
 from arbcore.calculators.valuation_data_engine import resolve_method
 from arbcore.calculators.unified_valuation import basket_valuation
 from arbcore.analysis.common import EUR_FUND_CODES
-from services.realtime_freeze import apply_post_close_price_convergence
+from services.realtime_freeze import apply_post_close_price_convergence, apply_post_close_valuation
 from arbcore.utils.sina_throttle import throttle_sina_request as _throttle_sina_request
 
 from services.fund.http_clients import (
@@ -2182,6 +2182,13 @@ class DashboardAggregatorMixin:
                 apply_post_close_price_convergence(result)
             except Exception as e:
                 logger.error(f"[盘后收敛] 现价收敛到官方收盘失败: {e}")
+            # [2026-12-11 东哥拍板] 盘后估值收敛：rt_val/现价统一到当日15:00真实采样，
+            #   杜绝主看板(冻结快照)与ETF轮动(现算)用不同时刻的美股分母算出不同 rt_val。
+            #   与现价收敛同族、同调用点；无当日采样则 fail-closed 不动该基金。
+            try:
+                apply_post_close_valuation(result, self.db)
+            except Exception as e:
+                logger.error(f"[盘后收敛] 估值收敛到15:00采样失败: {e}")
 
             logger.debug(f"Dashboard数据生成完成，共 {len(result)} 只基金")
             _prof['valuation_done'] = _t.perf_counter()  # [埋点A] 估值循环段结束
