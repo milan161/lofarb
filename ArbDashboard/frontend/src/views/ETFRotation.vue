@@ -158,11 +158,13 @@ interface FundData {
   nav: number
   position: number
   hedge: number | null
-  rt_val: number
-  rt_premium: number
+  // [2026-12-11] 估值/溢价读主看板同源值，盘后无卖一/取不到时可能为 null（前端显 '-'）
+  rt_val: number | null
+  rt_premium: number | null
   type: string
   group_id: number
   us_symbol: string
+  val_src?: string | null
 }
 
 interface PricesResponse {
@@ -244,7 +246,7 @@ function fundPremiumText(code: string): string {
   const d = fundDataMap.value[code]
   if (!d || d.rt_premium === null || d.rt_premium === 0) return '-'
   const sign = d.rt_premium > 0 ? '+' : ''
-  return `${sign}${d.rt_premium.toFixed(2)}%`
+  return `${sign}${d.rt_premium.toFixed(3)}%`  // [2026-12-11 临时] 与主看板屏幕精度一致
 }
 
 function getPremiumColor(premium: number | null): string {
@@ -352,9 +354,10 @@ const tableColumns: DataTableColumn[] = [
   { title: '实时溢价率', key: '_rt_premium', width: 110,
     render: (row: any) => {
       if (row._rt_premium === null || row._rt_premium === 0) return h('span', { class: 'mono' }, '-')
+      // [2026-12-11 临时] 3 位小数，与主看板屏幕（Dashboard.vue formatPremium）逐字一致
       const color = row._rt_premium > 0 ? '#dc2626' : '#16a34a'
       const sign = row._rt_premium > 0 ? '+' : ''
-      return h('span', { class: 'mono', style: { color, fontWeight: 'bold' } }, `${sign}${row._rt_premium.toFixed(2)}%`)
+      return h('span', { class: 'mono', style: { color, fontWeight: 'bold' } }, `${sign}${row._rt_premium.toFixed(3)}%`)
     }
   },
   { title: '建议数量', key: 'code', width: 100,

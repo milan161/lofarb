@@ -84,16 +84,21 @@ def main():
     ok('无 lof_config.yaml 字符串常量',
        not any('lof_config.yaml' in s for s in strings))
 
-    print('\n=== 场景2：与 YAML 原节逐条零差异 ===')
+    print('\n=== 场景2：与 YAML 原节逐条零差异（YAML 已于 2026-12-11 删除 ⇒ SKIP）===')
     import yaml
     cfg_path = os.path.join(_SRC, 'arbcore', 'config', 'lof_config.yaml')
-    with open(cfg_path, encoding='utf-8') as f:
-        expected = yaml.safe_load(f)['valuation_routing']
-    got = ve.load_valuation_routing()
-    ok('methods 6 条逐条相等', got['methods'] == expected['methods'], got['methods'])
-    ok('category_fallback 逐条相等',
-       got['category_fallback'] == expected['category_fallback'], got['category_fallback'])
-    ok('生产 fallback 只有 QDII日本', list(got['category_fallback']) == ['QDII日本'])
+    try:
+        with open(cfg_path, encoding='utf-8') as f:
+            expected = yaml.safe_load(f)['valuation_routing']
+    except FileNotFoundError:
+        print('  SKIP: lof_config.yaml 已删除（本场景是迁移期的一次性核对工具，使命已完成）')
+        expected = None
+    if expected is not None:
+        got = ve.load_valuation_routing()
+        ok('methods 6 条逐条相等', got['methods'] == expected['methods'], got['methods'])
+        ok('category_fallback 逐条相等',
+           got['category_fallback'] == expected['category_fallback'], got['category_fallback'])
+    ok('生产 fallback 只有 QDII日本', list(ve.load_valuation_routing()['category_fallback']) == ['QDII日本'])
 
     print('\n=== 场景3：判定行为不变 ===')
     ok("resolve_method('', QDII日本) = index", ve.resolve_method('', 'QDII日本') == 'index')

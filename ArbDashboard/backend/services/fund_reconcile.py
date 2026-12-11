@@ -9,9 +9,8 @@
   4) 重算 static_val（复用 StaticValuationCalculator.process_fund，天然单基金，固定重算最近40行）
   5) 顺带补溢价率（按 category 分支：QDII欧美/黄金原油=T价/T-1净值，其余=T价/T净值）
 """
-import os
+import os  # noqa: F401
 from datetime import date, timedelta
-import yaml
 
 from arbcore.database.db_manager import DatabaseManager
 from arbcore.fetchers.historical import HistoricalDataManager
@@ -19,8 +18,7 @@ from arbcore.fetchers.historical.tencent import TencentHistoricalFetcher
 from arbcore.calculators.static_valuation import StaticValuationCalculator
 from arbcore.utils.market_calendar import is_trading_day
 
-_CFG_PATH = os.path.normpath(os.path.join(
-    os.path.dirname(__file__), '..', '..', '..', 'arbcore', 'config', 'lof_config.yaml'))
+# [AI-2026-12-11] lof_config.yaml 已删除，配置改从 DB 组装（config_loader.load_config）
 
 
 def recent_trading_days(n, exchange, end=None):
@@ -38,12 +36,14 @@ def reconcile_fund_static_val(fund_code: str, days: int = 10) -> dict:
     db = DatabaseManager()
     hist = HistoricalDataManager(db_manager=db)
 
-    # 0. 取该基金 YAML 配置（process_fund 需要整个 dict，不是 code）
-    with open(_CFG_PATH, encoding='utf-8') as f:
-        cfg = yaml.safe_load(f) or {}
-    fund = next((x for x in cfg.get('funds', []) if str(x.get('code')) == fund_code), None)
+    # 0. 取该基金配置（DB 组装，process_fund 需要整个 dict，不是 code）
+    from arbcore.analysis.common import load_fund_config
+    try:
+        fund = load_fund_config(fund_code)
+    except Exception:
+        return {"ok": False, "error": f"fund {fund_code} 不在 DB unified_fund_list"}
     if not fund:
-        return {"ok": False, "error": f"fund {fund_code} 不在 lof_config.yaml 的 funds 列表"}
+        return {"ok": False, "error": f"fund {fund_code} 不在 DB unified_fund_list"}
 
     a_days = recent_trading_days(days, 'A_SHARE')
     start_a = a_days[0].strftime('%Y-%m-%d')

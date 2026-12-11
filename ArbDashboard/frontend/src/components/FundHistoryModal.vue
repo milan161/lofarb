@@ -503,7 +503,7 @@ const fxRows = computed<any[]>(() => {
 // 曲线从 09:30 连续到 15:00，不依赖是否打开页面、不依赖浏览器缓存；关窗即停轮询。
 // 不在 ARM 采集白名单的基金 → arm_missing=true → 显示「ARM未采集」空白，不造假。
 // v1/v2 口径（后端已组装）：商品=参考/官方溢价、日本=单线溢价、其它=砸单开仓/平仓。
-interface RtTick { t: string; date?: string; price: number | null; v1: number | null; v2: number | null }
+interface RtTick { t: string; date?: string; price: number | null; v1: number | null; v2: number | null; futures_price?: number | null }
 const chartTicks = ref<RtTick[]>([])
 const curveDate = ref('')
 const curveArmMissing = ref(false)
@@ -535,7 +535,7 @@ const rtFetch = async () => {
     }
     curveArmMissing.value = false
     curveDate.value = d.date || ''
-    chartTicks.value = (d.points || []).map((p: any) => ({ t: p.t, date: p.date, price: p.price, v1: p.v1, v2: p.v2 }))
+    chartTicks.value = (d.points || []).map((p: any) => ({ t: p.t, date: p.date, price: p.price, v1: p.v1, v2: p.v2, futures_price: p.futures_price }))
   } catch {}
 }
 const rtStop = () => { if (rtTimer) { clearInterval(rtTimer); rtTimer = null } }
@@ -573,8 +573,21 @@ const curveLabelDays = computed(() => {
   return days
 })
 
-const rtChartOption = computed(() => ({
-  grid: { left: 56, right: 56, top: 28, bottom: curveMultiDay.value ? 34 : 24 },
+const rtChartOption = computed(() => {
+  // [2026-12-10 东哥定] QDII日本4只加 NK 期货卖一价线（第三轴紫线，与 164824 GIFT 同款展示）。
+  //   后端 futures_price 只对日本4只+三原油返回；图1只对日本基金画，其余基金不受影响。
+  const hasFutures = isJapanFund.value && chartTicks.value.some(p => p.futures_price != null)
+  const yAxes: any[] = [
+    { type: 'value', scale: true, axisLabel: { fontSize: 10, color: '#6b7d70' }, splitLine: { lineStyle: { color: '#eef2ef' } } },
+    { type: 'value', scale: true, position: 'right', axisLabel: { fontSize: 10, color: '#6b7d70', formatter: (v: number) => v.toFixed(2) + '%' }, splitLine: { show: false } },
+  ]
+  if (hasFutures) {
+    yAxes.push({ type: 'value', scale: true, position: 'right', offset: 46,
+      axisLabel: { fontSize: 10, color: '#8b5cf6', formatter: (v: number) => Math.round(v).toString() },
+      splitLine: { show: false } })
+  }
+  return ({
+  grid: { left: 56, right: hasFutures ? 104 : 56, top: 28, bottom: curveMultiDay.value ? 34 : 24 },
   legend: { top: 0, left: 56, itemWidth: 14, itemHeight: 2, textStyle: { fontSize: 11, color: '#4b5d52' } },
   tooltip: { trigger: 'axis', textStyle: { fontSize: 11 } },
   xAxis: {
@@ -601,10 +614,7 @@ const rtChartOption = computed(() => ({
         }
       : { fontSize: 10, color: '#6b7d70' },
   },
-  yAxis: [
-    { type: 'value', scale: true, axisLabel: { fontSize: 10, color: '#6b7d70' }, splitLine: { lineStyle: { color: '#eef2ef' } } },
-    { type: 'value', scale: true, position: 'right', axisLabel: { fontSize: 10, color: '#6b7d70', formatter: (v: number) => v.toFixed(2) + '%' }, splitLine: { show: false } },
-  ],
+  yAxis: yAxes,
   // v1/v2 已在后端按基金类型组装；前端仅按类型切图例名与配色。
   series: [
     { name: 'LOF价格', type: 'line', yAxisIndex: 0, data: chartTicks.value.map(p => p.price), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#3b82f6' }, itemStyle: { color: '#3b82f6' } },
@@ -618,8 +628,15 @@ const rtChartOption = computed(() => ({
             ? { name: '官方溢价', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.v2), showSymbol: false, connectNulls: false, lineStyle: { width: 1.6, color: '#16a34a' }, itemStyle: { color: '#16a34a' } }
             : { name: '砸单平仓线', type: 'line', yAxisIndex: 1, data: chartTicks.value.map(p => p.v2), showSymbol: false, connectNulls: false, lineStyle: { width: 1.4, type: 'dashed', color: '#22c55e' }, itemStyle: { color: '#22c55e' } },
         ]),
+    // NK 期货卖一价（第三轴紫线）：只日本基金有 futures_price，其余基金此线为空数组不显示
+    ...(hasFutures
+      ? [{ name: 'NK期货价', type: 'line', yAxisIndex: 2,
+           data: chartTicks.value.map(p => p.futures_price ?? null), showSymbol: false, connectNulls: false,
+           lineStyle: { width: 1.3, color: '#8b5cf6', opacity: 0.75 }, itemStyle: { color: '#8b5cf6' } }]
+      : []),
   ],
-}))
+  })
+})
 
 // 弹窗打开/切换基金：重置视图 + 拉历史；切换 fundCode 也重拉，避免沿用上一支基金的持仓/汇率（串显）
 watch([() => props.show, () => props.fundCode], ([v]) => {

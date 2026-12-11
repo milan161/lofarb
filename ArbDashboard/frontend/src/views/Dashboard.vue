@@ -439,7 +439,10 @@ const allColumns: DataTableColumns<any> = [
           top = h('span', { class: cellCls, onClick, title: tip }, row.rt_val.toFixed(4))
         }
       } else if (row.rt_unavailable === 'FUTU') {
-        top = h('span', { class: cellCls, style: 'color:#f59e0b;font-size:11px;', onClick, title: tip }, '缺FUTU')
+        top = h('span', {
+          class: cellCls, style: 'color:#f59e0b;font-size:10px;white-space:nowrap;', onClick,
+          title: '富途行情源未连接（OpenD 未启动/未重连），启动后自动恢复'
+        }, '未连接富途')
       } else {
         // [2026-12-06] 空白自解释：后端 rt_status 给出「为什么没有值」，此处只做展示。
         //   休市类（a_closed / target_closed）用灰色、可疑类（no_quote）用橙色——颜色即分级。
@@ -455,16 +458,24 @@ const allColumns: DataTableColumns<any> = [
             class: cellCls, style: 'color:#9ca3af;font-size:11px;', onClick,
             title: `${stTxt} · 标的市场休市（A股照常交易），标的市场开市后自动恢复，非故障`
           }, '休')
-        } else if (st === 'no_quote') {
+        } else if (st === 'futu_stale') {
+          // [2026-12-11 东哥拍板] 富途不是没给价，是给的价不合理（价差超阈值）被残档闸门剔除 ⇒
+          //   短标签用「报价污染」而非「富途无报价」。橙色=可疑类，与休市灰色分级。
           top = h('span', {
-            class: cellCls, style: 'color:#f59e0b;font-size:11px;', onClick,
-            title: `${stTxt} · 标的市场在交易却取不到报价，需查数据源`
-          }, '无')
-        } else if (st === 'unknown') {
+            class: cellCls, style: 'color:#f59e0b;font-size:10px;white-space:nowrap;', onClick,
+            title: `${stTxt} · 富途给了不合理的报价（篮子成分价差超阈值）被残档闸门剔除，非休市、非链路故障`
+          }, '报价污染')
+        } else if (st === 'no_quote' || st === 'unknown') {
+          // [2026-12-11 东哥拍板] 「无」和「?」合并为「无取价源」：用户看板前不该看到天书符号，
+          //   两类本质都是「系统没拿到价且说不清为什么」，统一标签、少一层困惑；
+          //   hover 的 title 仍保留各自技术细节，排障时看得出来。
+          const why = st === 'unknown'
+            ? '无法判断标的交易所/日历不可用，连该不该有价都判不了'
+            : '标的市场在交易、理应有价却取不到（如合成指数无取价实现）'
           top = h('span', {
-            class: cellCls, style: 'color:#f59e0b;font-size:11px;', onClick,
-            title: `${stTxt} · 无法判断标的交易所，需补映射`
-          }, '?')
+            class: cellCls, style: 'color:#f59e0b;font-size:10px;white-space:nowrap;', onClick,
+            title: `${stTxt} · ${why}`
+          }, '无取价源')
         } else {
           top = h('span', { class: cellCls, onClick, title: tip }, '-')
         }

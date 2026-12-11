@@ -144,7 +144,7 @@ def _fetch_holding_names(symbols) -> Dict[str, str]:
 #   🔴 必须用 is_a_share_trading_day()（与门禁同源），不能用本函数的 trading_day 变量：
 #      后者判据是「exchange_rate 最新行有无中间价」，周末最新行永远是上周五 ⇒ 恒 True，
 #      会把「A股休市」误标成「美股休市」（12-06 实测 40 只全错）。
-#   🔴 futu_off 必须排在 target_closed 之后：否则周末 7 只依赖 FUTU 的基金会报「缺FUTU」，
+#   🔴 futu_off 必须排在 target_closed 之后：否则周末 7 只依赖 FUTU 的基金会报「未连接富途」，
 #      而真实原因是休市（12-06 实测误报 7 只）。
 _EX_LABEL = {'NYSE': '美股', 'NASDAQ': '美股', 'XHKG': '港股', 'JPX': '日股',
              'A_SHARE': 'A股', 'XSWX': '欧股'}
@@ -175,7 +175,7 @@ def _rt_blank_reason(symbols, has_rt_val: bool, futu_off: bool = False):
 
     syms = [s for s in (symbols or []) if s and str(s).strip() not in ('', '-')]
     if not syms:
-        return ('futu_off', '缺FUTU') if futu_off else ('no_quote', '篮子为空')
+        return ('futu_off', '未连接富途') if futu_off else ('no_quote', '篮子为空')
 
     import datetime as _dt
     today = _dt.date.today()
@@ -204,7 +204,7 @@ def _rt_blank_reason(symbols, has_rt_val: bool, futu_off: bool = False):
     if closed_labels and not open_cnt:
         return ('target_closed', '/'.join(closed_labels) + '休市')
     if futu_off:
-        return ('futu_off', '缺FUTU')
+        return ('futu_off', '未连接富途')
     if open_cnt:
         return ('no_quote', '源无报价')
     return ('unknown', '标的未分类')
@@ -213,7 +213,7 @@ def _rt_blank_reason(symbols, has_rt_val: bool, futu_off: bool = False):
 # [AI-2026-08-17] 判断某基金实时估值是否依赖 FUTU 行情源：其估值依赖的全部 symbol
 #   （篮子权重 fund_basket_weights + YAML trade_etf + related_index + valuation_portfolio）中，
 #   任一在 source_routing 里被路由到 'FUTU'（即非 IB 核心标的）。
-# 用于 rt_val 为空时区分「源未连(缺FUTU)」与「盘后无行情/正常缺失」，前端据此显示「缺FUTU」提示。
+# 用于 rt_val 为空时区分「源未连(未连接富途)」与「盘后无行情/正常缺失」，前端据此显示「未连接富途」提示。
 def _fund_requires_futu(code: str, basket_symbols_by_fund: Dict[str, set], fund: dict = None) -> bool:
     syms: set = set(basket_symbols_by_fund.get(code, set()))
     if fund is not None:

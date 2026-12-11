@@ -209,7 +209,7 @@ class DashboardAggregatorMixin:
                         for sym_base in required_bases:
                             try:
                                 q = self.market_data_service.get_realtime_quote(sym_base)
-                                # [2026-12-09 东哥定·残档 fail-closed] 残档标的（富途无报价）
+                                # [2026-12-09 东哥定·残档 fail-closed] 残档标的（报价污染）
                                 #   必须**放进来**，交给 calculate_detail 的残档闸整只基金拒算。
                                 #   若在这里就按"没价"丢掉，calculate_detail 根本看不见它，
                                 #   assemble_dynamic_components 会把缺失的实时价退化成 T-1 基准价，
@@ -630,6 +630,7 @@ class DashboardAggregatorMixin:
                         '513000', '513520', '159866', '513880')
     _CURVE_JAPAN = ('513000', '513520', '159866', '513880', '513800')
     _CURVE_COMMODITY = ('161226', '159985')
+    _CURVE_OIL = ('160723', '161129', '501018')  # [2026-12-10] 三原油期货线(CL卖一)第三轴用
 
     def get_minute_curve(self, fund_code: str, days: int = 1, curve: str = 'holding') -> Dict[str, Any]:
         """8000 基金详情弹窗 + 持仓穿透砸单曲线共用的 ARM 分钟点数据源。
@@ -715,7 +716,8 @@ class DashboardAggregatorMixin:
             """单日点组装（口径逻辑只此一处，单日/多日共用）。返回当日的点列表。"""
             _rows = conn.execute(
                 "SELECT time, price, rt_val, off_val, open_premium, close_premium, premium, "
-                "lof_bid1, lof_ask1, woody_val, woody_open_premium, woody_close_premium "
+                "lof_bid1, lof_ask1, woody_val, woody_open_premium, woody_close_premium, "
+                "etf_bid1, etf_ask1 "
                 "FROM fund_intraday_quotes "
                 "WHERE fund_code=? AND date=? ORDER BY time ASC",
                 (fund_code, _d)).fetchall()
@@ -758,8 +760,12 @@ class DashboardAggregatorMixin:
                     elif _woody_split:
                         # [2026-12-08 东哥拍板] 图1详情弹窗对四只穿透基金走 woody 口径（USO/INDA），
                         # 读 sampler 额外落的 woody 三列；woody_open=LOF卖一/Safe−1、woody_close=LOF买一/Peg−1。
-                        _v1 = float(r[9]) if r[9] is not None else None
-                        _v2 = float(r[10]) if r[10] is not None else None
+                        # [2026-12-10 修复] 原读 r[9]/r[10]（=woody_val 净值绝对价 + woody_open）错位一列：
+                        # SELECT 第10/11/12列(索引9/10/11)依次 woody_val/woody_open_premium/woody_close_premium，
+                        # 两条溢价线应是 woody_open/woody_close = r[10]/r[11]。此前 woody 列同步漏带→本机全 NULL
+                        # → 图1空白掩盖了此错位；12-10 补同步后暴露（v1 画出净值 1.36 而非溢价），故一并订正。
+                        _v1 = float(r[10]) if r[10] is not None else None
+                        _v2 = float(r[11]) if r[11] is not None else None
                     else:
                         _v1 = float(r[4]) if r[4] is not None else None
                         _v2 = float(r[5]) if r[5] is not None else None
@@ -775,6 +781,13 @@ class DashboardAggregatorMixin:
                     }
                     for _k, _i in (('rt_val', 2), ('lof_bid1', 7), ('lof_ask1', 8), ('open_premium', 4), ('close_premium', 5)):
                         _pt[_k] = round(float(r[_i]), 4) if r[_i] is not None else None
+                    # [2026-12-10 东哥定] 期货走势线（第三轴紫线，与 164824 GIFT 同款展示）：
+                    #   三原油 etf_ask1=CL 近月卖一(新浪 hf_CL)、日本4只 etf_ask1=NK 卖一(新浪 hf_NK)，
+                    #   卖一价与 sampler 估值用价 f[3] 同源。整数价位(CL 81.76/NK 59630)保留2位即可。
+                    #   164824 走 gift_price（上方），不占 futures_price，避免两线重复。
+                    if fund_code in self._CURVE_OIL or _is_jp:
+                        _fp = r[13]  # etf_ask1
+                        _pt['futures_price'] = round(float(_fp), 2) if _fp is not None and float(_fp) > 0 else None
                     # GIFT 绝对价（前向匹配最近的 5 分钟快照）：只对 164824 有值，前端第三轴画
                     if _gift_minutes:
                         try:
@@ -887,7 +900,7 @@ class DashboardAggregatorMixin:
 
             # 预查哪些基金有完整权重篮子（跳过简化指数估值，直接用计算器）
             funds_with_basket = set()
-            basket_symbols_by_fund = {}  # [AI-2026-08-17] code -> set(underlying_symbol)，供「缺FUTU」源依赖判断
+            basket_symbols_by_fund = {}  # [AI-2026-08-17] code -> set(underlying_symbol)，供「未连接富途」源依赖判断
             try:
                 # [AI-2026-09-22 第2步断源·补齐] 原 SQL 无日期过滤 ⇒ 取到的是**全历史**成分：
                 #   已调出标的（160644 的 ASML/GOOGL/AVGO、501312 的 FINX、160216 的 CPER、
@@ -926,6 +939,19 @@ class DashboardAggregatorMixin:
                 for _s in _comps:
                     if _s and _s not in _prefetch_symbols:
                         _prefetch_symbols.append(_s)
+            # [2026-12-11 东哥拍板] 富途残档标的快照（只读）：供 rt_status 细化为「报价污染」，
+            #   替代笼统的「源无报价」。一次取，循环内只做 set 交集，不额外烧接口额度。
+            #   futu_reader 是禁改内核，这里只用现成的 get_stale_info() 只读方法。
+            _futu_stale_syms: set = set()
+            if self.market_data_service:
+                _fr = getattr(self.market_data_service, 'futu_reader', None)
+                if _fr is not None:
+                    try:
+                        _stale_info = _fr.get_stale_info() or {}
+                        _futu_stale_syms = {str(k).strip().upper() for k in _stale_info}
+                    except Exception:
+                        _futu_stale_syms = set()
+
             if self.market_data_service:
                 from concurrent.futures import ThreadPoolExecutor, as_completed
                 with ThreadPoolExecutor(max_workers=8) as executor:
@@ -990,6 +1016,7 @@ class DashboardAggregatorMixin:
             except Exception as _e_guard:
                 logger.warning(f"[涨跌幅] A股交易日历不可用({_e_guard})，陈旧守卫降级为 7 自然日窗口")
                 _expected_prev_d = None
+            _vf_times: list = []  # [2026-12-11] 逐基金耗时汇总（取证用，取完可删）
             for _, fund in funds_df.iterrows():
                 code = fund['fund_code']
                 _vf_start = time.perf_counter()  # [埋点A] 逐基金计时起点
@@ -2063,7 +2090,7 @@ class DashboardAggregatorMixin:
                 fund_dict.update(metrics)
 
                 # [AI-2026-08-17] rt_val 为空且基金实时估值依赖 FUTU 行情源、而本地 FUTU 未连接 →
-                #   标记 rt_unavailable='FUTU'，前端主看板据此显示「缺FUTU」(而非笼统 '-')，明确是源未连而非无数据。
+                #   标记 rt_unavailable='FUTU'，前端主看板据此显示「未连接富途」(而非笼统 '-')，明确是源未连而非无数据。
                 #   仅 futu_reader.disabled 才标记：若 FUTU 已连(如接 OpenD)但盘后无行情，rt_val=None 属正常，仍显示 '-'。
                 if metrics.get('rt_val') is None and _fund_requires_futu(code, basket_symbols_by_fund, fund):
                     _fr = getattr(self.market_data_service, 'futu_reader', None)
@@ -2084,6 +2111,15 @@ class DashboardAggregatorMixin:
                 )
                 fund_dict['rt_status'] = _rt_st
                 fund_dict['rt_status_text'] = _rt_txt
+                # [2026-12-11 东哥拍板] 缺价原因细化：若该基金篮子/标的里有富途残档标的，
+                #   rt_status 升为 futu_stale，前端单元格直接显示「报价污染」短标签，
+                #   不再笼统说「无」。优先级高于 no_quote（残档是缺价的确切根因）。
+                #   仅 rt_val 为空时标注；有值时 _rt_blank_reason 返回 ok，不动。
+                if _rt_st != 'ok' and _futu_stale_syms:
+                    _stale_hit = [s for s in _rt_syms if str(s).strip().upper() in _futu_stale_syms]
+                    if _stale_hit:
+                        fund_dict['rt_status'] = 'futu_stale'
+                        fund_dict['rt_status_text'] = '报价污染'
                 # [2026-12-06] 商品 TAB（161226/159985）非交易日按「最近已收盘交易日」出参考估值：
                 #   值是真值、日期不是今天 ⇒ 状态降级为 asof，前端标「旧」+「截至 MM-DD」，
                 #   绝不与今日实时值混淆（11-27 白银事故同源纪律）。
@@ -2123,6 +2159,7 @@ class DashboardAggregatorMixin:
                         fund_dict[k] = None
 
                 _vf_ms = int((time.perf_counter() - _vf_start) * 1000)  # [埋点A] 逐基金耗时
+                _vf_times.append((_vf_ms, code))  # [2026-12-11] 取证用，取完可删
                 # [AI-2026-09-02] 阈值 500→1500ms：指数改腾讯优先前，新浪 3s 节流等待使盘中
                 # 500ms+ 成为常态（单日刷 3500 条 WARNING），1500ms 才是真异常信号
                 if _vf_ms >= 1500:
@@ -2149,7 +2186,15 @@ class DashboardAggregatorMixin:
             logger.debug(f"Dashboard数据生成完成，共 {len(result)} 只基金")
             _prof['valuation_done'] = _t.perf_counter()  # [埋点A] 估值循环段结束
             _elapsed = lambda a, b: int((_prof[b] - _prof[a]) * 1000)
-            logger.debug(
+            # [2026-12-11] 取证：本轮最慢 5 只基金（定位 valuation_loop 内部谁在拖）。取完可删。
+            try:
+                _slow = sorted(_vf_times, reverse=True)[:5]
+                logger.info("[VAL-SLOWEST] " + " | ".join(f"{c}={m}ms" for m, c in _slow))
+            except Exception:
+                pass
+            # [2026-12-11] 临时提升为 info：定位「单轮 11s」到底花在哪一段（原 debug 从未落盘，
+            #   所以一直只能靠猜）。取证完成后改回 debug。
+            logger.info(
                 "[DASHBOARD-PROFILE] cat=%s codes=%d total=%dms | "
                 "db_read=%dms prefetch_index=%dms realtime_quotes=%dms valuation_loop=%dms",
                 _req_category or 'watchlist', len(codes),

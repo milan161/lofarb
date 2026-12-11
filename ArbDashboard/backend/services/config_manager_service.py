@@ -1,93 +1,63 @@
-import os
-import yaml
 import logging
-from typing import List, Dict, Any, Optional
+import os
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
+
 class ConfigManagerService:
+    """基金配置读取（**DB 唯一权威**）。
+
+    [AI-2026-12-11 东哥拍板] lof_config.yaml 已彻底删除，本服务不再读写任何 YAML：
+      · load_config / get_fund_config → 复用 arbcore.config.config_loader.load_config()
+        （现为 DB 主库组装版，含 30s TTL 缓存）
+      · upsert / delete / export / import 四个写入口 → **明确停用**并返回失败 + 说明。
+        它们原先唯一的前端调用方是 `views/_deprecated/Data.vue` 与 `Settings.vue`
+        （均已废弃、路由不再挂载），8000 无任何活跃页面在用。
+        改基金应直接维护 DB：unified_fund_list（元数据） + fund_basket_weights（篮子），
+        或用 arbcore/database/seed_fund_meta.py 重灌 —— 这才是「DB 唯一权威」的入口。
     """
-    配置管理服务
-    负责 CRUD 基金核心配置文件 lof_config.yaml
-    """
+
+    _DISABLED_MSG = ("写 YAML 的入口已停用（lof_config.yaml 于 2026-12-11 删除）。"
+                     "请直接维护 DB：unified_fund_list / fund_basket_weights，"
+                     "或运行 arbcore/database/seed_fund_meta.py 重灌。")
+
     def __init__(self, project_root):
-        # 统一从 arbcore/config/lof_config.yaml 加载配置
-        base_dir = project_root if os.path.exists(os.path.join(project_root, "arbcore")) else os.path.dirname(project_root)
-        self.config_path = os.path.normpath(os.path.join(base_dir, "arbcore", "config", "lof_config.yaml"))
+        # config_path 仅为兼容属性保留，无实际文件
+        self.config_path = ''
 
     def load_config(self) -> Dict[str, Any]:
-        if not os.path.exists(self.config_path):
-            return {"funds": [], "currencies": []}
+        from arbcore.config.config_loader import load_config as _load
         try:
-            with open(self.config_path, 'r', encoding='utf-8') as f:
-                return yaml.safe_load(f) or {"funds": [], "currencies": []}
+            cfg = _load()
+            if not isinstance(cfg, dict):
+                return {"funds": []}
+            return cfg
         except Exception as e:
-            logger.error(f"加载 YAML 失败: {e}")
-            return {"funds": [], "currencies": []}
+            logger.error(f"[config] 从 DB 组装基金配置失败: {e}")
+            return {"funds": []}
 
     def save_config(self, config: Dict[str, Any]) -> bool:
-        try:
-            with open(self.config_path, 'w', encoding='utf-8') as f:
-                yaml.safe_dump(config, f, allow_unicode=True, sort_keys=False)
-            return True
-        except Exception as e:
-            logger.error(f"保存 YAML 失败: {e}")
-            return False
+        logger.warning(f"[config] save_config 已停用：{self._DISABLED_MSG}")
+        return False
 
     def get_fund_config(self, code: str) -> Optional[Dict[str, Any]]:
-        cfg = self.load_config()
-        for f in cfg.get('funds', []):
+        for f in self.load_config().get('funds', []):
             if str(f.get('code')) == str(code):
                 return f
         return None
 
     def upsert_fund_config(self, fund_data: Dict[str, Any]) -> bool:
-        cfg = self.load_config()
-        funds = cfg.get('funds', [])
-        code = str(fund_data.get('code'))
-        
-        found = False
-        for i, f in enumerate(funds):
-            if str(f.get('code')) == code:
-                funds[i] = fund_data
-                found = True
-                break
-        
-        if not found:
-            funds.append(fund_data)
-        
-        cfg['funds'] = funds
-        return self.save_config(cfg)
+        logger.warning(f"[config] upsert_fund_config({(fund_data or {}).get('code')}) 已停用："
+                       f"{self._DISABLED_MSG}")
+        return False
 
     def delete_fund_config(self, code: str) -> bool:
-        cfg = self.load_config()
-        funds = cfg.get('funds', [])
-        new_funds = [f for f in funds if str(f.get('code')) != str(code)]
-        if len(new_funds) == len(funds):
-            return False
-        cfg['funds'] = new_funds
-        return self.save_config(cfg)
+        logger.warning(f"[config] delete_fund_config({code}) 已停用：{self._DISABLED_MSG}")
+        return False
 
     def export_config(self) -> str:
-        """导出完整 YAML 配置内容为字符串"""
-        with open(self.config_path, 'r', encoding='utf-8') as f:
-            return f.read()
+        raise RuntimeError(self._DISABLED_MSG)
 
     def import_config(self, yaml_content: str) -> bool:
-        """导入 YAML 配置：先验证结构，再备份旧文件，最后写入新配置"""
-        try:
-            new_cfg = yaml.safe_load(yaml_content)
-            if not isinstance(new_cfg, dict):
-                raise ValueError("YAML 根节点必须是字典")
-            if 'funds' not in new_cfg:
-                raise ValueError("YAML 缺少 'funds' 字段")
-            # 备份旧配置
-            backup_path = self.config_path + '.bak'
-            if os.path.exists(self.config_path):
-                import shutil
-                shutil.copy2(self.config_path, backup_path)
-            # 写入新配置
-            return self.save_config(new_cfg)
-        except Exception as e:
-            logger.error(f"导入 YAML 失败: {e}")
-            raise
+        raise RuntimeError(self._DISABLED_MSG)

@@ -1,30 +1,98 @@
 import logging
-import os
+import os  # noqa: F401 （保留给外部按旧路径拼串的诊断脚本，本模块不再读文件）
 from typing import Dict, Set
-import yaml
+
+from arbcore.config.config_loader import load_config
 from arbcore.utils import silent_failures
 
 logger = logging.getLogger('services.fund_service')
 
-# [V11.0] 加载 lof_config.yaml 获取基金配置（rate_type 等字段不在数据库中的）
-yaml_cfg = {}
-_CONFIG_YAML_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', '..', 'arbcore', 'config', 'lof_config.yaml'))
+# ============================================================================
+# [AI-2026-12-11 东哥拍板] **lof_config.yaml 已彻底删除**，本模块不再 import yaml。
+#   原模块级 `open(_CONFIG_YAML_PATH) + yaml.safe_load()` 改为从 DB 主库组装（load_config 现为
+#   DB 组装版，带 30s TTL）。rate_type / sub_category 两列已正式落库并灌值
+#   （11 只 spot、42 只 sub_category），与 YAML 时代完全等价。
+#
+#   变量名 `_YAML_*` / `yaml_cfg` 一律**保留原名**：另有 5 个文件 `from ... import` 它们
+#   （close_price_guard / dashboard_aggregator / history_and_meta / http_clients / fund_service），
+#   改名会连锁报错。语义上它们现在都是「DB 快照」而非 YAML 快照。
+# ============================================================================
+yaml_cfg: dict = {'funds': []}
+
+# 兼容常量：fund_service.py 等仍 import 它，但已无对应文件（勿用于 open）
+_CONFIG_YAML_PATH = ''
+
 _FUNDS_WITH_SPOT_RATE: Set[str] = set()
 _FUNDS_SUB_CATEGORY: Dict[str, str] = {}
-# [AI-2026-07-20] YAML 中的 trade_etf（用于实时估值，如 SPY/QQQ，区别于 related_index .INX/.NDX）
+# trade_etf / trade_future：DB 已有列（2026-11-26 迁入），此处仅作启动快照兜底
 _YAML_TRADE_ETF: Dict[str, str] = {}
-# [AI-2026-07-20] YAML 中的 trade_future（纯期货/期货校准对冲标的，如 NK/MNQ/MES/MGC）
 _YAML_TRADE_FUTURE: Dict[str, str] = {}
-# [AI-2026-07-20] YAML 中的 valuation_portfolio（数据库 unified_fund_list 没有此列）
+# valuation_portfolio：DB fund_basket_weights 才是权威；此处快照仅作「实时查询失败」兜底
 _YAML_VALUATION_PORTFOLIO: Dict[str, list] = {}
+
+_REGISTRY_READY = False
+
+
+def _load_registry_from_db(force: bool = False) -> None:
+    """把 DB 组装的基金清单填进本模块的各个缓存。
+
+    - 幂等：默认只跑一次（_REGISTRY_READY 置位）；force=True 重刷。
+    - 失败不抛：清单为空时保持旧值并告警，绝不把在岸价集合清成空（否则 11 只 spot
+      基金会静默退化成中间价，属于「宁缺毋假」红线）。
+    - 由 _ensure_trade_columns（启动时必经，且已有 DB 连接）force 调一次，双保险。
+    """
+    global yaml_cfg, _REGISTRY_READY
+    if _REGISTRY_READY and not force:
+        return
+    try:
+        cfg = load_config()   # DB 组装，30s TTL
+        funds = cfg.get('funds') or []
+        if not funds:
+            logger.warning("[FX] DB 组装基金清单为空，保留既有缓存不动"
+                           "（若首次加载即空，在岸价基金将退化为中间价，请查主库）")
+            return
+
+        yaml_cfg = cfg
+        _FUNDS_WITH_SPOT_RATE.clear()
+        _FUNDS_SUB_CATEGORY.clear()
+        _YAML_TRADE_ETF.clear()
+        _YAML_TRADE_FUTURE.clear()
+        _YAML_VALUATION_PORTFOLIO.clear()
+        for item in funds:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get('code') or '')
+            if not code:
+                continue
+            if item.get('rate_type') == 'spot':
+                _FUNDS_WITH_SPOT_RATE.add(code)
+            if item.get('sub_category'):
+                _FUNDS_SUB_CATEGORY[code] = item['sub_category']
+            if item.get('trade_etf'):
+                _YAML_TRADE_ETF[code] = item['trade_etf']
+            if item.get('trade_future'):
+                _YAML_TRADE_FUTURE[code] = item['trade_future']
+            if item.get('valuation_portfolio'):
+                _YAML_VALUATION_PORTFOLIO[code] = item['valuation_portfolio']
+            # [AI-2026-12-11] holding_kind 一并从同一份 DB 快照填，去掉对
+            #   fund_service._ensure_trade_columns 启动顺序的依赖（原先只有那条路会填，
+            #   任何在 fund_service 初始化之前调用 _holding_kind_of 的路径都会拿到空串）
+            if item.get('holding_kind'):
+                _DB_HOLDING_KIND[code] = item['holding_kind']
+        _REGISTRY_READY = True
+        logger.info(f"[FX] 在岸价基金({len(_FUNDS_WITH_SPOT_RATE)}只): {sorted(_FUNDS_WITH_SPOT_RATE)}")
+        logger.info(f"[registry] DB 快照就绪: 基金{len(funds)}只 sub_category={len(_FUNDS_SUB_CATEGORY)} "
+                    f"trade_etf={len(_YAML_TRADE_ETF)} trade_future={len(_YAML_TRADE_FUTURE)} "
+                    f"portfolio={len(_YAML_VALUATION_PORTFOLIO)}")
+    except Exception as e:
+        logger.warning(f"[registry] 从 DB 组装配置失败（保留旧缓存）: {e}")
+
 
 # ============================================================================
 # [2026-11-26 东哥定] trade_etf / trade_future 迁入数据库（unified_fund_list），
-#   **DB 权威、YAML 仅退化兜底**，杜绝「同一字段两个真实数据源」。
-#   背景：这两列 DB 里一直没有（旧注释「数据库无这些列」即来源），代码被迫读
-#   lof_config.yaml，于是 YAML 与 DB 各存一份真相，改一处另一处不动。
+#   **DB 权威**，杜绝「同一字段两个真实数据源」。
 #   做法：不改 db_manager.py 建表 DDL（共享内核红线），沿用 _ensure_open_premium
-#   的运行时 ALTER 先例；启动时幂等补列 + 把 YAML 值灌进**空列**，此后一律读 DB。
+#   的运行时 ALTER 先例；启动时幂等补列，此后一律读 DB。
 # ============================================================================
 _DB_TRADE_ETF: Dict[str, str] = {}
 _DB_TRADE_FUTURE: Dict[str, str] = {}
@@ -32,12 +100,12 @@ _TRADE_COLS_READY = False
 
 
 def _ensure_trade_columns(db):
-    """幂等：unified_fund_list 补 trade_etf/trade_future 两列，并把 YAML 值灌进空列。
+    """幂等：unified_fund_list 补 trade_etf/trade_future 两列，并把快照值灌进空列。
 
     - 只 ALTER ADD COLUMN，绝不改 db_manager.py 的 CREATE DDL。
     - 灌值仅在列为空/NULL 时写入，**绝不覆盖 DB 已有非空值** ⇒ 可反复执行。
     - 成功后把全量读进模块级缓存，_trade_etf_of/_trade_future_of 后续走内存。
-    - 异常只告警不抛：配置读失败不该让行情/估值服务起不来（自动降级回读 YAML）。
+    - 异常只告警不抛：配置读失败不该让行情/估值服务起不来。
     """
     global _TRADE_COLS_READY, _HOLDING_KIND_READY
     if _TRADE_COLS_READY:
@@ -55,7 +123,7 @@ def _ensure_trade_columns(db):
             conn.commit()
             logger.info("[trade_cols] unified_fund_list 已补列 trade_etf/trade_future")
 
-        # 首次灌值：YAML → DB 空列（不覆盖既有非空值，故可重跑）
+        # 首次灌值：快照 → DB 空列（不覆盖既有非空值，故可重跑）
         seeded = 0
         for code, val in list(_YAML_TRADE_ETF.items()):
             cur = conn.execute(
@@ -71,7 +139,7 @@ def _ensure_trade_columns(db):
             seeded += cur.rowcount or 0
         if seeded:
             conn.commit()
-            logger.info(f"[trade_cols] 首次从 YAML 灌入 {seeded} 个 trade 字段（只填空列）")
+            logger.info(f"[trade_cols] 首次从快照灌入 {seeded} 个 trade 字段（只填空列）")
 
         _DB_TRADE_ETF.clear()
         _DB_TRADE_FUTURE.clear()
@@ -116,14 +184,17 @@ def _ensure_trade_columns(db):
                 conn.close()
             except Exception as e:
                 silent_failures.note('services.fund.yaml_registry._ensure_trade_columns', e)
+        # [AI-2026-12-11] 顺便用同一次启动机会把 rate_type/sub_category 快照刷到最新
+        #   （模块导入时若主库瞬时不可用会留空，这里补一次，确保 11 只 spot 不退化）
+        try:
+            _load_registry_from_db(force=True)
+        except Exception as e:
+            silent_failures.note('services.fund.yaml_registry._load_registry_from_db', e)
 
 
 # ============================================================================
 # [2026-11-28 东哥定] holding_kind = 基金「持仓穿透」种类（oil / india / …），DB 权威。
 #   用途：持仓穿透统一入口表按基金种类路由详情页、展示「基金种类」列。
-#   做法沿用 _ensure_trade_columns：启动时幂等补列 + 只填空列（不覆盖 DB 已有值），
-#   读进模块级缓存；dashboard 行以 item['holding_kind'] 带出，不进 SQL 列表
-#   （万一 ARM 旧库还没列也不会 SELECT 失败，自动降级为空串）。
 # ============================================================================
 _DB_HOLDING_KIND: Dict[str, str] = {}
 _HOLDING_KIND_READY = False
@@ -136,8 +207,7 @@ _HOLDING_KIND_SEED = {
 def _ensure_holding_kind_column(db):
     """兼容入口：holding_kind 已在 _ensure_trade_columns 同一连接内补列/灌值/读缓存。
 
-    保留此函数仅为不破坏既有调用点；真正的补列已并入 _ensure_trade_columns（共用连接，
-    根治两个函数各开连接相邻执行导致的 database is locked）。此处只触发合并函数。
+    保留此函数仅为不破坏既有调用点；此处只触发合并函数。
     """
     _ensure_trade_columns(db)
 
@@ -147,36 +217,16 @@ def _holding_kind_of(code) -> str:
 
 
 def _trade_etf_of(code) -> str:
-    """对冲 ETF 标的：**DB 优先，YAML 兜底**（DB 未补列/该行为空时仍可工作）。"""
+    """对冲 ETF 标的：**DB 优先**，启动快照兜底。"""
     c = str(code or '')
     return _DB_TRADE_ETF.get(c, '') or _YAML_TRADE_ETF.get(c, '')
 
 
 def _trade_future_of(code) -> str:
-    """对冲期货标的：**DB 优先，YAML 兜底**。"""
+    """对冲期货标的：**DB 优先**，启动快照兜底。"""
     c = str(code or '')
     return _DB_TRADE_FUTURE.get(c, '') or _YAML_TRADE_FUTURE.get(c, '')
 
 
-try:
-    with open(_CONFIG_YAML_PATH, 'r', encoding='utf-8') as f:
-        yaml_cfg = yaml.safe_load(f)
-        fund_list = yaml_cfg.get('funds', []) if isinstance(yaml_cfg, dict) else yaml_cfg or []
-        for item in fund_list:
-            if isinstance(item, dict):
-                code = item.get('code', '')
-                if item.get('rate_type') == 'spot':
-                    _FUNDS_WITH_SPOT_RATE.add(code)
-                if 'sub_category' in item:
-                    _FUNDS_SUB_CATEGORY[code] = item['sub_category']
-                # [AI-2026-07-20] 缓存 trade_etf / trade_future / valuation_portfolio（数据库无这些列）
-                if item.get('trade_etf'):
-                    _YAML_TRADE_ETF[code] = item['trade_etf']
-                if item.get('trade_future'):
-                    _YAML_TRADE_FUTURE[code] = item['trade_future']
-                if item.get('valuation_portfolio'):
-                    _YAML_VALUATION_PORTFOLIO[code] = item['valuation_portfolio']
-    logger.info(f"[FX] 在岸价基金({len(_FUNDS_WITH_SPOT_RATE)}只): {_FUNDS_WITH_SPOT_RATE}")
-except Exception as e:
-    logger.warning(f"[FX] 读取lof_config.yaml获取rate_type/sub_category失败: {e}")
-
+# 模块导入即尝试一次（load_config 内部已兜底，失败只返回空清单，不抛）
+_load_registry_from_db()

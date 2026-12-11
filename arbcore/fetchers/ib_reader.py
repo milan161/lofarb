@@ -283,8 +283,18 @@ class IBReader(EWrapper, EClient):
 
         取代旧的 `is_us_night_session()`。它回答的是**业务问题**
         （A 股在交易 ⇒ 估值/对冲需要美股实时价），不是美股开盘状态。
+
+        [2026-12-11 东哥定] 盘后也要看估值：环境变量 `ARB_IB_EXTENDED=1` 时，
+        工作日全天（含盘后/夜盘）都保持 IB 订阅与取价；周末/节假日仍关，避免
+        周末零 tick 触发死订阅重订刷日志。默认 '0' 维持原 A 股窗口语义，零影响。
+        —— 本函数是「订阅端(_polling_loop_inner)」与「取价端(market_data_service)」
+           共用的唯一窗口判据，改这一处即可让盘后 IB 价回来，无需动 C 类内核
+           market_data_service.py。已购 ARCA + EARLY/扩展 24h 连续，"窗口外 tick
+           恒为 0"的旧前提已失效。陈旧闸门(IB_STALE_SEC)仍在，冻价不会被当真价。
         """
         now = datetime.now()
+        if os.environ.get('ARB_IB_EXTENDED', '0') == '1':
+            return 0 <= now.weekday() <= 4  # 盘后扩展：工作日全天，周末仍关
         mins = now.hour * 60 + now.minute
         return (0 <= now.weekday() <= 4) and (self._A_SHARE_OPEN <= mins <= self._A_SHARE_CLOSE)
 

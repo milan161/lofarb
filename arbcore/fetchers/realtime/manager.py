@@ -23,14 +23,32 @@ CLIENT_STARTUP_HINTS = {
 }
 
 def _load_realtime_priority() -> List[str]:
-    """[AI-2026-07-29] 收编：从主 YAML(lof_config.yaml) 读取实时行情源优先级默认值，单一真相源"""
+    """[AI-2026-12-11] 实时行情源优先级：改读 DB `data_source_config`（module='realtime_market'）。
+
+    原实现读 lof_config.yaml 的 `realtime_source_priority`，YAML 已于 2026-12-11 删除。
+    DB 该表本来就有等价数据（出问题前实测：tencent=1 / sina=2 / tdx=3 / guojin=4 且 is_active=0），
+    与 YAML 的值一致 —— 只是原先两处各存一份真相，改一处另一处不动。
+    取 is_active=1 的源、按 priority 升序；表不可用/为空时返回 []，由调用方落默认值。
+    """
     try:
-        import yaml, os
-        here = os.path.dirname(os.path.abspath(__file__))
-        cfg_path = os.path.normpath(os.path.join(here, '..', '..', 'config', 'lof_config.yaml'))
-        with open(cfg_path, 'r', encoding='utf-8') as f:
-            doc = yaml.safe_load(f)
-        return doc.get('realtime_source_priority') or []
+        import pathlib
+        import sqlite3
+
+        from arbcore.database.db_manager import _resolve_db_path
+
+        db_path = _resolve_db_path()
+        if not db_path:
+            return []
+        conn = sqlite3.connect(pathlib.Path(db_path).as_uri() + '?mode=ro', uri=True, timeout=5.0)
+        try:
+            rows = conn.execute(
+                "SELECT source_name FROM data_source_config "
+                "WHERE module='realtime_market' AND COALESCE(is_active,0)=1 "
+                "ORDER BY COALESCE(priority, 999), source_name"
+            ).fetchall()
+        finally:
+            conn.close()
+        return [str(r[0]).strip() for r in rows if r and r[0] and str(r[0]).strip()]
     except Exception:
         return []
 

@@ -25,9 +25,13 @@ _fx_cache = {'rate': 0.0, 'time': 0.0}
 
 
 class ETFRotationService:
-    def __init__(self, db, market_data_service=None):
+    def __init__(self, db, market_data_service=None, fund_service=None):
         self.db = db
         self.market_data_service = market_data_service
+        # [2026-12-11 东哥拍板] 实时估值/溢价统一读主看板，杜绝两套真相源。
+        #   本服务只保留 hedge/nav/position（数量匹配用）；rt_val/rt_premium 一律取
+        #   fund_service.get_unified_dashboard_data() 里主看板已算好的值（口径=卖一/rt_val−1）。
+        self.fund_service = fund_service
 
     # ─── 基础: 读取 ETF 轮动配置 ──────────────────────────
 
@@ -181,7 +185,8 @@ class ETFRotationService:
         """
         获取基金估值所需的基准数据
         - LOF: 从 fund_daily_factors 获取 nav/position/hedge
-        - ETF: 从 unified_fund_history 获取 nav，固定 position=0.95
+        - ETF: nav 从 unified_fund_history；position/hedge 优先从 fund_daily_factors 真值读
+               [2026-12-11 东哥拍板] 513350/159518 DB position=1.0（旧硬编码 0.95 作废）
         """
         result = {'nav': 0.0, 'position': None, 'hedge': None}  # [AI-2026-08-07] position 初始 None，禁止 0.95 默认
 
@@ -189,11 +194,20 @@ class ETFRotationService:
             # LOF: 优先从 fund_daily_factors 取最新数据
             try:
                 conn = self.db._get_conn()
+                # [2026-12-11] 优先取 hedge 真值行：当日行常 hedge 待算为空，取最新行会误走推演、
+                #   建议数量偏小（162411 推演 1333 vs DB 真值 1358）。无 hedge 行才退回最新行。
                 df = pd.read_sql(
                     "SELECT nav, position, hedge FROM fund_daily_factors "
-                    "WHERE fund_code=? ORDER BY date DESC LIMIT 1",
+                    "WHERE fund_code=? AND hedge IS NOT NULL AND hedge > 0 "
+                    "ORDER BY date DESC LIMIT 1",
                     conn, params=(code,)
                 )
+                if df.empty:
+                    df = pd.read_sql(
+                        "SELECT nav, position, hedge FROM fund_daily_factors "
+                        "WHERE fund_code=? ORDER BY date DESC LIMIT 1",
+                        conn, params=(code,)
+                    )
                 if not df.empty:
                     row = df.iloc[0]
                     result['nav'] = float(row['nav']) if pd.notna(row['nav']) and row['nav'] > 0 else 0.0
@@ -238,8 +252,25 @@ class ETFRotationService:
             except Exception as e:
                 logger.warning(f"[BASE] ETF {code} 获取基准数据失败: {e}")
 
-            # ETF 固定仓位 95%
-            result['position'] = 0.95
+            # [2026-12-11 东哥拍板] ETF position/hedge 读 DB 真值（513350/159518=1.0），
+            #   不再是硬编码 0.95；缺失才留 None 走 _compute_hedge 兜底（SUPREME 不臆造）。
+            try:
+                conn = self.db._get_conn()
+                # [2026-12-11] 必须取「有 hedge 真值」的最近一行：当日行常见 position 已填、hedge 待算为空，
+                #   若只按 position IS NOT NULL 命中会拿到 hedge=None → 误走 _compute_hedge 推演（933 vs 真值 955）。
+                df3 = pd.read_sql(
+                    "SELECT position, hedge FROM fund_daily_factors "
+                    "WHERE fund_code=? AND position IS NOT NULL AND hedge IS NOT NULL AND hedge > 0 "
+                    "ORDER BY date DESC LIMIT 1",
+                    conn, params=(code,)
+                )
+                conn.close()
+                if not df3.empty:
+                    row = df3.iloc[0]
+                    result['position'] = float(row['position']) if pd.notna(row['position']) else None
+                    result['hedge'] = float(row['hedge']) if pd.notna(row['hedge']) and float(row['hedge']) > 0 else None
+            except Exception as e:
+                logger.debug(f"[BASE] ETF {code} 读 position/hedge 失败: {e}")
 
         return result
 
@@ -302,7 +333,22 @@ class ETFRotationService:
                 all_codes.add(f['code'])
                 code_to_group[f['code']] = (g['group_id'], f['type'])
 
-        # 获取各分组的美股价格
+        # [2026-12-11 东哥拍板] 批量取主看板已算好的实时估值/溢价，建立 code→row 索引。
+        #   老实现本服务自算 rt_val=nav*(1-pos)+us_price*fx/hedge、hedge 又从美股昨收反推，
+        #   A股时段美股未开 → 分子分母同源抵消 → rt_val≈nav（假估值，513350 实测 1.1935 vs 主看板 1.1504）。
+        #   现在估值两字段一律以主看板为准（同源 5s 缓存，开销可忽略）；取不到留 None（fail-closed，禁回退老公式）。
+        dash_rows = {}
+        if self.fund_service:
+            try:
+                rows = self.fund_service.get_unified_dashboard_data(watchlist=list(all_codes))
+                for r in (rows or []):
+                    _c = r.get('fund_code')
+                    if _c:
+                        dash_rows[_c] = r
+            except Exception as e:
+                logger.warning(f"[ROT] 主看板估值读取失败（估值字段留空，不回退老公式）: {e}")
+
+        # 获取各分组的美股价格（仅 us_prices 展示用，不再参与估值）
         us_prices = {}
         for gid, sym in GROUP_US_MAP.items():
             price = self._get_us_price(sym)
@@ -320,48 +366,58 @@ class ETFRotationService:
                 except Exception as e:
                     logger.debug(f"[CN] {code} 获取A股行情失败: {e}")
 
-        # 逐一计算估值
+        # 逐基金组装：hedge/nav/position 本服务算（数量匹配用），估值两字段取主看板。
         result_funds = {}
         for code in all_codes:
             gid, ftype = code_to_group[code]
             us_sym = GROUP_US_MAP.get(gid, 'SPY')
-            us_price = us_prices.get(us_sym, 0.0)
 
-            # [AI-2026-07-08] LOF → 中间价，ETF → 在岸价
+            # [AI-2026-07-08] LOF → 中间价，ETF → 在岸价（仅 hedge 推演兜底用）
             fx = fx_mid if ftype == 'LOF' else fx_spot
 
-            # 基准数据
+            # 基准数据（hedge/nav/position 供数量匹配与展示，不再参与估值）
             base = self._get_fund_base_data(code, ftype, gid)
             nav = base['nav']
             position = base['position']
             hedge = base['hedge']
+            if (hedge is None or hedge <= 0) and nav > 0:
+                hedge = self._compute_hedge(code, us_sym, nav, position, fx)
 
             price = cn_prices.get(code, 0.0)
 
-            # 计算实时估值
-            rt_val = 0.0
-            rt_premium = 0.0
+            # 🔴 [2026-12-11 东哥拍板] 实时估值 = 主看板同源值，删掉本服务老公式。
+            #   - rt_val = 主看板 rt_val（篮子估值引擎，分母用 XOP 实时价，正确）
+            #   - fail-closed：主看板取不到 → None，绝不回退老公式/盘口值。
+            _dash = dash_rows.get(code) or {}
+            rt_val = _dash.get('rt_val')
+            # 盘口价格优先用主看板 realtime_price（与主看板展示一致），本服务实时源兜底
+            _dash_px = _dash.get('realtime_price') or _dash.get('price')
+            if _dash_px and float(_dash_px) > 0:
+                price = float(_dash_px)
 
-            if nav > 0 and us_price > 0 and fx is not None and fx > 0:  # [AI-2026-08-07] fx 可能为 None
-                # 如果 hedge 缺失，动态计算（用同类型汇率）
-                if hedge is None or hedge <= 0:
-                    hedge = self._compute_hedge(code, us_sym, nav, position, fx)
-
-                if hedge and hedge > 0:
-                    rt_val = nav * (1.0 - position) + (us_price * fx) / hedge
-                    if price > 0 and rt_val > 0:
-                        rt_premium = round((price / rt_val - 1) * 100, 3)
+            # [2026-12-11 东哥拍板·临时] 溢价率改「现价/估值−1」，与主看板屏幕显示逐字一致。
+            #   背景：主看板后端 rt_premium 字段口径=卖一/估值−1（砸单开仓口径），而主看板屏幕
+            #   实际是前端 Dashboard.vue:481 用 curPrice/realtime_price 现算的「现价/估值−1」，
+            #   两者差一个价差（162411 卖一0.863 vs 现价0.862 → 2.592% vs 2.473%）。
+            #   本页字符串显示必须与主看板屏幕一致，故在此显式现算；不复用后端卖一口径字段。
+            #   ⚠️ 临时方案，东哥明确"以后还要详细讨论"，届时要统一两页口径再回来改。
+            #   fail-closed：估值或现价任一缺失 → None（前端显 '-'），不臆造。
+            if rt_val and rt_val > 0 and price and price > 0:
+                rt_premium = round((price / rt_val - 1) * 100, 3)
+            else:
+                rt_premium = None
 
             result_funds[code] = {
-                'price': round(price, 3) if price > 0 else 0,
+                'price': round(price, 3) if price and price > 0 else 0,
                 'nav': round(nav, 4),
                 'position': round(position, 4),
                 'hedge': round(hedge, 4) if hedge else None,
-                'rt_val': round(rt_val, 4) if rt_val > 0 else 0,
-                'rt_premium': rt_premium,
+                'rt_val': round(rt_val, 4) if rt_val and rt_val > 0 else None,
+                'rt_premium': rt_premium,  # 现价口径，可能为 None，前端显 '-'
                 'type': ftype,
                 'group_id': gid,
                 'us_symbol': us_sym,
+                'val_src': 'dashboard' if _dash else None,  # 供排障：估值是否来自主看板
             }
 
         return {

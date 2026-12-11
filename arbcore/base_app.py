@@ -74,25 +74,26 @@ class BaseApp:
         
         self.db = DatabaseManager()
         
-        # 配置文件路径，优先查找 arbcore/config/ 下的规范位置，再 fallback 到应用目录
-        core_config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", config_name)
-        app_config_path = os.path.join(self.app_dir, config_name)
-        if os.path.exists(core_config_path):
-            self.config_path = core_config_path
-        elif os.path.exists(app_config_path):
-            self.config_path = app_config_path
-        else:
-            self.config_path = app_config_path  # fallback 到应用目录，让 _load_config 打 warning
+        # [AI-2026-12-11 东哥拍板] lof_config.yaml 已删除，配置一律从 DB 主库组装
+        #   ⇒ 不再探测配置文件路径（原先找不到文件会 fallback 到应用目录打 warning）。
+        self.config_path = ''
         self.config = self._load_config()
-        self.logger.info(f"🚀 {name} 启动，应用目录: {self.app_dir}，配置文件: {self.config_path}")
+        self.logger.info(f"🚀 {name} 启动，应用目录: {self.app_dir}，配置来源: DB 主库（YAML 已废）")
 
     def _load_config(self):
+        """从 DB 组装基金配置。
+
+        [AI-2026-12-11] 原实现「文件不存在 ⇒ 返回 {}」，YAML 删除后会静默返回空配置，
+        导致 daily_updater 的 self.config.get('funds') 恒为空、**所有步骤空跑**（不报错，最难查）。
+        现改为无论文件是否存在都调 load_config()（DB 组装版），只在结果为空时告警。
+        """
         try:
-            if os.path.exists(self.config_path):
-                return load_config(self.config_path)
-            else:
-                self.logger.warning(f"配置文件未找到: {self.config_path}，将返回空配置。")
-                return {}
+            cfg = load_config()
+            if not isinstance(cfg, dict) or not cfg.get('funds'):
+                self.logger.warning(
+                    "⚠️ 从 DB 组装基金配置为空（unified_fund_list 无数据？主库不可用？），"
+                    "依赖 self.config['funds'] 的步骤将空跑")
+            return cfg if isinstance(cfg, dict) else {}
         except Exception as e:
-            self.logger.error(f"加载配置文件失败: {e}")
+            self.logger.error(f"加载配置失败: {e}")
             raise

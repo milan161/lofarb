@@ -14,7 +14,6 @@ _BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 import json
-import yaml
 import logging
 from datetime import date, datetime, timedelta
 import pandas as pd
@@ -2336,22 +2335,18 @@ class DailyUpdater(BaseApp):
         self.db.mark_access_synced(today_str, source='shares_direct_sync')
 
     def _share_codes(self):
-        """份额采集标的清单：`lof_config.yaml` 的 `funds[].code`。"""
-        config_path = getattr(self, 'config_path', None)
-        if not config_path or not os.path.exists(config_path):
-            fallback = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-                    os.path.abspath(__file__))))),
-                "arbcore", "config", "lof_config.yaml")
-            config_path = fallback if os.path.exists(fallback) else None
-        if not config_path:
-            return []
+        """份额采集标的清单：DB unified_fund_list 的 fund_code 全集。
+
+        [AI-2026-12-11] 原读 lof_config.yaml 的 funds[].code，YAML 已删除 ⇒ 改走
+        config_loader.load_config()（DB 组装版，30s TTL）。语义等价，且天然不会漏掉
+        只在 DB 里的新基金（YAML 时代反而要手工同步两处）。
+        """
         try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                cfg = yaml.safe_load(f)
-            return [str(x.get('code')).strip() for x in cfg.get('funds', []) if x.get('code')]
+            from arbcore.config.config_loader import load_config
+            return [str(x.get('code')).strip()
+                    for x in (load_config().get('funds') or []) if x.get('code')]
         except Exception as e:
-            self.logger.error(f"❌ [份额] 读取 lof_config.yaml 失败: {e}")
+            self.logger.error(f"❌ [份额] 从 DB 取基金清单失败: {e}")
             return []
 
     @staticmethod
@@ -2399,20 +2394,16 @@ class DailyUpdater(BaseApp):
           与 step5 的 symbol_master 手法同源（DB 权威 + YAML 退化，见本文件 :1188 注释）。
           篮子标的仍以 fund_basket_weights 表为权威（process_fund 内部逻辑，未变）。
         """
-        # 1) 读 YAML —— 仅作「按 code 的补充配置」（不再是遍历主表）
-        config_path = getattr(self, 'config_path', None)
-        if not config_path or not os.path.exists(config_path):
-            fallback_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "arbcore", "config", "lof_config.yaml")
-            config_path = fallback_path if os.path.exists(fallback_path) else None
-        yaml_by_code = {}
-        if config_path:
-            try:
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    _cfg = yaml.safe_load(f) or {}
-                yaml_by_code = {str(fd.get('code', '')): fd
-                                for fd in _cfg.get('funds', []) if fd.get('code')}
-            except Exception as e:
-                self.logger.warning(f"⚠️ [静态估值] 读取 YAML 补充配置失败（继续用 DB）: {e}")
+        # 1) 按 code 索引的配置 —— 来自 DB 组装（YAML 已于 2026-12-11 删除）
+        #    原实现读 lof_config.yaml 的 funds[] 作「补充配置」，现 load_config 本身就是 DB 组装版，
+        #    等价且不会与 DB 漂移。
+        by_code: dict = {}
+        try:
+            from arbcore.config.config_loader import load_config
+            by_code = {str(fd.get('code', '')): fd
+                       for fd in (load_config().get('funds') or []) if fd.get('code')}
+        except Exception as e:
+            self.logger.warning(f"⚠️ [静态估值] 从 DB 组装补充配置失败（继续用 DB 字段）: {e}")
 
         # 2) 从 DB 取基金全集 + 篮子归属（DB 权威）
         conn = self.db._get_conn()
@@ -2432,17 +2423,17 @@ class DailyUpdater(BaseApp):
         total = 0
         for code, name, category, related_index, pos_ratio in rows:
             code = str(code)
-            yc = yaml_by_code.get(code, {})
+            yc = by_code.get(code, {})
             yaml_portfolio = yc.get('valuation_portfolio') or yc.get('hedging_portfolio')
             if code not in basket_codes and not yaml_portfolio:
-                continue  # 无篮子且无 YAML 配置 → 交 step11（跟踪指数公式）
+                continue  # 无篮子且无补充配置 → 交 step11（跟踪指数公式）
             fund = {
                 'code': code,
                 'name': name or yc.get('name', ''),
                 'category': category,                          # DB 权威
                 'related_index': related_index or yc.get('related_index', ''),
                 'pos_ratio': pos_ratio,
-                'valuation_method': yc.get('valuation_method', ''),   # YAML 补充；缺→''→resolve_method 按 category
+                'valuation_method': yc.get('valuation_method', ''),   # DB 列；缺→''→resolve_method 按 category
                 'valuation_portfolio': yc.get('valuation_portfolio', []),
                 'hedging_portfolio': yc.get('hedging_portfolio', []),
             }

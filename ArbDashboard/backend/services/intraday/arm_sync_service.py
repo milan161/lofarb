@@ -57,9 +57,13 @@ _INTRADAY_COLS = [
     'fund_code', 'date', 'time', 'price', 'rt_val', 'premium',
     'open_premium', 'close_premium', 'lof_bid1', 'lof_ask1',
     'etf_bid1', 'etf_ask1', 'off_val',  # [2026-11-29] 商品官方估值线
+    # [2026-12-10 东哥定] woody 三列必须随同步带回本机：图1详情页对四只穿透基金
+    # (三原油+164824)只读 woody_val/woody_open_premium/woody_close_premium。此前同步
+    # 漏带这三列 → 本机全 NULL → 图1「ARM分钟数据加载中」永久空白（holding 图2正常）。
+    'woody_val', 'woody_open_premium', 'woody_close_premium',
 ]
 # 数值列索引（CSV 文本化后需转回 float，None/空串 → None）
-_NUMERIC_IDX = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12}  # +off_val
+_NUMERIC_IDX = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}  # +off_val +woody三列
 # ssh 取数超时：
 # [2026-12-04 根因修复] 原 25s 按「5只几十KB秒回」设定，但关注基金已扩到 12 只
 #   （新增 161226/159985/164824/161127/160723/161129/501018），当日约 2500 行 CSV。
@@ -254,8 +258,9 @@ def sync_missing_history_dates(fund_codes=None):
             cur.execute('''
                 INSERT OR IGNORE INTO fund_intraday_quotes
                 (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
-                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val,
+                 woody_val, woody_open_premium, woody_close_premium, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (*row, now))
             updated += max(0, cur.rowcount)
         conn.commit()
@@ -302,8 +307,9 @@ def sync_fund_recent_days(fund_code, days):
             cur.execute('''
                 INSERT OR IGNORE INTO fund_intraday_quotes
                 (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
-                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val,
+                 woody_val, woody_open_premium, woody_close_premium, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (*row, now))
             updated += max(0, cur.rowcount)
         conn.commit()
@@ -339,8 +345,9 @@ def sync_arm_intraday_to_local(fund_codes=None, date=None):
             cur.execute('''
                 INSERT INTO fund_intraday_quotes
                 (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
-                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val,
+                 woody_val, woody_open_premium, woody_close_premium, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (*row, now))
         updated = len(rows)
         conn.commit()

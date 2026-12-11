@@ -1,6 +1,10 @@
 import asyncio
+import copy
 import logging
+import os
 import sqlite3
+import threading
+import time
 from datetime import datetime
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
@@ -9,15 +13,142 @@ from core.container import get_container
 logger = logging.getLogger("ArbTest")
 router = APIRouter()
 
-# [2026-12-07 删除] 原 GET /api/market/prev-close/{fund_code} -> ledger_service.get_prev_close
+# [2026-12-11 删除] 原 GET /api/market/prev-close/{fund_code} -> ledger_service.get_prev_close
 #   账本搬到 8001 后 8000 侧零调用；8001 的 trading_router:1630 有同名端点且其前端在用。
 
-@router.get("/api/market/realtime/{code}")
-def get_realtime_quote(code: str):
+# ==============================================================================
+# [2026-12-11 东哥定·D] /api/market/realtime 与 /realtime_dual 改「读缓存」
+#
+# 根因（12-10 / 12-11 实拍，见 207_a 与 200 布局文档）：
+#   8001 → 8000 的 lofarb_proxy 每次请求都要建连；8000 单只估值 0.06~1.5s，
+#   而主卡 depth 3s、副卡 depth 3s、dual 3s、分母 5s 三路并发全打同一批 code，
+#   请求一排队就超过前端 axios 8s / 代理建连 3s ⇒ 502 + 8s timeout ⇒ depth.bid=0
+#   ⇒ 曲线整段空白（12-10 断 267 分钟、12-11 断 93 分钟，只有肉眼能发现）。
+#
+# 做法：只在 API 层加缓存外壳，🔴 不动 services/market_data_service.py（C 类共享内核）、
+#   不动取值逻辑、不改返回结构（前端一行不用改）。
+#   ① 2s 内直接返回缓存（<5ms）
+#   ② 2~5s 返回旧值 + 后台线程异步刷新（stale-while-revalidate），接口永不排队
+#   ③ 无缓存 / 超过 5s：同 key 单飞，并发只算一次；最多等 6s，等不到自己算（不无限占用线程池）
+# 🔴 fail-safe：超过 MAX_STALE 绝不再返回陈旧值 —— 宁可慢一次，也不给假价喂下单判据。
+# 🔴 一键关闭：环境变量 ARB_RT_CACHE=0 即完全退回原行为（排障用）。
+# 口径说明：8000 内部本身有 3s 行情池，所以最坏数据年龄 ≈ 3s(池) + 5s(缓存窗) ；
+#   若东哥认为交易时段不够新，把 _RT_MAX_STALE_S 调到 0 即等价于「只缓存新鲜期」。
+# ==============================================================================
+_RT_CACHE_ON = os.environ.get("ARB_RT_CACHE", "1") not in ("0", "false", "False")
+_RT_FRESH_S = 2.0        # 新鲜期：这之内直接返回，一次计算都不做
+_RT_MAX_STALE_S = 5.0    # 陈旧上限：超过就必须同步重算，绝不返回更旧的值
+_RT_WAIT_S = 6.0         # 单飞等待上限：等不到锁就自己算，防止线程池被锁拖死
+
+_rt_cache: dict = {}          # key -> [ts, payload]
+_rt_busy: set = set()         # 正在后台刷新的 key
+_rt_key_locks: dict = {}      # key -> threading.Lock（单飞）
+_rt_guard = threading.Lock()  # 保护上面三个容器
+
+
+def _rt_key(*parts) -> str:
+    return "|".join(str(p).strip().upper() for p in parts if p)
+
+
+def _rt_payload_ok(p) -> bool:
+    """只缓存成功结果；404 的 JSONResponse 与非 dict 一律不缓存（下轮重试）。"""
+    return isinstance(p, dict) and p.get("status") == "ok"
+
+
+def _rt_get(key: str):
+    with _rt_guard:
+        ent = _rt_cache.get(key)
+        if not ent:
+            return None
+        return ent[0], ent[1]
+
+
+def _rt_put(key: str, payload) -> None:
+    with _rt_guard:
+        _rt_cache[key] = [time.time(), payload]
+        # 轻量容量控制：key 数超 400 时清掉长期不用的，防内存无限涨
+        if len(_rt_cache) > 400:
+            now = time.time()
+            for k in [k for k, v in _rt_cache.items() if now - v[0] > _RT_MAX_STALE_S * 12]:
+                _rt_cache.pop(k, None)
+
+
+def _rt_key_lock(key: str) -> threading.Lock:
+    with _rt_guard:
+        lk = _rt_key_locks.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _rt_key_locks[key] = lk
+        return lk
+
+
+def _rt_refresh_async(key: str, compute) -> None:
+    """stale 返回时触发一次后台刷新；同 key 已有在刷则跳过（不叠加线程）。"""
+    with _rt_guard:
+        if key in _rt_busy:
+            return
+        _rt_busy.add(key)
+
+    def _job():
+        try:
+            payload = compute()
+            if _rt_payload_ok(payload):
+                _rt_put(key, payload)
+        except Exception as e:  # noqa: BLE001 后台刷新失败只记日志，绝不影响已返回的旧值
+            logger.warning(f"[rt-cache] 后台刷新 {key} 失败: {e}")
+        finally:
+            with _rt_guard:
+                _rt_busy.discard(key)
+
+    threading.Thread(target=_job, daemon=True, name=f"rtrefresh-{key}").start()
+
+
+def _rt_compute_once(key: str, compute):
+    """单飞：同 key 并发只算一次，其余等同一结果；等不到锁就自己算（fail-safe）。"""
+    lk = _rt_key_lock(key)
+    if not lk.acquire(timeout=_RT_WAIT_S):
+        return compute()
+    try:
+        ent = _rt_get(key)
+        if ent and time.time() - ent[0] < _RT_FRESH_S:
+            return copy.deepcopy(ent[1])
+        payload = compute()
+        if _rt_payload_ok(payload):
+            _rt_put(key, payload)
+        return payload
+    finally:
+        lk.release()
+
+
+def _rt_cached(key: str, compute):
+    if not _RT_CACHE_ON:
+        return compute()
+    ent = _rt_get(key)
+    if ent:
+        age = time.time() - ent[0]
+        if age < _RT_FRESH_S:
+            return copy.deepcopy(ent[1])
+        if age < _RT_MAX_STALE_S:
+            _rt_refresh_async(key, compute)
+            return copy.deepcopy(ent[1])
+    return _rt_compute_once(key, compute)
+
+
+def _compute_realtime(code: str):
     quote = get_container().market_data_service.get_realtime_quote(code)
     if quote:
         return {"status": "ok", "data": quote}
     return JSONResponse(status_code=404, content={"status": "error", "message": "Quote not found"})
+
+
+@router.get("/api/market/realtime/{code}")
+def get_realtime_quote(code: str):
+    # [2026-12-11 东哥定·D] 见文件头缓存说明：同 code 2s 内复用、并发单飞，避免 8001 代理 502 断流
+    return _rt_cached(_rt_key("rt", code), lambda: _compute_realtime(code))
+
+
+def _compute_dual(syms):
+    return {"status": "ok", "data": {s: get_container().market_data_service.get_dual_quote(s) for s in syms}}
 
 
 @router.get("/api/market/realtime_dual")
@@ -27,8 +158,10 @@ def get_realtime_dual(code: str = None, codes: str = None):
         syms = [s.strip() for s in codes.split(',') if s.strip()]
     elif code:
         syms = [code.strip()]
-    result = {s: get_container().market_data_service.get_dual_quote(s) for s in syms}
-    return {"status": "ok", "data": result}
+    if not syms:
+        return {"status": "ok", "data": {}}
+    # key 用排序后的符号集：codes=GLD,XOP 与 codes=XOP,GLD 命中同一份缓存
+    return _rt_cached(_rt_key("dual", ",".join(sorted(syms))), lambda: _compute_dual(syms))
 
 
 @router.get("/api/market/historical/nav/{code}")

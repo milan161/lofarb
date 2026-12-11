@@ -45,7 +45,7 @@ async def clear_bp_override(request: Request):
 
 @router.get("/api/config/funds")
 async def get_all_fund_configs():
-    """获取 lof_config.yaml 中的所有基金配置"""
+    """获取全部基金配置（DB 组装；lof_config.yaml 已于 2026-12-11 删除）"""
     cfg = get_container().config_manager_service.load_config()
     return {"status": "ok", "data": cfg.get('funds', [])}
 
@@ -73,7 +73,7 @@ async def delete_fund_config(code: str):
 
 @router.get("/api/config/funds/export")
 async def export_fund_config():
-    """导出 lof_config.yaml 为文件下载（带时间戳文件名）"""
+    """[已停用] 原导出 YAML；YAML 已删除，本接口会返回错误提示"""
     from fastapi.responses import Response
     try:
         yaml_content = get_container().config_manager_service.export_config()

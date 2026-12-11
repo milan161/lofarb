@@ -7,7 +7,7 @@ import pathlib
 import sqlite3
 from typing import Dict, Any, List, Optional
 
-from arbcore.config.config_loader import load_config, get_config_path
+from arbcore.config.config_loader import load_config  # noqa: F401 （YAML 已删，load_config 现为 DB 组装）
 
 # [AI-2026-10-07] 欧元基金（德/法 QDII）：静态用中间价 eur_cny_mid，实时用在岸价 eur_cny_spot。
 # 与日元(jpy_cny_mid/jpy_cny_spot)口径完全对称。513800 东证属日本(TOPIX)走日元，不在列内。
@@ -15,28 +15,30 @@ EUR_FUND_CODES = {'513030', '159561', '513080'}
 
 
 def load_fund_config(code: str) -> Dict[str, Any]:
-    """从 lof_config.yaml 载入单只基金的完整配置 dict。私有配置优先（与 config_loader 一致）。
+    """载入单只基金配置 dict：**DB 主库优先，YAML 仅作最后兜底**。
 
-    [AI-2026-12-08 东哥拍板] DB 权威兜底：YAML 查不到时（镜像滞后/配置段已删），
-    改从 DB 主库三表组装等价配置。触发背景：161129 的 YAML 段 12-07 被删（DB 才是权威），
-    但 analyze_realtime / static_analysis 仍走本函数 → KeyError。
+    [AI-2026-12-11 东哥拍板] **纯 DB，YAML 兜底已随 lof_config.yaml 一并删除**（原先的
+    load_config() 兜底本身也已改成读 DB，留着只是重复查询同一张表）。
+    背景：py-spy 火焰图实测本函数曾占 8000 进程 **51.5% CPU** —— 原实现每次调用都
+    `load_config()` → `yaml.safe_load()` 解析整个 54KB/2633 行文件，而 analyze_realtime /
+    get_valuation_meta 按"每只基金每次估值"各调一次 ⇒ 52 只全量一轮白烧 10.7s（一轮共 21.6s）。
+    且与铁律"DB 唯一权威"冲突：YAML 命中就返回、DB 根本不被查询。
+    现为单只直查（实测 3.7ms），52 只全部可组装、零 KeyError。
     """
-    cfg = load_config()
-    for fd in cfg.get('funds', []):
-        if str(fd.get('code')) == str(code):
-            return dict(fd)
     db_cfg = _load_fund_config_from_db(code)
     if db_cfg is not None:
         return db_cfg
-    raise KeyError(f'基金 {code} 不在 lof_config.yaml 且 DB 主库无此基金')
+    raise KeyError(f'基金 {code} 不在 DB 主库 unified_fund_list（YAML 已于 2026-12-11 删除）')
 
 
 def _load_fund_config_from_db(code: str) -> Optional[Dict[str, Any]]:
-    """YAML 无该基金时，按 DB 主库直读三表组装等价配置（DB 唯一权威，YAML 仅镜像）。
+    """按 DB 主库直读三表组装基金配置（DB 唯一权威，YAML 仅镜像）。
 
-    [AI-2026-12-08] 直读 unified_fund_list + fund_basket_weights：
-    - valuation_method 由最新篮子数量推导（>1 → basket / 1 → etf / 0 → 空串交 category_fallback），
-      与 valuation_data_engine.resolve_method 同语义；DB 无该列，禁编造。
+    [AI-2026-12-08] 直读 unified_fund_list + fund_basket_weights。
+    [AI-2026-12-11] 补读 unified_fund_list.valuation_method 列：原实现只按篮子数量推导
+      （>1→basket / 1→etf / 0→空串），导致 30 只 index 类（纳指/标普500 ETF）被误降为空串
+      交 category_fallback（实测 YAML 为 'index'）。现以表内值为准，空值才回退推导，
+      与 valuation_data_engine.resolve_method 同语义。
     - position 用 pos_ratio×100（YAML position 单位为百分数）；DB 缺失字段一律不填，禁默认值。
     - 只读 mode=ro 打开主库，不经 DatabaseManager（无建库副作用，主库路径统一走 _resolve_db_path）。
     """
@@ -52,12 +54,13 @@ def _load_fund_config_from_db(code: str) -> Optional[Dict[str, Any]]:
     try:
         row = conn.execute(
             "SELECT fund_name, category, related_index, pos_ratio, data_source, "
-            "trade_etf, trade_future, holding_kind "
+            "trade_etf, trade_future, holding_kind, valuation_method, rate_type, sub_category "
             "FROM unified_fund_list WHERE fund_code=?", (str(code),)
         ).fetchone()
         if not row:
             return None
-        name, category, related_index, pos_ratio, data_source, trade_etf, trade_future, holding_kind = row
+        (name, category, related_index, pos_ratio, data_source,
+         trade_etf, trade_future, holding_kind, db_method, rate_type, sub_category) = row
 
         basket = conn.execute(
             "SELECT underlying_symbol, weight FROM fund_basket_weights "
@@ -65,7 +68,10 @@ def _load_fund_config_from_db(code: str) -> Optional[Dict[str, Any]]:
             "ORDER BY rowid", (str(code), str(code))
         ).fetchall()
         portfolio = [{'symbol': str(s), 'weight': float(w)} for s, w in basket if w is not None]
-        method = 'basket' if len(portfolio) > 1 else ('etf' if len(portfolio) == 1 else '')
+        # [AI-2026-12-11] 表内 valuation_method 优先（index 类靠它，不能靠篮子数推导）；空值才推导。
+        method = (db_method or '').strip()
+        if not method:
+            method = 'basket' if len(portfolio) > 1 else ('etf' if len(portfolio) == 1 else '')
 
         cfg: Dict[str, Any] = {
             'code': str(code),
@@ -79,6 +85,11 @@ def _load_fund_config_from_db(code: str) -> Optional[Dict[str, Any]]:
             'valuation_method': method,
             'valuation_portfolio': portfolio,
         }
+        # [AI-2026-12-11] YAML 删除后，rate_type / sub_category 正式落库并提供给调用方
+        if rate_type:
+            cfg['rate_type'] = rate_type
+        if sub_category:
+            cfg['sub_category'] = sub_category
         if pos_ratio is not None and float(pos_ratio) > 0:
             cfg['position'] = float(pos_ratio) * 100.0
         return cfg
