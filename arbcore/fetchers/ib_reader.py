@@ -1091,6 +1091,49 @@ class IBReader(EWrapper, EClient):
         except Exception as e:
             return False, f"撤单异常: {str(e)}"
 
+    def cancel_order(self, order_id):
+        """[2026-12-11 东哥定] 单笔精准撤单：只撤本程序自己发出的单，绝不碰手机 APP 手动单。
+
+        用途：`ib_first` 改成「GLD 挂目标价等成交」后，LOF 卖一价变动需撤旧单、按新目标价重挂。
+        安全闸：orderId 必须在本程序 `placed_order_ids` 里，否则拒绝（防误撤人工单）。
+        ⚠️ 本方法只发撤单指令，**不判断是否撤成**；调用方必须查 order_status 到
+           Cancelled/ApiCancelled 后才能重挂，否则会双份空单。
+        """
+        if not self.isConnected():
+            return False, "IB 未连接"
+        try:
+            oid = int(order_id)
+        except (TypeError, ValueError):
+            return False, f"非法 orderId: {order_id}"
+        if oid not in self.placed_order_ids:
+            return False, f"orderId {oid} 不在本程序下单记录内，拒绝撤单（防误撤手动单）"
+        try:
+            import inspect
+            sig = inspect.signature(self.cancelOrder)
+            if 'orderCancel' in sig.parameters:
+                try:
+                    from ibapi.order_cancel import OrderCancel
+                    self.cancelOrder(oid, OrderCancel())
+                except ImportError:
+                    self.cancelOrder(oid, None)
+            elif 'manualOrderCancelTime' in sig.parameters:
+                self.cancelOrder(oid, "")
+            else:
+                self.cancelOrder(oid)
+            self.placed_order_ids.discard(oid)
+            logger.info(f"[IBReader] 单笔撤单指令已发送 orderId={oid}")
+            return True, f"撤单指令已发送 orderId={oid}"
+        except Exception as e:
+            return False, f"撤单异常: {str(e)}"
+
+    def get_order_state(self, order_id):
+        """[2026-12-11] 查本程序某笔单的最新状态（orderStatus 回调缓存）。
+        返回 dict 或 None；None = 尚未收到任何回执（不是"未成交"，调用方必须 fail-closed）。"""
+        try:
+            return self.order_status.get(int(order_id))
+        except (TypeError, ValueError):
+            return None
+
     # ── [AI-2026-08-15] 成交回执回调：精确每笔部分成交，取代持仓 delta 推断 ──
     def execDetails(self, reqId, contract, execution):
         """每笔成交回执(symbol/side/shares/price/orderId)。
