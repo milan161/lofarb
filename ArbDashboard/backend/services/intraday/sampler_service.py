@@ -135,7 +135,23 @@ class IntradaySamplerService:
         # （usd_cny_mid 列读取 + INSERT OR REPLACE 并发受控实验均正常），
         # 但读数确实异常 ⇒ 护栏以"值合理性 + 跨轮次偏差"兜底，不依赖根因结论。
         # 此缓存作为跨轮次交叉校验基准。
-        self._last_good_fx = None
+        self._last_good_fx = None  # [兼容保留] 旧单一中间价缓存，新逻辑用下面两路
+        # [2026-12-12 东哥拍板] 汇率分路：LOF 用每天固定的中间价、ETF(rate_type=spot) 用
+        # 实时变动的在岸价。两路各自独立护栏与缓存，绝不共用（spot 与 mid 天然差约 0.6%，
+        # 共用会把正常差异误判成污染）。
+        self._last_good_fx_mid = None
+        self._last_good_fx_spot = None
+
+    @staticmethod
+    def pick_fx(rate_type, fx_mid, fx_spot):
+        """[2026-12-12] 汇率分路唯一判定处：rate_type=spot(ETF)→在岸价，其余(LOF)→中间价。
+
+        抽成静态方法便于单测；主流程与测试共用同一判定，杜绝两处逻辑漂移。
+        fail-closed：任一值为 None/<=0 时返回 None（调用方 skip 该基金本分钟）。
+        """
+        is_spot = str(rate_type or '').strip().lower() == 'spot'
+        fx = fx_spot if is_spot else fx_mid
+        return fx if (fx is not None and fx > 0) else None
 
     @staticmethod
     def _fetch_cl_quote(contract: str):
@@ -648,54 +664,58 @@ class IntradaySamplerService:
             if not funds_to_sample:
                 return
             
-            # [AI-2026-08-18] 改用美元中间价汇率（从 DB 读，不新增网络请求）
-            # 东哥要求：LOF 基金只使用美元中间价，不需要新浪在岸价
-            # [AI-2026-11-27 汇率护栏] 防 09:32 事故重演：采样曾读到 7.338（EUR 量级，
-            # 真值 6.7096），ETF 篮子估值 rt_val 齐涨 ~9%，分时图 -8% 假尖峰。
-            # 根因未能从代码层复现（usd_cny_mid 读取路径 + INSERT OR REPLACE 并发实验均正常），
-            # 护栏不依赖根因，用"值合理性 + 跨轮次偏差"兜底：
-            # ①绝对区间 6.5~7.2（2025 年以来实测 6.7075~7.023，留余量；7.338 越界直接拒）
-            # ②与上一轮有效值偏差 >2% 判污染（正常日间波动 <0.5%）
-            # ③异常时 fail-closed 用上一有效值，绝不把污染值喂给估值。
-            current_fx = None
-            try:
-                conn = self.db._get_conn()
-                # [配套改进 2026-09-26] 跳过法定假日 NULL 行（如中秋 9/25 央行不发布中间价），
-                # 回退到最近有效汇率，避免假日采样因 FX 缺失而 0 行 / 误触发守卫。
-                row = conn.execute(
-                    "SELECT usd_cny_mid FROM exchange_rate "
-                    "WHERE usd_cny_mid IS NOT NULL ORDER BY date DESC LIMIT 1"
-                ).fetchone()
-                conn.close()
-                if row and row[0]:
-                    fx_read = float(row[0])
-                    last_good = self._last_good_fx
-                    rejected = None
-                    # ①绝对区间护栏：2025 年以来 USD/CNY 中间价实测 6.7075~7.023，
-                    #   收紧到 6.5~7.2（留余量）。7.338 这类异常值第一层直接拒。
-                    if not (6.5 <= fx_read <= 7.2):
-                        rejected = f"越界(6.5~7.2)"
-                    # ②相对偏差护栏：与上一有效值偏差 >2% 判污染（正常日间波动 <0.5%）。
-                    elif last_good is not None and abs(fx_read / last_good - 1) > 0.02:
-                        rejected = f"相对上轮偏差 {abs(fx_read / last_good - 1) * 100:.2f}% >2%"
-                    if rejected:
-                        logger.warning(
-                            f"⚠️ [采样守卫] 汇率读数 {fx_read} 被拒({rejected})，"
-                            f"沿用上一有效值 {last_good}（防污染/半写入）"
-                        )
-                        # 无上一有效值则 fail-closed：本轮置 None → 下方 FX 缺失守卫拦截，0 行写入。
-                        current_fx = last_good
-                    else:
-                        current_fx = fx_read
-                        self._last_good_fx = fx_read
-                        logger.info(f"📊 采样服务使用美元中间价汇率: {current_fx}")
-            except Exception as e:
-                logger.warning(f"⚠️ 获取美元中间价汇率失败: {e}")
-                current_fx = self._last_good_fx
+            # ── [2026-12-12 东哥拍板] 汇率分路：LOF 用每天固定的中间价，ETF 用实时在岸价 ──
+            # 历史：本段原先只读 usd_cny_mid 一路、喂给所有基金。但 rate_type=spot 的 ETF
+            #   （513350/159518 等 28 只）主看板估值是**在岸价 usd_cny_spot**（见
+            #   dashboard_aggregator 的 _FUNDS_WITH_SPOT_RATE 分支），采样表却用中间价 ⇒
+            #   同一时刻采样 op/cp 与主看板 rt_val 口径不一致（11-18 op 0.972% vs woody 1.64%）。
+            # 现在拆成两路：fx_mid(usd_cny_mid, LOF) / fx_spot(usd_cny_spot, ETF)，
+            #   通用分支按 fund.rate_type 选；两路**各自独立护栏**，绝不共用缓存
+            #   （spot 与 mid 天然差约 0.6%，共用会把正常差误判成 >2% 之外的污染）。
+            # 护栏规则沿用 2026-11-27 防 09:32 事故方案：
+            #   ①绝对区间 6.5~7.2（2025 年以来实测 6.65~7.02，留余量；7.338 越界直接拒）
+            #   ②与上一轮有效值偏差 >2% 判污染（正常日间波动 <0.5%）
+            #   ③异常 fail-closed 用上一有效值，无上一有效值则 None → 对应路基金不写库。
+            def _read_fx_guarded(col, last_good, label):
+                """返回 (fx, new_last_good)。读取失败/越界/污染 → fail-closed 用 last_good。"""
+                try:
+                    conn = self.db._get_conn()
+                    # 跳过法定假日 NULL 行，回退最近有效值（如中秋 9/25 央行不发布中间价）
+                    row = conn.execute(
+                        f"SELECT {col} FROM exchange_rate "
+                        f"WHERE {col} IS NOT NULL ORDER BY date DESC LIMIT 1"
+                    ).fetchone()
+                    conn.close()
+                    fx_read = float(row[0]) if (row and row[0]) else None
+                except Exception as e:
+                    logger.warning(f"⚠️ [采样守卫] 读取{label}失败: {e}")
+                    return last_good, last_good
+                if fx_read is None:
+                    return last_good, last_good
+                rejected = None
+                if not (6.5 <= fx_read <= 7.2):
+                    rejected = f"越界(6.5~7.2)"
+                elif last_good is not None and abs(fx_read / last_good - 1) > 0.02:
+                    rejected = f"相对上轮偏差 {abs(fx_read / last_good - 1) * 100:.2f}% >2%"
+                if rejected:
+                    logger.warning(
+                        f"⚠️ [采样守卫] {label}读数 {fx_read} 被拒({rejected})，"
+                        f"沿用上一有效值 {last_good}（防污染/半写入）"
+                    )
+                    return last_good, last_good
+                logger.info(f"📊 采样服务使用{label}: {fx_read}")
+                return fx_read, fx_read
 
-            # [A-守卫] FX 缺失守卫：usd_cny_mid 为 NULL/表空 → 估值必失败、本轮大概率 0 行
-            if current_fx is None:
-                logger.warning("⚠️ [采样守卫] exchange_rate.usd_cny_mid 缺失或为空，实时估值将失败，本轮可能 0 行写入")
+            fx_mid, self._last_good_fx_mid = _read_fx_guarded(
+                'usd_cny_mid', self._last_good_fx_mid, '美元中间价(LOF用)')
+            fx_spot, self._last_good_fx_spot = _read_fx_guarded(
+                'usd_cny_spot', self._last_good_fx_spot, '美元在岸价(ETF用)')
+
+            # [A-守卫] FX 缺失守卫：某路为 None → 该路基金估值必失败、本轮对应 0 行
+            if fx_mid is None:
+                logger.warning("⚠️ [采样守卫] exchange_rate.usd_cny_mid 缺失或为空，LOF 实时估值将失败")
+            if fx_spot is None:
+                logger.warning("⚠️ [采样守卫] exchange_rate.usd_cny_spot 缺失或为空，ETF 实时估值将失败")
 
             # [修复] 构建完整符号的实时价格字典（如 ^INDA-EU → 35.5）
             current_etfs = {}
@@ -848,6 +868,12 @@ class IntradaySamplerService:
                             continue
                         rt_val, premium, open_premium, close_premium, etf_bid, etf_ask, off_val = jp
                     else:
+                        # [2026-12-12 东哥拍板] 汇率分路：spot(ETF)用在岸价，其余(LOF)用中间价。
+                        # 与 8000 主看板 _FUNDS_WITH_SPOT_RATE 分支逐字同口径（判定统一走 pick_fx）。
+                        current_fx = self.pick_fx(fund.get('rate_type'), fx_mid, fx_spot)
+                        if current_fx is None:
+                            logger.warning(f"[采样守卫] {code} 所需汇率缺失或为污染态，本分钟跳过")
+                            continue
                         # [AI-2026-09-22 第2步断源] 主标的改取 DB 篮子权重最大者（与计算口径一致）
                         portfolio = self._load_db_basket(code)
                         # [2026-12-09 东哥定·残档 fail-closed] 篮子里有"富途无报价"的标的
@@ -905,7 +931,9 @@ class IntradaySamplerService:
                     # 与 HRV 原列（图2持仓穿透）分列；其余基金 rt_val 本就是 woody，新列留 None。
                     woody_val = woody_open = woody_close = None
                     if code in OIL_CODES or code in INDIA_CODES:
-                        woody_val, woody_open, woody_close = self._calc_woody(fund, current_fx, current_etfs, lof_bid, lof_ask)
+                        # [2026-12-12] 原油/印度均为 LOF，woody 口径固定用中间价（不再依赖
+                        # 通用分支的 current_fx，避免分支未赋值时取到上一轮残留值）。
+                        woody_val, woody_open, woody_close = self._calc_woody(fund, fx_mid, current_etfs, lof_bid, lof_ask)
 
                     if self._woody_cols_ready:
                         cursor.execute("""
