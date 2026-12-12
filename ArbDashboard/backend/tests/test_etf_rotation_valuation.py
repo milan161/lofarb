@@ -4,9 +4,9 @@
 - rt_val：一律读主看板同源值，不自算老公式
   （老公式 rt_val=nav*(1-pos)+us_price*fx/hedge，hedge 又从美股昨收反推，
   A股时段分子分母同源抵消 → rt_val≈nav 假估值）。
-- rt_premium：[2026-12-11 临时] 改「现价/估值−1」现算，与主看板屏幕（Dashboard.vue:481
-  用 realtime_price 现算）逐字一致，不复用后端卖一口径的 rt_premium 字段。
-  两页口径统一待东哥后续详细讨论后再改回来。
+- rt_premium：[2026-12-12 东哥拍板] 直接读主看板快照 rt_premium（砸单开·在岸价），
+  本服务不再现算「现价/估值−1」。撤销 12-11 临时方案，与主看板后端字段同源同值、
+  与回测 op/woody 三处口径统一；快照无该字段 → None fail-closed。
 - [2026-12-12] 盘口价/T-1净值/实时估值只读主看板后台快照（不在接口内重算 52 只）；
   hedge/position 一次批量读 DB 真值，不再现场推演；缺价原因透传给前端显示「休」。
 """
@@ -98,8 +98,8 @@ class TestETFRotationValuation(unittest.TestCase):
             fund_service=self.fund_service,
             dashboard_snapshot_service=self.snapshot_service)
 
-    def test_01_估值取主看板同源值_溢价现价口径(self):
-        """rt_val=主看板值；rt_premium=现价/估值−1（与主看板屏幕一致，非后端卖一口径字段）"""
+    def test_01_估值与溢价均直读主看板快照(self):
+        """rt_val 与 rt_premium 都取主看板同源值，本服务不再现算现价口径"""
         svc = self._service([
             {'fund_code': '513350', 'rt_val': 1.1294, 'rt_premium': 4.657,
              'realtime_price': 1.181, 'price': 1.181},
@@ -112,17 +112,16 @@ class TestETFRotationValuation(unittest.TestCase):
         f = out['funds']
         self.assertAlmostEqual(f['513350']['rt_val'], 1.1294, places=4,
                                msg=f"rt_val 应取主看板 1.1294，实得 {f['513350']['rt_val']}")
-        # 现价口径：1.181/1.1294−1=4.569%（不是主看板后端卖一字段 4.657%）
-        self.assertAlmostEqual(f['513350']['rt_premium'], round((1.181/1.1294-1)*100, 3), places=3)
-        self.assertNotAlmostEqual(f['513350']['rt_premium'], 4.657, places=2,
-                                  msg="不得透传后端卖一口径 rt_premium")
-        self.assertAlmostEqual(f['162411']['rt_premium'], round((0.862/0.8412-1)*100, 3), places=3)
+        # [12-12] 直读快照 rt_premium（砸单开·在岸价），不再用 1.181/1.1294−1=4.569 现价口径
+        self.assertAlmostEqual(f['513350']['rt_premium'], 4.657, places=3)
+        self.assertAlmostEqual(f['162411']['rt_premium'], 2.592, places=3)
+        self.assertAlmostEqual(f['159518']['rt_premium'], 4.002, places=3)
         self.assertEqual(f['513350']['val_src'], 'dashboard')
         self.assertAlmostEqual(f['159518']['rt_val'], 1.0769, places=4)
 
     def test_02_主看板缺失时fail_closed(self):
-        """估值或现价缺失 → rt_premium=None，绝不回退老公式/盘口值"""
-        # 有估值无现价 → None（现价口径算不出）；不注入 market_data_service 避免兜底价
+        """快照无 rt_premium/rt_val → 各自留 None；有值则直读，绝不回退现价公式臆造"""
+        # [12-12] 快照有 rt_premium 但现价缺失 → 仍直读 rt_premium（不再依赖现价）
         _rows = [{'fund_code': '513350', 'rt_val': 1.1504, 'rt_premium': 2.66,
                   'realtime_price': None, 'price': None}]
         svc = ETFRotationService(
@@ -130,14 +129,14 @@ class TestETFRotationValuation(unittest.TestCase):
             fund_service=FakeFundService(_rows),
             dashboard_snapshot_service=FakeSnapshotService(_rows))
         out = svc.get_rotation_prices()['funds']
-        self.assertIsNone(out['513350']['rt_premium'],
-                          "现价缺失时 rt_premium 必须留 None，不得臆造")
-        # 主看板字段 rt_premium 有值也不能直接透传（本页不认卖一口径）
-        svc2 = self._service([{'fund_code': '513350', 'rt_val': None, 'rt_premium': 2.66,
+        self.assertAlmostEqual(out['513350']['rt_premium'], 2.66, places=3,
+                               msg="快照有值即直读，不依赖现价")
+        # 快照 rt_premium 缺失（None）→ 留 None，不回退现价公式 1.181/估值
+        svc2 = self._service([{'fund_code': '513350', 'rt_val': None, 'rt_premium': None,
                                'realtime_price': 1.181, 'price': 1.181}])
         out2 = svc2.get_rotation_prices()['funds']
         self.assertIsNone(out2['513350']['rt_premium'],
-                          "估值缺失时不得透传后端卖一字段")
+                          "快照溢价缺失时不得用现价公式臆造")
         # 159518 主看板完全没返回 → rt_val/rt_premium 都留空，不臆造
         self.assertIsNone(out['159518']['rt_val'])
         self.assertIsNone(out['159518']['rt_premium'])

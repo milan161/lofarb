@@ -269,16 +269,15 @@ class ETFRotationService:
             #   fail-closed：主看板取不到 → None，绝不回退老公式/盘口值。
             rt_val = _dash.get('rt_val')
 
-            # [2026-12-11 东哥拍板·临时] 溢价率改「现价/估值−1」，与主看板屏幕显示逐字一致。
-            #   背景：主看板后端 rt_premium 字段口径=卖一/估值−1（砸单开仓口径），而主看板屏幕
-            #   实际是前端 Dashboard.vue:481 用 curPrice/realtime_price 现算的「现价/估值−1」，
-            #   两者差一个价差（162411 卖一0.863 vs 现价0.862 → 2.592% vs 2.473%）。
-            #   本页字符串显示必须与主看板屏幕一致，故在此显式现算；不复用后端卖一口径字段。
-            #   ⚠️ 临时方案，东哥明确"以后还要详细讨论"，届时要统一两页口径再回来改。
-            #   fail-closed：估值或现价任一缺失 → None（前端显 '-'），不臆造。
-            if rt_val and rt_val > 0 and price and price > 0:
-                rt_premium = round((price / rt_val - 1) * 100, 3)
-            else:
+            # [2026-12-12 东哥拍板] 实时溢价率 = 直接读主看板快照 rt_premium，本服务不再现算。
+            #   口径统一：主看板 rt_premium = lof_ask1/rt_val−1（砸单开·在岸价），与回测表 op、
+            #   woody 三处一致；此前"现价/估值−1"是 12-11 临时方案（与主看板屏幕前端现算对齐），
+            #   现撤销——本页与主看板同源同值，杜绝两套口径/两次计算。
+            #   fail-closed：快照无该字段（None）→ None（前端显 '-'），绝不回退现价公式臆造。
+            _dash_prem = _dash.get('rt_premium')
+            try:
+                rt_premium = float(_dash_prem) if _dash_prem is not None else None
+            except (TypeError, ValueError):
                 rt_premium = None
 
             result_funds[code] = {

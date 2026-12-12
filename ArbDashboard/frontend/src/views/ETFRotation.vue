@@ -388,7 +388,7 @@ const tableColumns: DataTableColumn[] = [
   { title: '实时溢价率', key: '_rt_premium', width: 110,
     render: (row: any) => {
       if (row._rt_premium === null || row._rt_premium === 0) return h('span', { class: 'mono' }, '-')
-      // [2026-12-11 临时] 3 位小数，与主看板屏幕（Dashboard.vue formatPremium）逐字一致
+      // [2026-12-12] 3 位小数；值直读主看板快照 rt_premium（砸单开·在岸价），与主看板同源
       const color = row._rt_premium > 0 ? '#dc2626' : '#16a34a'
       const sign = row._rt_premium > 0 ? '+' : ''
       return h('span', { class: 'mono', style: { color, fontWeight: 'bold' } }, `${sign}${row._rt_premium.toFixed(3)}%`)
