@@ -103,7 +103,8 @@ dashboard_snapshot_service = DashboardSnapshotService(
 )
 config_manager_service = ConfigManagerService(project_root)
 etf_rotation_service = ETFRotationService(
-    db, market_data_service=market_data_service, fund_service=fund_service)  # [2026-12-11] 估值/溢价读主看板同源
+    db, market_data_service=market_data_service, fund_service=fund_service,
+    dashboard_snapshot_service=dashboard_snapshot_service)  # [2026-12-12] 只读后台快照，不在接口内重算全量估值
 
 container = AppContainer(
     backend_dir=backend_dir,

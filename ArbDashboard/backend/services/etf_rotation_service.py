@@ -25,13 +25,17 @@ _fx_cache = {'rate': 0.0, 'time': 0.0}
 
 
 class ETFRotationService:
-    def __init__(self, db, market_data_service=None, fund_service=None):
+    def __init__(self, db, market_data_service=None, fund_service=None,
+                 dashboard_snapshot_service=None):
         self.db = db
         self.market_data_service = market_data_service
-        # [2026-12-11 东哥拍板] 实时估值/溢价统一读主看板，杜绝两套真相源。
-        #   本服务只保留 hedge/nav/position（数量匹配用）；rt_val/rt_premium 一律取
-        #   fund_service.get_unified_dashboard_data() 里主看板已算好的值（口径=卖一/rt_val−1）。
+        # [2026-12-11 东哥拍板] 盘口价/T-1净值/实时估值/溢价统一读主看板，杜绝两套真相源。
+        # [2026-12-12 东哥拍板] 必须读**后台快照**，不准在本接口现算：
+        #   原实现每 3s 调 fund_service.get_unified_dashboard_data(watchlist=...)，
+        #   5s 缓存一过期就把 52 只基金全量重算（现场日志 total=20~46s，curl 60s 超时），
+        #   而主看板自己已有 3s 后台快照（/api/dashboard 0.01s 返回）⇒ 纯属重复烧 CPU + 用户干等。
         self.fund_service = fund_service
+        self.dashboard_snapshot_service = dashboard_snapshot_service
 
     # ─── 基础: 读取 ETF 轮动配置 ──────────────────────────
 
@@ -86,6 +90,8 @@ class ETFRotationService:
     def get_realtime_fx_spot(self) -> float:
         """从新浪获取 USD/CNY 实时在岸价（ETF 基金用，实盘市场汇率）"""
         now = time.time()
+        # [2026-12-12] 15s 本地 TTL（_fx_cache 原先声明了却从未使用）：页面 3s 轮询时避免
+        #   每次都走新浪 3s 节流 + 3s 超时，盘后无行情时这是纯等待。
         if now - _fx_cache['time'] < 15 and _fx_cache['rate'] > 0:
             return _fx_cache['rate']
 
@@ -148,164 +154,61 @@ class ETFRotationService:
         # 备用源：回落为在岸价
         return self.get_realtime_fx_spot()
 
-    # ─── 实时行情: 美股锚点价格 ────────────────────────
+    # [2026-12-12] 原 _get_us_price 现场取 4 个美股锚点价已删除：
+    #   返回字段 us_prices 前端从未使用，4 次行情调用只会拖慢本页，且不再参与估值。
 
-    def _get_us_price(self, symbol: str) -> float:
-        """通过 IB/富途/新浪获取美股实时价格"""
-        if self.market_data_service:
-            try:
-                q = self.market_data_service.get_realtime_quote(symbol)
-                if q and q.get('price', 0) > 0:
-                    return q['price']
-            except Exception as e:
-                logger.debug(f"[US] {symbol} IB获取失败: {e}")
+    # ─── 基准数据: 一次批量读 DB（盘口价/T-1净值/对冲值不现场计算） ──
 
-        # 降级：新浪美股接口
-        try:
-            _throttle_sina()
-            resp = requests.get(
-                f"http://hq.sinajs.cn/list=gb_{symbol.lower()}",
-                headers={"Referer": "https://finance.sina.com.cn/"},
-                timeout=2.0,
-                proxies={"http": None, "https": None}
-            )
-            resp.encoding = 'gbk'
-            if resp.text and '="' in resp.text:
-                parts = resp.text.split('"')[1].split(',')
-                if len(parts) >= 2:
-                    return float(parts[1])
-        except Exception as e:
-            logger.debug(f"[US] {symbol} 新浪获取失败: {e}")
+    def _load_base_data_from_db(self, codes: set) -> Dict[str, Dict[str, Any]]:
+        """一次性从 fund_daily_factors 读 nav/position/hedge，不逐只开连接、不反推 hedge。
 
-        return 0.0
-
-    # ─── 估值: 获取基准数据 ──────────────────────────
-
-    def _get_fund_base_data(self, code: str, fund_type: str, group_id: int) -> Dict[str, Any]:
+        [2026-12-12 东哥定] 对冲值是 DB 真值、不是行情推演值：当日行常见 hedge 待算为空，
+        取该基金最近一条 hedge>0 的真值行；完全没有真值就留 None（前端 '-'），禁现场推演。
         """
-        获取基金估值所需的基准数据
-        - LOF: 从 fund_daily_factors 获取 nav/position/hedge
-        - ETF: nav 从 unified_fund_history；position/hedge 优先从 fund_daily_factors 真值读
-               [2026-12-11 东哥拍板] 513350/159518 DB position=1.0（旧硬编码 0.95 作废）
-        """
-        result = {'nav': 0.0, 'position': None, 'hedge': None}  # [AI-2026-08-07] position 初始 None，禁止 0.95 默认
-
-        if fund_type == 'LOF':
-            # LOF: 优先从 fund_daily_factors 取最新数据
-            try:
-                conn = self.db._get_conn()
-                # [2026-12-11] 优先取 hedge 真值行：当日行常 hedge 待算为空，取最新行会误走推演、
-                #   建议数量偏小（162411 推演 1333 vs DB 真值 1358）。无 hedge 行才退回最新行。
-                df = pd.read_sql(
-                    "SELECT nav, position, hedge FROM fund_daily_factors "
-                    "WHERE fund_code=? AND hedge IS NOT NULL AND hedge > 0 "
-                    "ORDER BY date DESC LIMIT 1",
-                    conn, params=(code,)
-                )
-                if df.empty:
-                    df = pd.read_sql(
-                        "SELECT nav, position, hedge FROM fund_daily_factors "
-                        "WHERE fund_code=? ORDER BY date DESC LIMIT 1",
-                        conn, params=(code,)
-                    )
-                if not df.empty:
-                    row = df.iloc[0]
-                    result['nav'] = float(row['nav']) if pd.notna(row['nav']) and row['nav'] > 0 else 0.0
-                    result['position'] = float(row['position']) if pd.notna(row['position']) else None  # [AI-2026-08-07] 缺失即 None
-                    result['hedge'] = float(row['hedge']) if pd.notna(row['hedge']) else None
-
-                # 备用源: 从 unified_fund_history 取 nav
-                if result['nav'] <= 0:
-                    df2 = pd.read_sql(
-                        "SELECT COALESCE(nav, 0) as nav FROM unified_fund_history "
-                        "WHERE fund_code=? AND nav > 0 ORDER BY date DESC LIMIT 1",
-                        conn, params=(code,)
-                    )
-                    if not df2.empty:
-                        result['nav'] = float(df2.iloc[0]['nav'])
-                conn.close()
-            except Exception as e:
-                logger.warning(f"[BASE] LOF {code} 获取基准数据失败: {e}")
-
-        else:
-            # ETF: 从 unified_fund_history 获取 nav
-            try:
-                conn = self.db._get_conn()
-                df = pd.read_sql(
-                    "SELECT COALESCE(nav, 0) as nav FROM unified_fund_history "
-                    "WHERE fund_code=? AND nav > 0 ORDER BY date DESC LIMIT 1",
-                    conn, params=(code,)
-                )
-                if not df.empty:
-                    result['nav'] = float(df.iloc[0]['nav'])
-
-                # 也尝试从 fund_daily_factors 拿（虽然数据可能旧一些）
-                if result['nav'] <= 0:
-                    df2 = pd.read_sql(
-                        "SELECT nav, position, hedge FROM fund_daily_factors "
-                        "WHERE fund_code=? ORDER BY date DESC LIMIT 1",
-                        conn, params=(code,)
-                    )
-                    if not df2.empty:
-                        result['nav'] = float(df2.iloc[0]['nav']) if pd.notna(df2.iloc[0]['nav']) else 0.0
-                conn.close()
-            except Exception as e:
-                logger.warning(f"[BASE] ETF {code} 获取基准数据失败: {e}")
-
-            # [2026-12-11 东哥拍板] ETF position/hedge 读 DB 真值（513350/159518=1.0），
-            #   不再是硬编码 0.95；缺失才留 None 走 _compute_hedge 兜底（SUPREME 不臆造）。
-            try:
-                conn = self.db._get_conn()
-                # [2026-12-11] 必须取「有 hedge 真值」的最近一行：当日行常见 position 已填、hedge 待算为空，
-                #   若只按 position IS NOT NULL 命中会拿到 hedge=None → 误走 _compute_hedge 推演（933 vs 真值 955）。
-                df3 = pd.read_sql(
-                    "SELECT position, hedge FROM fund_daily_factors "
-                    "WHERE fund_code=? AND position IS NOT NULL AND hedge IS NOT NULL AND hedge > 0 "
-                    "ORDER BY date DESC LIMIT 1",
-                    conn, params=(code,)
-                )
-                conn.close()
-                if not df3.empty:
-                    row = df3.iloc[0]
-                    result['position'] = float(row['position']) if pd.notna(row['position']) else None
-                    result['hedge'] = float(row['hedge']) if pd.notna(row['hedge']) and float(row['hedge']) > 0 else None
-            except Exception as e:
-                logger.debug(f"[BASE] ETF {code} 读 position/hedge 失败: {e}")
-
-        return result
-
-    def _compute_hedge(self, code: str, us_symbol: str, nav: float, position: float, fx: float) -> Optional[float]:
-        """
-        当数据库中 hedge 缺失时，通过 T-1 数据动态推演 hedge
-        hedge = (US_prev_close * FX_mid) / (NAV * position)
-        fx 参数由调用方根据基金类型传入（LOF→中间价，ETF→在岸价）
-        """
-        if nav <= 0 or position is None or position <= 0:
-            return None
+        out: Dict[str, Dict[str, Any]] = {}
+        if not codes:
+            return out
+        placeholders = ",".join("?" for _ in codes)
         try:
             conn = self.db._get_conn()
-            # 获取最近的 usa_etf_daily_prices
-            df_us = pd.read_sql(
-                "SELECT price, netvalue, date FROM usa_etf_daily_prices "
-                "WHERE symbol=? AND (price>0 OR netvalue>0) ORDER BY date DESC LIMIT 1",
-                conn, params=(us_symbol,)
-            )
-            if df_us.empty:
-                # 也试试带 ^ 前缀的符号
-                df_us = pd.read_sql(
-                    "SELECT price, netvalue, date FROM usa_etf_daily_prices "
-                    "WHERE symbol=? AND (price>0 OR netvalue>0) ORDER BY date DESC LIMIT 1",
-                    conn, params=(f"^{us_symbol}",)
-                )
-            conn.close()
-
-            if not df_us.empty:
-                us_prev = float(df_us.iloc[0].get('netvalue') or df_us.iloc[0].get('price') or 0)
-                if us_prev > 0 and fx > 0:
-                    return (us_prev * fx) / (nav * position)
+            try:
+                rows = conn.execute(
+                    f"SELECT fund_code, nav, position, hedge FROM fund_daily_factors "
+                    f"WHERE fund_code IN ({placeholders}) ORDER BY fund_code, date DESC",
+                    tuple(codes)).fetchall()
+            finally:
+                conn.close()
+            for r in rows:
+                code = str(r[0])
+                item = out.setdefault(code, {'nav': None, 'position': None, 'hedge': None})
+                if item['nav'] is None and r[1] is not None and float(r[1]) > 0:
+                    item['nav'] = float(r[1])
+                if item['position'] is None and r[2] is not None:
+                    item['position'] = float(r[2])
+                if item['hedge'] is None and r[3] is not None and float(r[3]) > 0:
+                    item['hedge'] = float(r[3])
         except Exception as e:
-            logger.debug(f"[HEDGE] 计算 {code} 对冲值失败: {e}")
-        return None
+            logger.warning("[BASE] 批量读 fund_daily_factors 失败: %s", e)
+        return out
+
+    def _get_dashboard_rows(self, codes: set) -> Dict[str, Dict[str, Any]]:
+        """[2026-12-12] 只读主看板后台快照；本接口绝不触发全量估值重算。"""
+        if self.dashboard_snapshot_service is not None:
+            try:
+                snap = self.dashboard_snapshot_service.get_snapshot() or {}
+                rows = snap.get('data') or []
+                return {r.get('fund_code'): r for r in rows if r.get('fund_code') in codes}
+            except Exception as e:
+                logger.warning("[ROT] 主看板快照读取失败（估值字段留空）: %s", e)
+                return {}
+        # 兼容未注入快照服务的测试/调用方：仅在没有快照服务时才走同步计算
+        if self.fund_service:
+            try:
+                rows = self.fund_service.get_unified_dashboard_data(watchlist=list(codes)) or []
+                return {r.get('fund_code'): r for r in rows if r.get('fund_code') in codes}
+            except Exception as e:
+                logger.warning("[ROT] 主看板估值读取失败（估值字段留空）: %s", e)
+        return {}
 
     # ─── 核心: 批量获取实时价格和估值 ──────────────────
 
@@ -333,38 +236,17 @@ class ETFRotationService:
                 all_codes.add(f['code'])
                 code_to_group[f['code']] = (g['group_id'], f['type'])
 
-        # [2026-12-11 东哥拍板] 批量取主看板已算好的实时估值/溢价，建立 code→row 索引。
-        #   老实现本服务自算 rt_val=nav*(1-pos)+us_price*fx/hedge、hedge 又从美股昨收反推，
-        #   A股时段美股未开 → 分子分母同源抵消 → rt_val≈nav（假估值，513350 实测 1.1935 vs 主看板 1.1504）。
-        #   现在估值两字段一律以主看板为准（同源 5s 缓存，开销可忽略）；取不到留 None（fail-closed，禁回退老公式）。
-        dash_rows = {}
-        if self.fund_service:
-            try:
-                rows = self.fund_service.get_unified_dashboard_data(watchlist=list(all_codes))
-                for r in (rows or []):
-                    _c = r.get('fund_code')
-                    if _c:
-                        dash_rows[_c] = r
-            except Exception as e:
-                logger.warning(f"[ROT] 主看板估值读取失败（估值字段留空，不回退老公式）: {e}")
+        # [2026-12-11 东哥拍板] 实时估值/溢价/盘口价/T-1净值统一读主看板，杜绝两套真相源。
+        # [2026-12-12 东哥拍板] 只读后台快照：原实现这里调 get_unified_dashboard_data(watchlist=...)，
+        #   5s 缓存一过期就同步重算全量 52 只（现场 total=20~46s、curl 60s 超时），页面 3s 轮询
+        #   等于不断重复烧 CPU；主看板 /api/dashboard 早已有 3s 后台快照可直接读。
+        dash_rows = self._get_dashboard_rows(all_codes)
 
-        # 获取各分组的美股价格（仅 us_prices 展示用，不再参与估值）
+        # [2026-12-12] us_prices / A股实时价不再现场取：
+        #   us_prices 前端根本没用（只展示汇率），4 次美股行情调用纯属等待；
+        #   盘口价直接取主看板 realtime_price/price（盘后已收敛到当日采样），不再逐只打行情源。
         us_prices = {}
-        for gid, sym in GROUP_US_MAP.items():
-            price = self._get_us_price(sym)
-            if price > 0:
-                us_prices[sym] = price
-
-        # A股实时价格（LOF + ETF）
-        cn_prices = {}
-        if self.market_data_service:
-            for code in all_codes:
-                try:
-                    q = self.market_data_service.get_realtime_quote(code)
-                    if q and q.get('price', 0) > 0:
-                        cn_prices[code] = q['price']
-                except Exception as e:
-                    logger.debug(f"[CN] {code} 获取A股行情失败: {e}")
+        base_by_code = self._load_base_data_from_db(all_codes)
 
         # 逐基金组装：hedge/nav/position 本服务算（数量匹配用），估值两字段取主看板。
         result_funds = {}
@@ -372,28 +254,20 @@ class ETFRotationService:
             gid, ftype = code_to_group[code]
             us_sym = GROUP_US_MAP.get(gid, 'SPY')
 
-            # [AI-2026-07-08] LOF → 中间价，ETF → 在岸价（仅 hedge 推演兜底用）
-            fx = fx_mid if ftype == 'LOF' else fx_spot
-
-            # 基准数据（hedge/nav/position 供数量匹配与展示，不再参与估值）
-            base = self._get_fund_base_data(code, ftype, gid)
-            nav = base['nav']
-            position = base['position']
-            hedge = base['hedge']
-            if (hedge is None or hedge <= 0) and nav > 0:
-                hedge = self._compute_hedge(code, us_sym, nav, position, fx)
-
-            price = cn_prices.get(code, 0.0)
+            # [2026-12-12 东哥定] 三列全部「读」不再「算」：
+            #   盘口价/T-1净值 = 主看板快照；对冲值 = DB fund_daily_factors 真值。
+            _dash = dash_rows.get(code) or {}
+            base = base_by_code.get(code) or {}
+            _dash_nav = _dash.get('nav')
+            nav = float(_dash_nav) if _dash_nav is not None and float(_dash_nav) > 0 else (base.get('nav') or 0.0)
+            position = base.get('position')
+            hedge = base.get('hedge')
+            _dash_px = _dash.get('realtime_price') or _dash.get('price')
+            price = float(_dash_px) if _dash_px is not None and float(_dash_px) > 0 else 0.0
 
             # 🔴 [2026-12-11 东哥拍板] 实时估值 = 主看板同源值，删掉本服务老公式。
-            #   - rt_val = 主看板 rt_val（篮子估值引擎，分母用 XOP 实时价，正确）
-            #   - fail-closed：主看板取不到 → None，绝不回退老公式/盘口值。
-            _dash = dash_rows.get(code) or {}
+            #   fail-closed：主看板取不到 → None，绝不回退老公式/盘口值。
             rt_val = _dash.get('rt_val')
-            # 盘口价格优先用主看板 realtime_price（与主看板展示一致），本服务实时源兜底
-            _dash_px = _dash.get('realtime_price') or _dash.get('price')
-            if _dash_px and float(_dash_px) > 0:
-                price = float(_dash_px)
 
             # [2026-12-11 东哥拍板·临时] 溢价率改「现价/估值−1」，与主看板屏幕显示逐字一致。
             #   背景：主看板后端 rt_premium 字段口径=卖一/估值−1（砸单开仓口径），而主看板屏幕
@@ -410,10 +284,14 @@ class ETFRotationService:
             result_funds[code] = {
                 'price': round(price, 3) if price and price > 0 else 0,
                 'nav': round(nav, 4),
-                'position': round(position, 4),
+                'position': round(position, 4) if position is not None else None,
                 'hedge': round(hedge, 4) if hedge else None,
                 'rt_val': round(rt_val, 4) if rt_val and rt_val > 0 else None,
                 'rt_premium': rt_premium,  # 现价口径，可能为 None，前端显 '-'
+                # [2026-12-12] 透传主看板缺价原因，前端据此显示「休/报价污染/…」而非自创「无基准」
+                'rt_status': _dash.get('rt_status'),
+                'rt_status_text': _dash.get('rt_status_text'),
+                'rt_unavailable': _dash.get('rt_unavailable'),
                 'type': ftype,
                 'group_id': gid,
                 'us_symbol': us_sym,

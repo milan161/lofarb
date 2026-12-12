@@ -134,7 +134,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, h } from 'vue'
 import { NButton, NCard, NGrid, NGi, NTag, NSelect, NDataTable, NIcon } from 'naive-ui'
 import type { DataTableColumn } from 'naive-ui'
 
@@ -158,9 +158,13 @@ interface FundData {
   nav: number
   position: number
   hedge: number | null
-  // [2026-12-11] 估值/溢价读主看板同源值，盘后无卖一/取不到时可能为 null（前端显 '-'）
+  // [2026-12-11] 估值/溢价读主看板同源值，盘后无卖一/取不到时可能为 null
+  // [2026-12-12] 透传主看板「为什么没有值」，前端直接显示「休」等短标签，不再自创「无基准」
   rt_val: number | null
   rt_premium: number | null
+  rt_status?: string | null
+  rt_status_text?: string | null
+  rt_unavailable?: string | null
   type: string
   group_id: number
   us_symbol: string
@@ -227,6 +231,9 @@ function groupFunds(groupId: number): any[] {
     _price: fundDataMap.value[f.code]?.price || 0,
     _rt_val: fundDataMap.value[f.code]?.rt_val || 0,
     _rt_premium: fundDataMap.value[f.code]?.rt_premium || null,
+    _rt_status: fundDataMap.value[f.code]?.rt_status || null,
+    _rt_status_text: fundDataMap.value[f.code]?.rt_status_text || null,
+    _rt_unavailable: fundDataMap.value[f.code]?.rt_unavailable || null,
     _hedge: fundDataMap.value[f.code]?.hedge || null,
     _nav: fundDataMap.value[f.code]?.nav || 0,
   }))
@@ -252,6 +259,32 @@ function fundPremiumText(code: string): string {
 function getPremiumColor(premium: number | null): string {
   if (premium === null || premium === undefined) return ''
   return premium > 0 ? 'up' : 'down'
+}
+
+// [2026-12-12 东哥定] 实时估值空值短标签与主看板 Dashboard.vue 逐字一致：
+//   周末/节假日显示「休」，不再显示用户看不懂的「无基准」；技术原因放 hover。
+function rtValCell(row: any) {
+  if (row._rt_val > 0) return h('span', { class: 'mono' }, row._rt_val.toFixed(4))
+  const st = row._rt_status || ''
+  const why = row._rt_status_text || ''
+  let label = '-'
+  let color = '#9ca3af'
+  let title = why || '无实时估值'
+  if (st === 'a_closed' || st === 'target_closed') {
+    label = '休'
+    title = `${why} · 开市后自动恢复，非故障`
+  } else if (row._rt_unavailable === 'FUTU') {
+    label = '未连接富途'
+    color = '#f59e0b'
+    title = `${why} · 富途行情源未连接`
+  } else if (st === 'futu_stale') {
+    label = '报价污染'
+    color = '#f59e0b'
+  } else if (st === 'no_quote' || st === 'unknown') {
+    label = '无取价源'
+    color = '#f59e0b'
+  }
+  return h('span', { style: { color, fontSize: label.length > 2 ? '10px' : '11px', whiteSpace: 'nowrap' }, title }, label)
 }
 
 function calculateQty(code: string): number {
@@ -287,7 +320,7 @@ async function fetchPrices() {
       fxMid.value = data.fx_mid > 0 ? data.fx_mid.toFixed(4) : '-'
       updateTime.value = data.update_time
       if (targetFund.value) {
-        suggestedQty.value = String(calculateQty(targetFund.value.code) || '等待中')
+        suggestedQty.value = String(calculateQty(targetFund.value.code) || '-')
       }
     }
   } catch (e) {
@@ -321,7 +354,7 @@ function switchTab(key: string) {
 
 function setAsTarget(code: string, name: string, groupId: number) {
   targetFund.value = { code, name, groupId }
-  suggestedQty.value = String(calculateQty(code) || '等待中')
+  suggestedQty.value = String(calculateQty(code) || '-')
 }
 
 function clearTarget() {
@@ -345,11 +378,12 @@ const tableColumns: DataTableColumn[] = [
   { title: 'T-1净值', key: '_nav', width: 100, className: 'mono',
     render: (row: any) => row._nav > 0 ? row._nav.toFixed(4) : '-'
   },
+  // [2026-12-12] 对冲值直接读 DB，本页不再现场推演，缺失统一显 '-'（不再误导为「计算中」）
   { title: '对冲值', key: '_hedge', width: 100, className: 'mono',
-    render: (row: any) => row._hedge ? row._hedge.toFixed(4) : '计算中'
+    render: (row: any) => row._hedge ? row._hedge.toFixed(4) : '-'
   },
   { title: '实时估值', key: '_rt_val', width: 110, className: 'mono',
-    render: (row: any) => row._rt_val > 0 ? row._rt_val.toFixed(4) : '无基准'
+    render: (row: any) => rtValCell(row)
   },
   { title: '实时溢价率', key: '_rt_premium', width: 110,
     render: (row: any) => {
@@ -363,7 +397,7 @@ const tableColumns: DataTableColumn[] = [
   { title: '建议数量', key: 'code', width: 100,
     render: (row: any) => {
       const qty = calculateQty(row.code)
-      return h('span', { class: 'mono', style: { color: '#2f6f8f', fontWeight: 'bold' } }, qty > 0 ? String(qty) : '等待中')
+      return h('span', { class: 'mono', style: { color: '#2f6f8f', fontWeight: 'bold' } }, qty > 0 ? String(qty) : '-')
     }
   },
   { title: '操作', key: 'action', width: 110,
@@ -378,9 +412,6 @@ const tableColumns: DataTableColumn[] = [
     }
   },
 ]
-
-// 修复 render 中 h 函数的引用
-import { h } from 'vue'
 
 // ─── 生命周期 ────────────────────────────────────
 
