@@ -121,7 +121,13 @@ class IntradaySamplerService:
         # [2026-12-07 东哥定] 扩 160719 嘉实黄金（篮子 GLD 55.87% + ^GLD-EU 44.13%，与 161116 同源）：
         # 走 ETF 篮子分支（非 hrv/CL）。折叠后只取 GLD，而 GLD 早被 161116/164701 订阅 ⇒
         # 不新增任何美股 ETF 订阅、不新增行情连接，只多 1 只 LOF 主代码 + 1 行/分钟落库。
-        self.target_codes = {'162411', '164701', '161116', '160719', '513350', '159518', '161127'} | OIL_CODES | COMMODITY_CODES | INDIA_CODES | JAPAN_NK_CODES  # [2026-12-07] +160719 黄金 +4只日经225ETF
+        # [2026-12-12 东哥定] 扩 4 只纳指/标普500 ETF 采样（为跨日持有回测攒数据）：
+        # 513500/159612→SPY 100%、513100/159513→QQQ 100%（篮子 12-10 已落库，rate_type=spot）。
+        # 🔴 行情边界（207_a §12-10）：本地 IB 买的是 Network B=NYSE ARCA，SPY 有真价；
+        #   QQQ 是 NASDAQ，报 10089 无 IB 价 ⇒ 走富途（ARM OpenD 抓分钟价）。篮子标的 SPY/QQQ
+        #   早已在富途白名单(DB 篮子∪IB 核心池 41 个)，不新增订阅额度；本采样走富途不受 IB 影响。
+        self.target_codes = {'162411', '164701', '161116', '160719', '513350', '159518', '161127',
+                             '513500', '159612', '513100', '159513'} | OIL_CODES | COMMODITY_CODES | INDIA_CODES | JAPAN_NK_CODES  # [2026-12-12] +4只纳指/标普ETF
         self.lof_prices = {}   # [2026-08-21] LOF买卖一价缓存
         self.etf_prices = {}   # [2026-08-21] ETF买卖一价缓存
         # [2026-12-08 东哥拍板] 四只穿透基金（三原油 USO + 164824 INDA）的 8000 详情弹窗曲线
