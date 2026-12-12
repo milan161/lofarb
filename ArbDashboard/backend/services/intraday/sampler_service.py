@@ -126,8 +126,14 @@ class IntradaySamplerService:
         # 🔴 行情边界（207_a §12-10）：本地 IB 买的是 Network B=NYSE ARCA，SPY 有真价；
         #   QQQ 是 NASDAQ，报 10089 无 IB 价 ⇒ 走富途（ARM OpenD 抓分钟价）。篮子标的 SPY/QQQ
         #   早已在富途白名单(DB 篮子∪IB 核心池 41 个)，不新增订阅额度；本采样走富途不受 IB 影响。
+        # [2026-12-12 东哥定 ②] 补 3 只对应的 LOF/ETF 基金代码（篮子均为单一美股 ETF，取价路径清晰）：
+        # 161125→SPY 100%(LOF,中间价)、161130→QQQ 100%(LOF,中间价)、159502→XBI 100%(ETF,spot在岸价)。
+        # 🔴 161127(标普生物科技=XBI跟踪LOF) 早在 11-20 已入本清单，不重复加。
+        # 🔴 XBI 是美股行情标的、不是 6 位基金代码，不进 target_codes；它已在富途订阅白名单
+        #   （quote_permission.route='IB' 有 XBI + 161127/159502 篮子=XBI 100%），无需再加。
         self.target_codes = {'162411', '164701', '161116', '160719', '513350', '159518', '161127',
-                             '513500', '159612', '513100', '159513'} | OIL_CODES | COMMODITY_CODES | INDIA_CODES | JAPAN_NK_CODES  # [2026-12-12] +4只纳指/标普ETF
+                             '513500', '159612', '513100', '159513',
+                             '161125', '161130', '159502'} | OIL_CODES | COMMODITY_CODES | INDIA_CODES | JAPAN_NK_CODES  # [2026-12-12] +3只SPY/QQQ/XBI基金
         self.lof_prices = {}   # [2026-08-21] LOF买卖一价缓存
         self.etf_prices = {}   # [2026-08-21] ETF买卖一价缓存
         # [2026-12-08 东哥拍板] 四只穿透基金（三原油 USO + 164824 INDA）的 8000 详情弹窗曲线

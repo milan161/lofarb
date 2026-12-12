@@ -111,7 +111,7 @@ _US_ETF_EXCHANGE_MAP = {
 }
 
 # A股指数前缀 → A股
-_A_SHARE_PREFIXES = ('399', '000', '001', '159', '930', '931', '932', 'SZ')
+_A_SHARE_PREFIXES = ('399', '000', '100_1', '159', '930', '931', '932', 'SZ')
 
 # 港股指数前缀
 _HK_INDEX_PREFIXES = ('HSI', 'HSTECH', 'HSCEI', 'HSCI', 'HSCCI', 'HSSCNE',

@@ -330,70 +330,66 @@ class ETFRotationService:
         if not lof_code:
             return []
 
+        # [2026-12-12 东哥抓老 BUG] 历史分析「溢价率」口径统一到主看板「基金详情-历史误差」：
+        #   正确 = 本行 T 收盘价 ÷ 下一行（前一交易日）净值 − 1（FundHistoryModal.vue errorRows）。
+        #   旧实现 ETF 用「本行价 ÷ 本行当日 nav」，且「T-1净值」列也错填当日 nav
+        #   ⇒ 12-10 513350 显示 +3.40%（应为 1.211/1.1936−1 = +1.46%）。
+        #   LOF 旧值直接读 DB premium 字段（口径不一，12-11 nav 未公布时错），一并改为同一算法。
+        #   DB SQL 按 date DESC ⇒ shift(-1) 即前一交易日 nav；缺价 fail-closed 显 '-'。
+        etf_codes = [f['code'] for f in target_group['funds'] if f['type'] == 'ETF']
+        all_codes = [lof_code] + etf_codes
         conn = self.db._get_conn()
         try:
-            # 取 LOF 历史数据
-            hist = pd.read_sql(
-                "SELECT date, price, COALESCE(nav, 0) as nav, "
-                "COALESCE(premium, 0) as premium "
-                "FROM unified_fund_history "
-                "WHERE fund_code=? AND date >= date('now', '-90 days') "
-                "ORDER BY date DESC",
-                conn, params=(lof_code,)
+            codes_str = ','.join(f"'{c}'" for c in all_codes)
+            df = pd.read_sql(
+                f"SELECT fund_code, date, price, nav FROM unified_fund_history "
+                f"WHERE fund_code IN ({codes_str}) AND date >= date('now', '-90 days') "
+                f"ORDER BY fund_code, date DESC",
+                conn
             )
-            if hist.empty:
+            if df.empty:
                 return []
+            # 按基金分组、日期降序；「T-1 净值」= 更早日期中最近一条有净值的行
+            # （DB 里有周末空行 price/nav 皆 NULL，直接 shift(-1) 会错取空值 ⇒ 12-07 漏算）。
+            # 与主看板 FundHistoryModal 的 rows[i+1] 口径一致，只是跳过无净值的占位行。
+            prev_nav_map: dict[tuple[str, str], float] = {}
+            for code, grp in df.groupby('fund_code'):
+                # 该基金所有「已公布净值」的交易日，按日期降序
+                nav_rows = grp[pd.notna(grp['nav']) & (grp['nav'] > 0)][['date', 'nav']] \
+                    .sort_values('date', ascending=False)
+                dated = [(str(r['date']), float(r['nav'])) for _, r in nav_rows.iterrows()]
+                # 对每一行（含 nav 未公布的最新行），取「严格早于本行日期」的最近一条净值
+                for _, r in grp.iterrows():
+                    d = str(r['date'])
+                    for dd, nv in dated:
+                        if dd < d:
+                            prev_nav_map[(code, d)] = nv
+                            break
 
-            # 也取 ETF 的价格（用于对比）
-            etf_codes = [f['code'] for f in target_group['funds'] if f['type'] == 'ETF']
-            etf_history = {}
-            if etf_codes:
-                codes_str = ','.join(f"'{c}'" for c in etf_codes)
-                etf_df = pd.read_sql(
-                    f"SELECT fund_code, date, price, COALESCE(nav, 0) as nav "
-                    f"FROM unified_fund_history "
-                    f"WHERE fund_code IN ({codes_str}) AND date >= date('now', '-90 days') "
-                    f"ORDER BY date DESC",
-                    conn
-                )
-                if not etf_df.empty:
-                    for _, row in etf_df.iterrows():
-                        date = row['date']
-                        if date not in etf_history:
-                            etf_history[date] = {}
-                        etf_history[date][row['fund_code']] = {
-                            'price': float(row['price']) if pd.notna(row['price']) else 0,
-                            'nav': float(row['nav']) if pd.notna(row['nav']) else 0,
-                        }
+            by_key = {}
+            for _, r in df.iterrows():
+                by_key[(r['date'], r['fund_code'])] = r
+            dates_all = sorted(df['date'].unique(), reverse=True)
 
             result = []
-            for _, row in hist.iterrows():
-                date = row['date']
-                funds_data = [{
-                    'fund_code': lof_code,
-                    'type': 'LOF',
-                    'price': float(row['price']) if pd.notna(row['price']) else 0,
-                    'nav': float(row['nav']) if pd.notna(row['nav']) else 0,
-                    'premium': float(row['premium']) if pd.notna(row['premium']) else None
-                }]
-                # 添加同日期 ETF 数据
-                if date in etf_history:
-                    for etf_code in etf_codes:
-                        if etf_code in etf_history[date]:
-                            ed = etf_history[date][etf_code]
-                            etf_premium = None
-                            if ed['price'] > 0 and ed['nav'] > 0:
-                                etf_premium = round((ed['price'] / ed['nav'] - 1) * 100, 3)
-                            funds_data.append({
-                                'fund_code': etf_code,
-                                'type': 'ETF',
-                                'price': ed['price'],
-                                'nav': ed['nav'],
-                                'premium': etf_premium
-                            })
-
-                result.append({'date': date, 'funds': funds_data})
-
+            for date in dates_all:
+                funds_data = []
+                for code, typ in [(lof_code, 'LOF')] + [(c, 'ETF') for c in etf_codes]:
+                    r = by_key.get((date, code))
+                    if r is None:
+                        continue
+                    price = float(r['price']) if pd.notna(r['price']) else 0.0
+                    prev_nav = prev_nav_map.get((code, str(date)), 0.0)
+                    premium = round((price / prev_nav - 1) * 100, 3) if price > 0 and prev_nav > 0 else None
+                    funds_data.append({
+                        'fund_code': code,
+                        'type': typ,
+                        'price': price,
+                        'nav': prev_nav,          # 「T-1净值」列 = 前一交易日净值（非本行当日）
+                        'premium': premium,
+                    })
+                if funds_data:
+                    result.append({'date': date, 'funds': funds_data})
             return result
         finally:
             conn.close()

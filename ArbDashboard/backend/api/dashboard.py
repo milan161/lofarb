@@ -86,7 +86,7 @@ try:
         out["brent_freeze"] = mx("SELECT MAX(trade_date) FROM brent_freeze_prices")
         out["eu_futures"] = mx("SELECT MAX(trade_date) FROM eu_futures_quotes")
         out["shares"] = mx("SELECT MAX(date) FROM unified_fund_history WHERE shares IS NOT NULL")
-        # [2026-11-10 东哥拍板] 补 2 类 VPS 采集项（与前端 SOURCE_ORDER / docs/002_1 §十二 同口径）：
+        # [2026-11-10 东哥拍板] 补 2 类 VPS 采集项（与前端 SOURCE_ORDER / docs/100_2 §十二 同口径）：
         #   etf_nav        = 美股ETF净值(雅虎/Invesco)，step5c 写入 usa_etf_daily_prices.netvalue（N225 已剔除）
         #   purchase_status = 申赎状态，落独立表 fund_purchase_status（ufh.purchase_status 列恒空，勿取）
         out["etf_nav"] = mx("SELECT MAX(date) FROM usa_etf_daily_prices WHERE netvalue IS NOT NULL")
@@ -107,7 +107,7 @@ try:
         _st = max(_st_times) if _st_times else None
         out["vps_sync_date"] = _st[:10] if _st else None
         out["vps_sync_time"] = _st[11:] if (_st and len(_st) > 10) else None
-        # [AI-2026-11-11 东哥拍板] 两端估值对齐三层判据（唯一手册 000_3 §7.15）。
+        # [AI-2026-11-11 东哥拍板] 两端估值对齐三层判据（唯一手册 100_7 §7.15）。
         #   ① 配置签名 = unified_fund_list 关键列 hash（根因层：两端 52/52 只曾系统性漂移）
         #   ② 代码集合 = 最新估值日两端各有哪些 fund_code（症状层：能定位差哪只）
         #   ③ 行数/日期 = COUNT(*) + MAX(date)
@@ -359,7 +359,7 @@ def _build_freshness_report(db_path: str) -> dict:
         out["brent_freeze"] = mx("SELECT MAX(trade_date) FROM brent_freeze_prices")
         out["eu_futures"] = mx("SELECT MAX(trade_date) FROM eu_futures_quotes")
         out["shares"] = mx("SELECT MAX(date) FROM unified_fund_history WHERE shares IS NOT NULL")
-        # [2026-11-10 东哥拍板] 补 2 类 VPS 采集项（与前端 SOURCE_ORDER / docs/002_1 §十二 同口径）：
+        # [2026-11-10 东哥拍板] 补 2 类 VPS 采集项（与前端 SOURCE_ORDER / docs/100_2 §十二 同口径）：
         #   etf_nav        = 美股ETF净值(雅虎/Invesco)，step5c 写入 usa_etf_daily_prices.netvalue（N225 已剔除）
         #   purchase_status = 申赎状态，落独立表 fund_purchase_status（ufh.purchase_status 列恒空，勿取）
         out["etf_nav"] = mx("SELECT MAX(date) FROM usa_etf_daily_prices WHERE netvalue IS NOT NULL")
@@ -380,7 +380,7 @@ def _build_freshness_report(db_path: str) -> dict:
         _st = max(_st_times) if _st_times else None
         out["vps_sync_date"] = _st[:10] if _st else None
         out["vps_sync_time"] = _st[11:] if (_st and len(_st) > 10) else None
-        # [AI-2026-11-11 东哥拍板] 两端估值对齐三层判据（唯一手册 000_3 §7.15）。
+        # [AI-2026-11-11 东哥拍板] 两端估值对齐三层判据（唯一手册 100_7 §7.15）。
         #   ① 配置签名 = unified_fund_list 关键列 hash（根因层：两端 52/52 只曾系统性漂移）
         #   ② 代码集合 = 最新估值日两端各有哪些 fund_code（症状层：能定位差哪只）
         #   ③ 行数/日期 = COUNT(*) + MAX(date)

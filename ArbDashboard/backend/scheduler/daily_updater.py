@@ -206,18 +206,28 @@ class DailyUpdater(BaseApp):
             ssh = paramiko.SSHClient()
             ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
-            # 优先使用私钥认证，失败则降级到密码
-            try:
-                if VPS_KEY_PATH and os.path.exists(VPS_KEY_PATH):
-                    pkey = paramiko.Ed25519Key.from_private_key_file(VPS_KEY_PATH, password=VPS_KEY_PASSWORD)
-                    ssh.connect(VPS_HOST, port=VPS_PORT, username=VPS_USER, pkey=pkey, timeout=10)
-                    self.logger.info(f"[VPS] SSH 私钥认证成功")
-                else:
-                    raise Exception("no key file")
-            except Exception as key_err:
-                self.logger.info(f"[VPS] 私钥认证失败 ({key_err})，降级到密码认证")
-                ssh.connect(VPS_HOST, port=VPS_PORT, username=VPS_USER, password=VPS_PASSWORD, timeout=10,
-                            look_for_keys=False, allow_agent=False)
+            # [AI-2026-12-12 修] 私钥认证重试，不再降级密码：
+            #   根因=网络/会话瞬断(No existing session / timed out / 10054)被 except Exception
+            #   误判为私钥故障→降级密码→VPS 禁密码(allowed types: publickey)→必然失败→硬告警刷屏。
+            #   私钥本身无问题(同进程 41s 后即成功)，故瞬断重试即可；密码降级路径彻底移除。
+            if not VPS_KEY_PATH or not os.path.exists(VPS_KEY_PATH):
+                raise FileNotFoundError("VPS 私钥文件不存在或 VPS_KEY_PATH 未配置")
+            _auth_err = None
+            for _attempt in range(3):
+                try:
+                    _pkey = paramiko.Ed25519Key.from_private_key_file(VPS_KEY_PATH, password=VPS_KEY_PASSWORD)
+                    ssh.connect(VPS_HOST, port=VPS_PORT, username=VPS_USER, pkey=_pkey, timeout=15)
+                    self.logger.info(f"[VPS] SSH 私钥认证成功 (第{_attempt+1}次)")
+                    _auth_err = None
+                    break
+                except Exception as _ke:
+                    _auth_err = _ke
+                    if _attempt < 2:
+                        self.logger.info(f"[VPS] 私钥连接瞬断 ({_ke})，{_attempt+1}/3 重试...")
+                        time.sleep(2)
+            if _auth_err is not None:
+                # 真故障才上报，且显示真实异常（不再显示误导性的 Bad authentication type）
+                raise ConnectionError(f"VPS 私钥认证重试3次仍失败: {_auth_err}")
             
             sftp = ssh.open_sftp()
             # 1. 列表远程目录下的所有文件
@@ -376,7 +386,7 @@ class DailyUpdater(BaseApp):
             48 标的全历史。旧判据把「所有历史文件里出现过的代码集合」当成「今日已覆盖」
             ⇒ VPS 整月停机后，任意一份旧文件仍凑得出 52 只 ⇒ 打印「✅ 已全覆盖」并
             静默 return：既不写新数据、也不报警，故障彻底隐形（10-15 起三个星期）。
-          · 正解遵循 docs/002_1 §九「定型只能问来源」：覆盖率必须绑定**目标交易日**，
+          · 正解遵循 docs/100_2 §九「定型只能问来源」：覆盖率必须绑定**目标交易日**，
             只认来源行 `row.date == 目标交易日` 的记录；旧文件里再多的旧日期都不算数。
         """
         today = datetime.now().date()
@@ -1171,12 +1181,12 @@ class DailyUpdater(BaseApp):
         self.logger.info(f"🔧 [假期修复] 完成，修复 {fixed_count}/{len(codes_to_fix)} 只基金")
 
     def _step4_fetch_prices(self, *, local_kline_only: bool = False):
-        """[AI-2026-07-28] 获取各基金官方收盘价 —— 两条**互斥的时序通道**（docs/002_1 §六/§十）
+        """[AI-2026-07-28] 获取各基金官方收盘价 —— 两条**互斥的时序通道**（docs/100_2 §六/§十）
 
         [2026-11-09 方案A·东哥拍板] 恢复盘后主通道。二者**不是兜底关系，是时序分工**：
 
         ① ``local_kline_only=True`` —— 盘后 15:00 ``--daily-close`` 专用（**必要通道**）。
-           VPS 的 ``prices_{T}.json`` 要 **T+1 03:00** 才产出（docs/002_1 §二），
+           VPS 的 ``prices_{T}.json`` 要 **T+1 03:00** 才产出（docs/100_2 §二），
            此刻 VPS 手里最多只有 T-1 的价；而 ``main.py::_after_hours_close_price_loop``
            判据要的是 ``date=T`` 的 price ⇒ 若走 VPS-first，覆盖率判据再准也判不出
            T 日数据，必然每 5 分钟空转到次日凌晨（本次故障的直接表现）。
@@ -1237,7 +1247,7 @@ class DailyUpdater(BaseApp):
         """[2026-11-09 方案A·东哥拍板] T 日盘后公共日K通道：腾讯 fqkline 首选、新浪兜底。
 
         原为 10-11「按铁律禁用、保留可回退」的 ``return`` 之后死代码；方案A 恢复为
-        **盘后必要主通道**（docs/002_1 §六「不是兜底，别误拆」）。写入统一走
+        **盘后必要主通道**（docs/100_2 §六「不是兜底，别误拆」）。写入统一走
         ``_safe_save_fund_data``（upsert + 按 category 算 premium），次日凌晨
         VPS 权威文件到达即覆盖。腾讯日K close 与 woody/雪球 收盘价一分钱不差。
         """
@@ -2533,7 +2543,7 @@ class DailyUpdater(BaseApp):
                 # 根据指数代码推断
                 if ri_upper in hk_index_syms or ri_lower in {s.lower() for s in hk_index_syms}:
                     hk_funds.append((fund_code, ri, pos_ratio or 0.95))
-                elif ri_lower.startswith('399') or ri_lower.startswith('000') or ri_lower.startswith('001') or '.csi' in ri_lower:
+                elif ri_lower.startswith('399') or ri_lower.startswith('000') or ri_lower.startswith('100_1') or '.csi' in ri_lower:
                     a_share.append((fund_code, ri, pos_ratio or 0.95))
                 elif ri_upper in ('.INX', '.NDX', 'SPY', 'QQQ', 'XOP', 'XLY', 'XBI', 'KWEB', 'RSPH', 'INDA'):
                     us_funds.append((fund_code, ri, pos_ratio or 0.95))
@@ -2973,7 +2983,7 @@ class DailyUpdater(BaseApp):
                 self.logger.info(f"📅 [{now.strftime('%Y-%m-%d')}] 非交易日且非周六 → 停跑（不取数）。")
                 return
             # [AI-2026-10-12 东哥拍板] 非交易日不再"直接停跑"，改为轻量补拉后停跑：
-            #   东哥定"周末也需要爬数据"—— VPS crontab 每天跑（docs/002_1:46 `* * *`），
+            #   东哥定"周末也需要爬数据"—— VPS crontab 每天跑（docs/100_2:46 `* * *`），
             #   周五美股数据必须周六清晨收（etf_nav due：昨日=周五美交易日）。
             #   此前门控直接 return，导致周六 VPS 文件从未被本机拉取 → XOP 等 QDII 周五净值
             #   一直缺到下周一。现改为：非交易日执行 _weekend_vps_pull_only()（step5+5b+5c+静态重算）再返回。
@@ -3096,7 +3106,7 @@ class DailyUpdater(BaseApp):
     def _weekend_vps_pull_only(self):
         """[AI-2026-10-12 东哥拍板 / 2026-11-21 根修] 非交易日轻量补拉 step5+5b+5c+静态重算。
 
-        动机：VPS crontab 每天跑（`* * *`，docs/002_1:46），周五美股收盘价必须**周六清晨**才落
+        动机：VPS crontab 每天跑（`* * *`，docs/100_2:46），周五美股收盘价必须**周六清晨**才落
         `usa_prices_{date}.json`。此前门控直接 return，周六从未拉 VPS → QDII 净值缺到下周一；
         10-12 改为轻量补拉后，函数体只实现 step5b+step5c，**漏了 step5**（美股/指数日线）——
         门控 :2826 的注释本就写着「step5+5b+5c+静态重算」，实现与注释不符。

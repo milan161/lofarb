@@ -176,6 +176,44 @@ class TestETFRotationValuation(unittest.TestCase):
         self.assertEqual(out['162411']['rt_status_text'], 'A股休市')
         self.assertIsNone(out['162411']['rt_val'], "周末估值缺失必须留空，前端显示「休」")
 
+    def test_06_历史分析溢价率用T_1净值_非当日净值(self):
+        """[2026-12-12 东哥抓老BUG] 历史分析「溢价率」= T收盘价÷前一交易日净值−1，
+        与主看板「基金详情-历史误差」一致。旧实现错用当日净值（12-10 513350 显示 +3.40%，
+        正确 +1.46%）；「T-1净值」列也错填当日 nav。另覆盖：本行 nav 未公布(12-11)、
+        周末空行(12-06) 都不能取错基准。"""
+        path = self.db.path
+        c = sqlite3.connect(path)
+        # 追加历史行：12-10 有价+净值，12-11 有价无净值（最新未公布），12-06 周末空行
+        c.execute("INSERT INTO unified_fund_history VALUES ('513350','2026-12-08',1.211,1.1908)")
+        c.execute("INSERT INTO unified_fund_history VALUES ('513350','2026-12-10',1.211,1.1712)")
+        c.execute("INSERT INTO unified_fund_history VALUES ('513350','2026-12-11',1.181,NULL)")
+        c.execute("INSERT INTO unified_fund_history VALUES ('513350','2026-12-06',NULL,NULL)")
+        c.commit()
+        c.close()
+
+        svc = ETFRotationService(self.db)
+        hist = svc.get_group_history(1)
+        by_day = {d['date']: {f['fund_code']: f for f in d['funds']} for d in hist}
+
+        f1010 = by_day['2026-12-10']['513350']
+        self.assertAlmostEqual(f1010['nav'], 1.1936, places=4,
+                               msg="「T-1净值」列须为前一交易日(12-09)净值，不是本行当日 1.1712")
+        self.assertAlmostEqual(f1010['premium'], 1.458, places=2,
+                               msg="1.211/1.1936−1 = +1.46%，旧错误算法得 +3.40%")
+
+        f1109 = by_day['2026-12-09']['513350']
+        self.assertAlmostEqual(f1109['nav'], 1.1908, places=4)
+        self.assertAlmostEqual(f1109['premium'], round((1.2 / 1.1908 - 1) * 100, 3), places=2)
+
+        # 本行 nav 未公布（12-11）仍取到 12-10 净值 → +0.84%
+        f1111 = by_day['2026-12-11']['513350']
+        self.assertAlmostEqual(f1111['nav'], 1.1712, places=4)
+        self.assertAlmostEqual(f1111['premium'], 0.837, places=2)
+
+        # 周末空行无价 → premium None fail-closed，不臆造
+        f1206 = by_day['2026-12-06']['513350']
+        self.assertIsNone(f1206['premium'])
+
 
 if __name__ == '__main__':
     unittest.main()

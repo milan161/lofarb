@@ -186,7 +186,7 @@ class DatabaseManager:
                 if 'duplicate column' not in str(e).lower():
                     silent_failures.note('arbcore.database.db_manager.init_db', e)
 
-            # [AI-2026-12-03 东哥拍板·除息治本] 成分 ETF 分红表 —— DB 唯一权威（013_2_a §10.5 路径 B）。
+            # [AI-2026-12-03 东哥拍板·除息治本] 成分 ETF 分红表 —— DB 唯一权威（300_6 §10.5 路径 B）。
             # OILK 每月首个交易日除息，usa_etf_daily_prices.price 是不复权真实收盘，
             # HSV 计算层按 (P(d)+D)/P(prev)-1 加回分红；**真实行情价绝不改写**。
             # 数据源：ProShares 官网 api/distributionsummary?fund=OILK&year=YYYY（人工/脚本灌入）。
@@ -314,7 +314,7 @@ class DatabaseManager:
                     silent_failures.note('arbcore.database.db_manager.init_db', e)
             # [AI-2026-10-11 东哥定调] 新增 data_source 列：标记「数据源 / 估值办法」——
             #   'woody' = 采用 woody 估值办法、需从 woody API 取 position/hedge 等因子；
-            #   'self'  = 用本项目自己的估值算法、不用 WOODY（东哥 2026-11-11 定义，权威 → 000_3 §7.15.7）；
+            #   'self'  = 用本项目自己的估值算法、不用 WOODY（东哥 2026-11-11 定义，权威 → 100_7 §7.15.7）；
             #             商品期货自算基金（161226 白银 AG0 / 159985 豆粕 M0，step12 硬编码）均归此类。
             #   ''（空）= 未标注的历史遗留；代码只判 'woody'，其余值一律等价「非 woody」。
             #   ⚠️ 旧注释举例的 'm0' / 'silver' 是期货品种标签，放本列属语义错位，11-11 已统一 'self'。

@@ -162,7 +162,7 @@ def _get_all_related_indices() -> List[tuple]:
         if clean in A_SHARE_SZ_PREFIX or (clean.startswith('399') and len(clean) == 6):
             result.append((code, 'a_share_sz'))
         # A股上海指数
-        elif clean in A_SHARE_SH_PREFIX or (clean.startswith('000') and len(clean) == 6) or (clean.startswith('001') and len(clean) == 6):
+        elif clean in A_SHARE_SH_PREFIX or (clean.startswith('000') and len(clean) == 6) or (clean.startswith('100_1') and len(clean) == 6):
             result.append((code, 'a_share_sh'))
         # 港股指数
         elif clean in HK_INDICES:
@@ -552,7 +552,7 @@ def repair_fund_index_history(fund_code: str, days_back: int = 30) -> dict:
         cat = 'a_share_sz' if clean[0] in ('3', '9') else 'a_share_sh'
     elif clean in A_SHARE_SZ_PREFIX or (clean.startswith('399') and len(clean) == 6):
         cat = 'a_share_sz'
-    elif clean in A_SHARE_SH_PREFIX or clean.startswith('000') or clean.startswith('001'):
+    elif clean in A_SHARE_SH_PREFIX or clean.startswith('000') or clean.startswith('100_1'):
         cat = 'a_share_sh'
     elif clean in HK_INDICES:
         cat = 'hk'

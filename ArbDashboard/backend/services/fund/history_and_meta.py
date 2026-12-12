@@ -254,7 +254,7 @@ class HistoryAndMetaMixin:
             #   161226 ← AG0 结算价；159985 ← M0 结算价（futures_daily）。
             #   QDII日本 4 只(513000/513520/159866/513880) ← N225 现货指数收盘价（index_history），
             #     ⚠️ 东哥 12-07 用 woody 截图确认：详情页「NKY价格」= N225 收盘价（静态估值用的价），
-            #        **不是 NK 期货结算价**（差几千点）；NK 期货只用于实时估值。文档 004_3 §八。
+            #        **不是 NK 期货结算价**（差几千点）；NK 期货只用于实时估值。文档 200_4 §八。
             #     ⚠️ 513800=TOPIX 走 TOPIX 现货，不映射 NKY。
             #   按 fund_code 精确匹配（白银/豆粕同属「商品」、日本 5 只同属「QDII日本」，按 category 会错挂）。
             settle_maps = {}   # { 'ag0_settle'|'m0_settle'|'nky_close' : {date: {'settle':..,'chg':..}} }

@@ -296,7 +296,7 @@ def get_silver_ratio():
                 if ag0_raw:
                     ag_close = ag0_raw.get('price')
                     # [AI-2026-12-06 修复] 今日行 ag_settle 口径对齐 Woody：
-                    #   新浪 nf_AG0 的 parts[9]（settle=今日结算价）盘中/休市恒为 0（见 docs/004_4 §4.2），
+                    #   新浪 nf_AG0 的 parts[9]（settle=今日结算价）盘中/休市恒为 0（见 docs/200_5 §4.2），
                     #   旧代码 `settle or ag_close` 会退化成"最新价当结算价"（周末 10920），比价算成 1.0959，
                     #   而 Woody 用的是最近结算价 10827（比价 1.0864）。
                     #   正确口径：今日无可用的当日结算价时，用昨结算 parts[10]（prev_settle，跨时段恒定的真值），

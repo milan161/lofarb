@@ -50,6 +50,27 @@ class TestSamplerFxSplit(unittest.TestCase):
         for code in lofs:
             self.assertEqual(IntradaySamplerService.pick_fx(None, MID, SPOT), MID, code)
 
+    def test_target_codes_coverage(self):
+        """采样器白名单必须含 8 只纳指/标普/生物科技基金；XBI 是美股标的不得混入基金代码清单。
+
+        2026-12-12 两次扩充：4 只 ETF(513500/159612/513100/159513) + 3 只 SPY/QQQ/XBI 基金
+        (161125/161130/159502)；161127 早在 11-20 入列。用 AST 静态解析，避免实例化触发循环导入。
+        """
+        import ast
+        src_path = os.path.join(_BACKEND_DIR, 'services', 'intraday', 'sampler_service.py')
+        with open(src_path, encoding='utf-8') as f:
+            tree = ast.parse(f.read())
+        codes = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Attribute) and t.attr == 'target_codes' for t in node.targets):
+                for sub in ast.walk(node.value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        codes.add(sub.value)
+        need = {'161125', '161130', '159502', '161127', '513500', '159612', '513100', '159513'}
+        self.assertTrue(need <= codes, f'target_codes 缺少: {need - codes}')
+        self.assertNotIn('XBI', codes, 'XBI 是美股行情标的，走富途订阅池，不进基金代码清单')
+
     def test_spot_vs_mid_ratio_matches_woody(self):
         """11-18 159518 op(mid)=0.972% → 换成在岸价口径应≈1.63%，与 woody 1.64% 一致。
 

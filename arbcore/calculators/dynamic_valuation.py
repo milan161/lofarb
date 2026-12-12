@@ -129,7 +129,7 @@ class DynamicValuationCalculator:
                         if ri and ri != '-' and ri != '0' and ri != 'nan':
                             sym_list = [ri]
                 # [AI-2026-11-11 东哥拍板「乙·只消噪」] 只消噪，不动估值口径、不改任何估值数值。
-                # `znb_*` 是 woody 自造的「现货指数内部代号」（003_1 §127：非期货、非可交易标的，
+                # `znb_*` 是 woody 自造的「现货指数内部代号」（100_4 §127：非期货、非可交易标的，
                 # 前缀沿用新浪全球指数行情符号），后缀为标的指数：NKY/TPX/DAX/CAC/SENSEX。
                 # 它**不是美股 ETF**，永远不可能出现在 usa_etf_daily_prices 里 ⇒
                 # 本块原本每轮必然 etf_count=0 → 打 1 条 ⏭️ INFO → 回溯 SQL 恒空 → base_date 不变。
