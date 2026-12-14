@@ -157,6 +157,16 @@ _ZNB_EX = {
 }
 
 
+def _symbol_base(symbol) -> str:
+    """把 woody 虚拟符号归一到原型：^USO-EU → USO（虚拟符号只是原型在异地交易所的份额，
+    不独立决定所属交易所，见 MEMORY.md 11-26 条）。仅供缺价原因判定，不改取价路径。"""
+    s = str(symbol or '').strip().lstrip('^')
+    for suffix in ('-EU', '-JP', '-HK'):
+        if s.endswith(suffix):
+            return s[:-len(suffix)]
+    return s
+
+
 def _rt_blank_reason(symbols, has_rt_val: bool, futu_off: bool = False):
     """返回 (status, text)：解释「实时估值为什么是空白」。见上方口径注释。
 
@@ -179,10 +189,15 @@ def _rt_blank_reason(symbols, has_rt_val: bool, futu_off: bool = False):
 
     import datetime as _dt
     today = _dt.date.today()
+    # 🔴 [2026-12-14 东哥拍板] 已删除"美股常规时段之外=休市"判据：美股现为
+    #   5×23h + EARLY 全时段连续交易，不存在非交易时段，所有美股 ETF 任何时刻都有价。
+    #   曾用 _us_regular_session_now() 把交易时段误标「休」（十几只 QDII 中招），已废。
+    #   现在美股缺价一律是取价链路问题（源无报价/残档），不再有 target_closed（美股）。
     closed_labels, open_cnt = [], 0
     for s in syms:
         try:
-            ex = _ZNB_EX.get(str(s).strip().lower()) or symbol_to_exchange(s)
+            _base = _symbol_base(s)
+            ex = _ZNB_EX.get(_base.lower()) or symbol_to_exchange(_base)
         except Exception:
             ex = None
         if not ex:

@@ -2988,7 +2988,7 @@ class DailyUpdater(BaseApp):
             #   此前门控直接 return，导致周六 VPS 文件从未被本机拉取 → XOP 等 QDII 周五净值
             #   一直缺到下周一。现改为：非交易日执行 _weekend_vps_pull_only()（step5+5b+5c+静态重算）再返回。
             self.logger.info(
-                f"📅 [{now.strftime('%Y-%m-%d')}] 非A股交易日 → 轻量补拉（step5美股+5b指数+5c净值+静态重算）后停跑。"
+                f"📅 [{now.strftime('%Y-%m-%d')}] 非A股交易日 → 轻量补拉（step1 woody因子+step4净值+step5美股+5b指数+5c净值+静态重算）后停跑。"
                 f"如需强制全量运行：设 ARB_WEEKEND_PIPELINE=1 后重启。")
             self._weekend_vps_pull_only()
             return
@@ -3014,6 +3014,7 @@ class DailyUpdater(BaseApp):
             # 而白天 A 股时段的实时估值正需要这份持仓静态估值 —— 等 15:00 盘后再算已毫无意义。
             # 新触发点：refresh_morning 分支（见下方）。本分支保留 step13 做「季报持仓推 ARM + 拉回」。
             self.step13_oil_data_sync()
+            self._step_hedge_beta()  # [2026-12-13] 拉回 hsv 后回算当日合约月+β（幂等）
             self.logger.info("🎉 [收盘后更新] 收盘价/净值/静态估值已更新！")
             return
 
@@ -3099,12 +3100,13 @@ class DailyUpdater(BaseApp):
         self.step11_simple_static_valuation(recent_days=5)
         self.step12_futures_static_valuation(recent_days=5)
         self.step13_oil_data_sync()
+        self._step_hedge_beta()  # [2026-12-13] 拉回 hsv 后回算当日合约月+β（幂等）
         self.logger.info("🎉 流水线执行完毕，数据大盘一切就绪！")
         # [2026-11-22] 收尾：核心表陈旧检查（<19:00 自动跳过，见 check_data_freshness）
         self.check_data_freshness()
 
     def _weekend_vps_pull_only(self):
-        """[AI-2026-10-12 东哥拍板 / 2026-11-21 根修] 非交易日轻量补拉 step5+5b+5c+静态重算。
+        """[AI-2026-10-12 东哥拍板 / 2026-11-21 根修 / 2026-12-13 补 step1] 非交易日轻量补拉（周六）。
 
         动机：VPS crontab 每天跑（`* * *`，docs/100_2:46），周五美股收盘价必须**周六清晨**才落
         `usa_prices_{date}.json`。此前门控直接 return，周六从未拉 VPS → QDII 净值缺到下周一；
@@ -3124,8 +3126,14 @@ class DailyUpdater(BaseApp):
         #   纳斯达克等 QDII欧美 T+1 净值周五深夜/周六才出；VPS 周六 skip、本机门控原不含 step4，
         #   ⇒ 12-03 净值空到周一 ⇒ step11 无 nav 基准 ⇒ 静态估值缺 44 只。
         #   step4 内东财补位有「每基金每天≤1次 + QDII 21:00 时点」限频，周末补不会频繁请求。
-        self.logger.info("🛰️ [周末轻量补拉] step4(LOF净值) + step5(美股/指数) + step5b(指数) + step5c(ETF净值) + 静态重算...")
-        for name, fn in (("step4", self.step4_fetch_lof_market),
+        # 🔴 [2026-12-13 东哥拍板] 周六轻量补拉**补入 step1(woody 因子)**：
+        #   此前周末不跑 step1 ⇒ woody 篮子权重/因子停在周五之前，周六补的 step5/5c 价
+        #   没有对应权重可用；东哥定「周六可以把 woody step1 一起跑」。
+        #   安全性：step1 有双闸（woody_lof_batch / woody_vps_ingested）幂等，重复跑不会重复写；
+        #   周六 VPS 09:20 文件已产出，优先走 VPS 通道，失败才回落直连 API/爬虫。
+        self.logger.info("🛰️ [周末轻量补拉] step1(woody因子) + step4(LOF净值) + step5(美股/指数) + step5b(指数) + step5c(ETF净值) + 静态重算...")
+        for name, fn in (("step1", self.step1_and_2_fetch_woody_api),
+                         ("step4", self.step4_fetch_lof_market),
                          ("step5", lambda: self.step5_fetch_usa_market_data(weekend_mode=True)),
                          ("step5b", self.step5b_sync_vps_index_data),
                          ("step5c", self.step5c_sync_vps_etf_nav)):
@@ -3139,6 +3147,7 @@ class DailyUpdater(BaseApp):
                 self._step_oil_recalc()
             else:
                 self.step13_oil_data_sync()
+                self._step_hedge_beta()  # [2026-12-13] 周末拉回后回算合约月+β
         except Exception as _e:
             self.logger.warning(f"⚠️ [周末轻量补拉] 静态重算/同步失败（不中断）: {_e}")
         self.logger.info("🎉 [周末轻量补拉] 完成")
@@ -3170,6 +3179,24 @@ class DailyUpdater(BaseApp):
                 self.logger.warning(f"⚠️ [step13] 原油数据同步异常: {r}")
         except Exception as e:
             self.logger.warning(f"⚠️ [step13] 原油数据同步失败(不中断流水线): {e}")
+
+    def _step_hedge_beta(self):
+        """[2026-12-13 东哥拍板] 三原油「对冲合约月 + β」日频留痕表落库。
+
+        仅本机运行（读本机已拉回的 hsv/nav + CL 冻点算 β；ARM 的 holding_service 旧版无 hrv_hm）。
+        放在 step13_oil_data_sync 之后：先拉回当日 hsv，再算当日 hedge_beta。
+        rebuild(recent_days=10) 幂等 upsert，只回算最近 10 天，历史行（月份已固化）不改写。
+        """
+        if _is_arm_runtime():
+            return
+        try:
+            sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+            from services import hedge_beta as hb
+            for code in ("160723", "161129", "501018"):
+                r = hb.rebuild(self.db, code, recent_days=10, write=True)
+                self.logger.info(f"✅ [hedge_beta] {code}: 写 {r.get('written', 0)} 行")
+        except Exception as e:
+            self.logger.warning(f"⚠️ [hedge_beta] 落库失败(不中断流水线): {e}")
 
     def _step_oil_recalc(self):
         """[AI-2026-09-24] ARM 端持仓穿透基金静态估值自算（get_recalc_history 落 ARM 库）。

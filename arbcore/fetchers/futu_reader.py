@@ -618,14 +618,14 @@ class FutuReader:
     #   ③ snapshot['update_time'] —— 延长时段根本不刷新，GLD/SPY/XOP 全是 RTH 收盘 15:59:xx，
     #      会把所有标的都误判成残档。
     #
-    # 🔴 判据有两条，缺一不可（同一天实测到两种形态，只判其一必漏）：
-    #   形态 A（14:59 北京）：snapshot bid_price=ask_price=0，ORDER_BOOK 却给 167.65/172.86
-    #   形态 B（17:58 北京）：snapshot 变成 168.21/171.20 —— bid 侧其实是真的
-    #       （与 overnight_price 168.20 只差 0.006%），但 ask 侧仍是垃圾（比 overnight 高 1.78%）
-    #   ⇒ ① bid/ask 有任一 <= 0  ⇒ 没报价
-    #      ② 价差 (ask-bid)/mid > STALE_SPREAD_MAX_PCT ⇒ 盘口不可用
-    #   两条合并后，18 只标的的实测分离度：可信侧最宽 0.77%（XLE），垃圾侧最窄 1.29%（VGT），
-    #   阈值 1.0% 正好卡在中间。
+    # 🔴 [2026-12-14 东哥拍板·最终版·覆盖 12-09 旧判据] 美股 5×23h + EARLY 全时段
+    #   交易、无"非交易时段"、所有美股 ETF 任何时刻都有价。EARLY 时段 snapshot 普遍
+    #   给 0/0 或单边 0，但 ORDER_BOOK 有真实价 ⇒ **美股 snapshot 完全不判残档**，
+    #   "有没有价"由 ORDER_BOOK 取价结果(get_prices 里 bid>0 or ask>0 才存)决定。
+    #   非美股保留 12-09 快照判据（双边全无 / 价差超阈值）。
+    #   —— 以下为 12-09 旧实测留档，勿据此恢复对美股的判据：
+    #   形态 A（14:59 北京）：snapshot bid=ask=0，ORDER_BOOK 却给 167.65/172.86
+    #   形态 B（17:58 北京）：snapshot 168.21/171.20，bid 真、ask 垃圾（高 overnight 1.78%）
     #
     # 成本：get_market_snapshot 不占订阅额度、支持批量，且这里按 STALE_CHECK_INTERVAL 节流，
     #   正常标的 60s 才问一次，不构成负担。
@@ -669,14 +669,24 @@ class FutuReader:
                 ap = float(row.get('ask_price') or 0)
             except (TypeError, ValueError):
                 continue
-            # 判据 ①：任一侧没有报价
-            stale = (bp <= 0 or ap <= 0)
+            # 🔴 [2026-12-14 东哥拍板·最终版] 美股 5×23h + EARLY 全时段交易，
+            #   不存在"非交易时段"，所有美股 ETF 任何时刻都有报价。EARLY 段 snapshot
+            #   普遍返回 bid=ask=0 或单边 bid/ask=0，但 ORDER_BOOK 里才有真实价
+            #   （实证 09:25 XBI snapshot=0/0、ORDER_BOOK bid=157.13）。
+            #   ⇒ 对美股标的，**snapshot 不再判残档、不再剔除盘口**：
+            #     "有没有价"交给 ORDER_BOOK 实际取价结果决定（get_prices 里 bid>0 or ask>0
+            #     才写 self.prices），snapshot 仅作观测，不参与 stale 判定。
+            #     下单侧 safety 自有 bid/ask 双价门槛兜底（ask=0 自然下不了单）。
+            #   非美股（港股等）保留原 snapshot 判据，行为不变。
             spread_pct = 0.0
-            if not stale:
+            if bp > 0 and ap > 0:
                 mid = (bp + ap) / 2.0
                 spread_pct = ((ap - bp) / mid * 100.0) if mid > 0 else 0.0
-                # 判据 ②：价差宽到不可能是真实盘口（见 STALE_SPREAD_MAX_PCT 的实测依据）
-                if spread_pct > self.STALE_SPREAD_MAX_PCT:
+            if str(code).upper().startswith('US.'):
+                stale = False  # 美股：snapshot 仅供观测，绝不据此剔除
+            else:
+                stale = (bp <= 0 and ap <= 0)
+                if not stale and spread_pct > self.STALE_SPREAD_MAX_PCT:
                     stale = True
             was = self._book_stale.get(code)
             self._book_stale[code] = stale
@@ -750,7 +760,13 @@ class FutuReader:
                 return (None, None, 0, 0, [], [])
             bid_list = ob.get('Bid') or []
             ask_list = ob.get('Ask') or []
-            if not bid_list or not ask_list:
+            # 🔴 [2026-12-14 东哥拍板] 美股 5×23h+EARLY 全时段交易，EARLY 常见单边盘口：
+            #   实测 RSPH 只有 bid=39/ask 全 0、DBB 只有 ask=22.22/bid 全 0、BCD 只有 ask=38.25。
+            #   旧逻辑要求 bid_list 与 ask_list 同时非空、且解析后两边都有效档，单边一律返回全 None
+            #   ⇒ 这三只永远进不了 self.prices ⇒ 16 只基金篮子缺活价整只跳过实时估值。
+            #   新逻辑：任一边有有效档即可返回（另一边给 0）；有价的那侧供估值用。
+            #   下单侧 safety 由各自 bid/ask 双价门槛兜底（ask=0 自然下不了单），此处不越权。
+            if not bid_list and not ask_list:
                 return (None, None, 0, 0, [], [])
             # [AI-2026-08-17] 多档解析：每档 [price, vol]，过滤无效价，截断到 max_levels
             bid_levels = []
@@ -769,11 +785,19 @@ class FutuReader:
                 v = float(row[1]) if len(row) > 1 else 0.0
                 if p > 0:
                     ask_levels.append([p, v])
-            if not bid_levels or not ask_levels:
+            if not bid_levels and not ask_levels:
                 return (None, None, 0, 0, [], [])
-            b0 = bid_levels[0]
-            a0 = ask_levels[0]
-            return (b0[0], a0[0], b0[1], a0[1], bid_levels, ask_levels)
+            # 单边有价即返回：缺失的那侧用 0 占位（bid=0 表示只有卖盘、ask=0 表示只有买盘）。
+            b0 = bid_levels[0] if bid_levels else None
+            a0 = ask_levels[0] if ask_levels else None
+            return (
+                b0[0] if b0 else 0.0,
+                a0[0] if a0 else 0.0,
+                b0[1] if b0 else 0.0,
+                a0[1] if a0 else 0.0,
+                bid_levels,
+                ask_levels,
+            )
         except TimeoutError:
             # [AI-2026-08-26] 请求超时=连接半开，上抛给 get_prices 统一清 ctx 重连，
             # 避免 34 标的逐个连环超时（10s×34=340s）拖死估值线程。

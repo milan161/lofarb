@@ -29,7 +29,7 @@
         <span
           style="font-size: 11px; color: #8f9d90; flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
           title="合约按 YYMM 排（如 2611/2612/2701）；Brent 同月敞口以同月 CL 价跨品种对冲，并入对应 CL 行（标「Brent同月」）。弹窗打开期间每 20 秒自动刷新，关闭即停。"
-        >合约按 YYMM 排序；Brent 同月以同月 CL 跨品种对冲（标「Brent同月」）；每 20 秒自动刷新，关闭即停。</span>
+        >合约按 YYMM 排序；默认对冲合约 = WTI 敞口最大月（标「本月对冲」），近月只作对照；Brent 同月以同月 CL 跨品种对冲（标「Brent同月」）；每 20 秒自动刷新，关闭即停。</span>
       </div>
 
       <!-- 基础数据条：β/基准日/基准静态估值 对所有合约相同，只显示一次 -->
@@ -60,6 +60,14 @@
         </template>
       </div>
 
+      <!-- 本月实盘对冲合约（= WTI 敞口最大月，非近月） -->
+      <div v-if="hedgeMonth" style="font-size: 12px; color: #16786a; background: #ecfeff; border-left: 3px solid #5fa3b5; padding: 6px 10px; margin-bottom: 8px;">
+        本月实盘对冲合约 = <b>CL {{ hedgeMonth }}（{{ contractMonthLabel(hedgeMonth) }}）</b>
+        <template v-if="hedgeMonthWeight != null">，占 WTI 书 <b>{{ hedgeMonthWeight }}%</b></template>
+        —— WTI 敞口最大月，已取代近月成为默认；近月
+        <b>CL {{ frontMonth }}</b> 无任何腿持有、到期即滚，只作曲线锚点与对照。
+      </div>
+
       <!-- 全合约对比表 -->
       <NTable :single-line="false" size="small" style="margin-bottom: 8px;">
         <thead>
@@ -76,8 +84,17 @@
           <tr v-for="k in contractKeys" :key="k">
             <td style="font-weight: bold; white-space: nowrap;">
               <NTooltip trigger="hover" placement="top-start">
+                <!-- 🔴 [2026-12-13 修复] NTooltip 的 #trigger **必须只有一个根节点**：
+                     之前把「本月对冲/近月」两个 span 与合约名并排放在 slot 里，
+                     naive-ui 报 slot[trigger] should have exactly one child → vueuc follower 抛错，
+                     整段渲染中断 ⇒ 弹窗体变空、右上角 X 也关不掉（20 秒轮询一刷新就复现）。
+                     解法：外面包一个 inline-flex 的 span 当唯一根，徽标放里面。 -->
                 <template #trigger>
-                  <span style="color: #2f6f8f; cursor: pointer; text-decoration: underline dotted #a8c6d1;" @click="openCompareModal(k)">CL {{ k }}（{{ contractMonthLabel(k) }}<span v-if="brentMonthSet.has(k)" style="color: #d85a30;"> · Brent同月</span>）</span>
+                  <span style="display: inline-flex; align-items: center;">
+                    <span style="color: #2f6f8f; cursor: pointer; text-decoration: underline dotted #a8c6d1;" @click="openCompareModal(k)">CL {{ k }}（{{ contractMonthLabel(k) }}<span v-if="brentMonthSet.has(k)" style="color: #d85a30;"> · Brent同月</span>）</span>
+                    <span v-if="k === hedgeMonth" style="margin-left: 6px; font-size: 10px; padding: 0 4px; border-radius: 3px; background: #16786a; color: #fff; font-weight: 700;">本月对冲</span>
+                    <span v-else-if="k === frontMonth" style="margin-left: 6px; font-size: 10px; color: #8f9d90;">近月</span>
+                  </span>
                 </template>
                 3个原油LOF对比（160723 / 161129 / 501018 同合约月套利对比，点击进入）
               </NTooltip>
@@ -114,7 +131,7 @@
       <div style="font-size: 13px; font-weight: bold; margin: 8px 0 6px;">CL / BZ 冻结价（ARM 采样，分母）</div>
       <div style="font-size: 11px; color: #8f9d90; margin-bottom: 6px;">
         0230 = 东京 TSE 收盘（15:30 JST，仅 501018 日本腿用）；1130 = LSE 收盘；1430 = CME 结算；1600 = NYSE 收盘。
-        BZ = Brent 近月连续（新浪 hf_OIL），<b>不分合约月</b>，仅 Brent 腿（BNO/BRNT/BRNG）的 HRV 分母用（对应静态表「HRV@CL+BZ」列）；CL 各列口径不变。
+        BZ = Brent 近月连续（新浪 hf_OIL），<b>不分合约月</b>，仅 Brent 腿（BNO/BRNT/BRNG）的 HRV 分母用——历史表「T-1 HRV @CL+BZ真实月」列里，Brent 分月冻点缺失的腿就是回落用这个价；CL 各列口径不变。
       </div>
       <NTable :single-line="false" size="small" style="margin-bottom: 8px;">
         <thead>
@@ -339,6 +356,27 @@ const fetchExposure = async () => {
 // —— 展示派生（逻辑全在 utils/oilHrv，本组件不重算口径）——
 const isIndia = computed(() => valuation.value?.valuation_kind === 'india')
 const contractKeys = computed(() => contractKeysOf(valuation.value))
+// [2026-12-13 东哥定] 默认对冲合约 = WTI 敞口最大月（hedge_plan 权重最大项），**不再取近月**。
+//   原因：近月 CL2701 没有任何一条腿持有（501018 的 WTI 书在 2702/2703/2704/2705），
+//   拿近月当默认 ⇒ 单月对冲误差算的是"没人持有的月"，与实盘空单对不上。
+//   近月行仍保留（价格/冻点是曲线锚点），但只作对照，标「近月」。
+const hedgeMonth = computed<string>(() => {
+  const hp = hedgeExposure.value?.hedge_plan
+  if (!hp?.months?.length) return ''
+  let best = '', bw = -1
+  ;(hp.months as string[]).forEach((m, i) => {
+    const w = Number((hp.weights || [])[i] ?? 0)
+    if (w > bw) { bw = w; best = m }
+  })
+  return best
+})
+const hedgeMonthWeight = computed<number | null>(() => {
+  const hp = hedgeExposure.value?.hedge_plan
+  if (!hp || !hedgeMonth.value) return null
+  const i = (hp.months as string[]).indexOf(hedgeMonth.value)
+  return i >= 0 ? Number((hp.weights || [])[i] ?? 0) : null
+})
+const frontMonth = computed<string>(() => contractKeys.value[0] || '')
 const cData = (k: string): HrvContract | null => cDataOf(valuation.value, isIndia.value, k)
 const firstContract = computed(() => firstContractOf(valuation.value, isIndia.value))
 // [2026-12-06 东哥需求] BZ（Brent 近月连续）冻点：后端按基准日取，三只原油基金篮子均含

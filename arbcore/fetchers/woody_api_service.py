@@ -316,13 +316,17 @@ class WoodyAPIService:
                     price = float(etf_info.get('price', 0))
                     est_price = float(etf_info.get('est_price', 0)) if etf_info.get('est_price') else 0.0
                     ratio = float(etf_info.get('ratio', 0))
-                    
+
                     # [AI-2026-06-29] 修复：移除 clean_etf.startswith('^') 限制，
                     # 使非^符号（GLD/SLV/USO等）的 price/est_price 也能写入 usa_etf_daily_prices
                     # 这些是真实的 ETF 市场价格（区别于顶层 netvalue 是 NAV）
-                    if price > 0: 
+                    # 🔴 [2026-12-13 东哥定 · 回退] 曾在此拦截 LSE 两腿(`CRUD.L`/`BRNT.L`)的
+                    #   price/est_price。东哥澄清：`.L` 只是 woody 写入的**篮子权重**符号，
+                    #   价格行对它无用 —— hsv/hrv 只读无后缀 `CRUD`/`BRNT`（腾讯源）。
+                    #   ⇒ 不拦、不改、不删，woody 保持原样（两源同值 15.35/15.353，互不影响）。
+                    if price > 0:
                         db.upsert_usa_etf_price(date=b_date, symbol=clean_etf, price=price)
-                    
+
                     if est_price > 0 and e_date:
                         db.upsert_usa_etf_price(date=e_date, symbol=clean_etf, price=est_price)
                         

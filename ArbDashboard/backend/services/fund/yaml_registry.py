@@ -201,6 +201,8 @@ _HOLDING_KIND_READY = False
 _HOLDING_KIND_SEED = {
     "501018": "oil", "160723": "oil", "161129": "oil",  # 三原油
     "164824": "india",                                   # 工银印度
+    # [2026-12-13 东哥拍板] QDII日本两只 LOF 进持仓穿透（底层 1320/1346 日本ETF单腿折算）
+    "159866": "japan", "513880": "japan",
 }
 
 

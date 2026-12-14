@@ -95,13 +95,22 @@ def _simplify_oil_contracts(contracts: dict) -> dict:
     return out
 
 
-def _oil_mixed_valuation(contracts: dict, hedge_plan: dict) -> dict | None:
+def _oil_mixed_valuation(contracts: dict, hedge_plan: dict,
+                         d: dict | None = None) -> dict | None:
     """混合估值（WTI 动态加权）：V_mix = Σ(weights[i]% × months[i].hrv)。
 
-    口径与本机 HoldingAnalysis.vue 的 mixedValuation/mixedPremium 完全一致（东哥 2026-09-23 拍板上 H5）：
-    仅当 hedge_plan 存在且每个月都取到估值时返回，否则 None（不兜底）。
-    混合溢价 = LOF 现价 / V_mix − 1（LOF 价取任一合约行的同一市价，与三合约行同口径）。
+    [2026-12-12 东哥拍板 S3] 优先用后端 `hrv_leg`（逐腿**真实合约月**加权，含 Brent 分月），
+    它是新增的生产主口径；`hrv_leg` 缺失（基金无穿透配置/快照过期）时才退回旧的
+    「按 hedge_plan 两个月加权」算法。返回结构保持兼容，另加 source 便于前端区分。
     """
+    if d and d.get("hrv_leg"):
+        mix = {"hrv": round(float(d["hrv_leg"]), 4), "source": "leg_month",
+               "stale": bool(d.get("hrv_leg_stale")),
+               "missing": d.get("hrv_leg_missing"),
+               "legs": d.get("hrv_leg_legs")}
+        if d.get("hrv_leg_premium") is not None:
+            mix["realtime_premium"] = d["hrv_leg_premium"]
+        return mix
     if not hedge_plan or not hedge_plan.get("months") or not hedge_plan.get("weights"):
         return None
     months, weights = hedge_plan["months"], hedge_plan["weights"]
@@ -162,7 +171,12 @@ def _collect_oil_rt_funds():
                     "selected_contract": d.get("selected_contract"),
                     "active_contracts": d.get("active_contracts"),
                     "hedge_plan": hedge_plan,
-                    "mixed_valuation": _oil_mixed_valuation(contracts, hedge_plan),
+                    "mixed_valuation": _oil_mixed_valuation(contracts, hedge_plan, d),
+                    "hrv_leg": d.get("hrv_leg"),
+                    "hrv_leg_premium": d.get("hrv_leg_premium"),
+                    "hrv_leg_stale": d.get("hrv_leg_stale"),
+                    "hrv_leg_missing": d.get("hrv_leg_missing"),
+                    "hrv_leg_legs": d.get("hrv_leg_legs"),
                     "status": "ok",
                     "contracts": contracts,
                 }

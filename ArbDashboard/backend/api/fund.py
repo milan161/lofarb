@@ -181,6 +181,41 @@ def get_fund_holding_recalc_detail(code: str, period: str = "2026H1", start: str
         return {"status": "error", "message": str(e)}
 
 
+@router.get("/api/fund/{code}/hedge-beta")
+def get_fund_hedge_beta(code: str, limit: int = 60):
+    """[2026-12-13 东哥定] 对冲备忘录：读 hedge_beta_daily 的逐日留痕。
+
+    只读取本机主库（本机为该表权威；已镜像同步到 ARM，两侧端点均读本地表）。
+    返回：日期 / 空单合约月 / 默契度β(回归弹性+样本+r²) / 份每手 / 口径 / 快照过期标记。
+    无数据返回空 rows（非原油基金会走这里），前端据此隐藏入口。
+    """
+    try:
+        db = get_container().root_db_path
+        con = sqlite3.connect(db, timeout=15)
+        con.row_factory = sqlite3.Row
+        try:
+            # 表可能尚未在 ARM 建出（旧库），缺表按空数据处理，不报错
+            exist = con.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='hedge_beta_daily'"
+            ).fetchone()[0]
+            if not exist:
+                return {"status": "ok", "data": {"rows": [], "count": 0}}
+            rows = con.execute(
+                "SELECT date,hedge_symbol,hedge_month,hedge_variety,"
+                "beta_ret,beta_ret_n,beta_ret_r2,beta_ret_reason,"
+                "beta_qty,qty_basis,qty_multiplier,hrv_hm,stale "
+                "FROM hedge_beta_daily WHERE fund_code=? ORDER BY date DESC LIMIT ?",
+                (code, max(1, min(int(limit), 300))),
+            ).fetchall()
+            out = [dict(r) for r in rows]
+            return {"status": "ok", "data": {"rows": out, "count": len(out)}}
+        finally:
+            con.close()
+    except Exception as e:
+        logger.error(f"hedge-beta 失败: {e}")
+        return {"status": "error", "message": str(e)}
+
+
 @router.post("/api/fund/{code}/sync-oil-static")
 async def sync_oil_static_api(code: str):
     """[AI-2026-09-23 B方案] 手动触发 本地←ARM 拉取原油三基金 holding_static_val（pull_oil_static_from_arm）。
@@ -213,10 +248,13 @@ def get_fund_holding_realtime(code: str):
     """
     try:
         # [2026-11-28 东哥定] 按 holding_kind 分支HRV 算法：
-        #   india → GIFT Nifty 快照；其余（oil/未标注）→ 原新浪 CL 期货口径，行为不变。
+        #   india → GIFT Nifty 快照；japan → 底层日本ETF单腿折算（12-13）；
+        #   其余（oil/未标注）→ 原新浪 CL 期货口径，行为不变。
         _kind = _holding_kind_of_fund(code)
         if _kind == "india":
             data = get_container().holding_service.get_realtime_valuation_india(code)
+        elif _kind == "japan":
+            data = get_container().holding_service.get_realtime_valuation_japan(code)
         else:
             data = get_container().holding_service.get_realtime_valuation(code)
         # [AI-2026-11-25 东哥需求] 本机 base_date 落后时后台自愈（从 ARM 补拉 hsv）。

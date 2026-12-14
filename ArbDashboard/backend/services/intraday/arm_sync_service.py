@@ -411,3 +411,5 @@ def trigger_sync_async(fund_codes=None):
         sync_arm_intraday_to_local(fund_codes)
     t = threading.Thread(target=_run, daemon=True)
     t.start()
+
+

@@ -650,7 +650,7 @@ class DashboardAggregatorMixin:
         返回 {ok, arm_missing, date, points:[{t, price, v1, v2}]}：
           - v1/v2 按基金类型 + curve 在后端组装（口径逻辑只此一处，前端只画）：
               * 商品 161226/159985：v1=参考溢价(price/rt_val−1)、v2=官方溢价(price/off_val−1)
-              * 日本 5 只：v1=溢价(price/rt_val−1)、v2=None（单线）
+              * 日本 5 只：[12-13 东哥定] v1=open_premium、v2=close_premium（砸单开/平双档，季报持仓口径，与原油/印度同款；原 v2=None 单线作废）
               * 黄金/QDII欧美：v1=open_premium、v2=close_premium（ETF safe/peg 双档）
               * 三原油+164824：图1 读 woody_* 列、图2 读原 open/close_premium（HRV：CL 三档/GIFT）
           - arm_missing=True：基金不在 ARM 采集白名单 → 前端显示「ARM未采集」空白，不造假。
@@ -759,8 +759,13 @@ class DashboardAggregatorMixin:
                         _v1 = (float(_p) / float(r[2]) - 1) * 100 if r[2] and float(r[2]) > 0 else None
                         _v2 = (float(_p) / float(r[3]) - 1) * 100 if r[3] and float(r[3]) > 0 else None
                     elif _is_jp:
-                        _v1 = (float(_p) / float(r[2]) - 1) * 100 if r[2] and float(r[2]) > 0 else None
-                        _v2 = None
+                        # [2026-12-13 东哥定] 日本四只补齐绿色平仓线：与原油/印度 holding 曲线同款双档。
+                        #   open_premium = LOF卖一/Safe−1（砸单开仓，红）；close_premium = LOF买一/Peg−1（砸单平仓，绿）。
+                        #   两列由 sampler 用季报 nav × NK 期货盘口 safe/peg 落库（自己的持仓穿透口径），
+                        #   与 woody 的 woody_open/woody_close 严格分离——本页 curve='holding' 只读 open/close_premium。
+                        #   原实现 v2=None（早期当单线）导致绿线缺失，实测四只 close_premium 各 1034/1037 点齐全。
+                        _v1 = float(r[4]) if r[4] is not None else None
+                        _v2 = float(r[5]) if r[5] is not None else None
                     elif _woody_split:
                         # [2026-12-08 东哥拍板] 图1详情弹窗对四只穿透基金走 woody 口径（USO/INDA），
                         # 读 sampler 额外落的 woody 三列；woody_open=LOF卖一/Safe−1、woody_close=LOF买一/Peg−1。
@@ -855,7 +860,10 @@ class DashboardAggregatorMixin:
             #   [2026-12-08] 缓存 key 已合并为 '__all__'，必须算全量才能在所有 tab 间共享。
             funds_df = pd.read_sql_query(
                 # [AI-2026-09-23] paused_exempt 列随分类级暂停功能删除已废弃（仅保留表结构兼容），不再读取
-                "SELECT fund_code, fund_name, category, related_index, pos_ratio, idx_code, idx_name FROM unified_fund_list",
+                # [2026-12-14 东哥拍板] 带出 paused：暂停基金（主动取消订阅）实时估值列显示「暂取消订阅」，
+                #   而非笼统「无取价源」。paused=1 的基金不进富途订阅白名单，取不到价是预期行为。
+                "SELECT fund_code, fund_name, category, related_index, pos_ratio, idx_code, idx_name, "
+                "COALESCE(paused, 0) AS paused FROM unified_fund_list",
                 conn
             )
 
@@ -1791,6 +1799,9 @@ class DashboardAggregatorMixin:
                             if current_fx and current_fx > 0:
                                 # 获取实时 ETF 价格
                                 current_etfs = {}
+                                # [2026-12-14 东哥拍板 C] 统计篮子里用 ask 兜底的成分数（EARLY 单边卖盘）。
+                                #   >0 则本只基金 rt_val 含 ask 口径，透传前端显示「ask」小字。
+                                _ask_fallback_count = 0
                                 if self.market_data_service:
                                     portfolio = fund_cfg.get('valuation_portfolio', [])
                                     from arbcore.utils.market_calendar import symbol_to_exchange, is_trading_day
@@ -1836,10 +1847,17 @@ class DashboardAggregatorMixin:
                                         if q:
                                             _q_bid = _scalar_level(q.get('bid'))
                                             _q_price = q.get('price')
+                                            _q_ask = _scalar_level(q.get('ask'))
                                             if _q_bid and _q_bid > 0:
                                                 current_etfs[sym_base] = _q_bid
-                                            elif _q_price:
+                                            elif _q_price and _q_price > 0:
                                                 current_etfs[sym_base] = _q_price
+                                            elif _q_ask and _q_ask > 0:
+                                                # [2026-12-14 东哥拍板 C] 美股 EARLY 单边卖盘（bid=0、ask>0）时
+                                                #   用卖一 ask 估值，替代原先整只被门禁判缺价。打标记 rt_val_basis=ask
+                                                #   透传前端显示「ask」小字，明确告知该估值口径非买一 bid，避免误导下单。
+                                                current_etfs[sym_base] = _q_ask
+                                                _ask_fallback_count += 1
                                     # [2026-07-30 FIX] 实时估值必须每个"去重基准标的"都有活价：
                                     # 区域后缀(^GLD-EU 等)会折叠到基础代码(GL D)取价，current_etfs 的 key 数恒等于去重基准数，
                                     # 故按"去重基准数"而非组合长度判定；否则含区域后缀的基金会因 key 数永远少于 portfolio 长度
@@ -1855,6 +1873,10 @@ class DashboardAggregatorMixin:
                                     val_res = res.get('rt_val') if res else None
                                     if val_res and val_res > 0:
                                         metrics['rt_val'] = round(val_res, 4)
+                                        # [2026-12-14 东哥拍板 C] ask 兜底标记的 rt_val才有意义：
+                                        #   篮子含 ask 成分才标 ask，供前端估值数字旁显示「ask」小字。
+                                        if _ask_fallback_count > 0:
+                                            metrics['rt_val_basis'] = 'ask'
                                         # 重新计算溢价率
                                         if metrics.get('lof_ask1'):
                                             metrics['rt_premium'] = round((metrics['lof_ask1'] / metrics['rt_val'] - 1) * 100, 3)
@@ -2115,10 +2137,26 @@ class DashboardAggregatorMixin:
                 )
                 fund_dict['rt_status'] = _rt_st
                 fund_dict['rt_status_text'] = _rt_txt
+                # [2026-12-14 东哥拍板] 两类「无取价源」细化为专属文案（仅 rt_val 为空时标注）：
+                #   ① paused=1 = 东哥主动取消订阅（不进富途白名单），显示「暂取消订阅」，不是故障；
+                #   ② QDII 欧系期货（513080 等）缺 CAC/FDAX 期货锚点采样，显示「缺行情」。
+                #   优先级：残档(报价污染) > 这两类 > 通用 no_quote；残档升级在下方覆盖本结果。
+                if _rt_st != 'ok':
+                    if bool(fund.get('paused', 0)):
+                        fund_dict['rt_status'] = 'unsubscribed'
+                        fund_dict['rt_status_text'] = '暂取消订阅'
+                    elif code in EUR_FUND_CODES:
+                        fund_dict['rt_status'] = 'missing_quote'
+                        fund_dict['rt_status_text'] = '缺行情'
                 # [2026-12-11 东哥拍板] 缺价原因细化：若该基金篮子/标的里有富途残档标的，
                 #   rt_status 升为 futu_stale，前端单元格直接显示「报价污染」短标签，
                 #   不再笼统说「无」。优先级高于 no_quote（残档是缺价的确切根因）。
                 #   仅 rt_val 为空时标注；有值时 _rt_blank_reason 返回 ok，不动。
+                # 🔴 [2026-12-14 东哥拍板] 删除"美股常规时段之外=休市"的误判门槛：
+                #   美股 5×23h + EARLY 全时段交易、不存在非交易时段；且 futu_reader 残档闸门
+                #   已同步改为"双边全无才算残档、EARLY 单边 bid 放行"（不再误剔）。
+                #   故这里恢复无条件升级——真被判残档的只可能是双边全无的坏源，
+                #   显示「报价污染」属实。此前 _us_regular_session_now() 门槛已废。
                 if _rt_st != 'ok' and _futu_stale_syms:
                     _stale_hit = [s for s in _rt_syms if str(s).strip().upper() in _futu_stale_syms]
                     if _stale_hit:

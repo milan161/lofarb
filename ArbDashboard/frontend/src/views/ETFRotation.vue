@@ -230,6 +230,7 @@ function groupFunds(groupId: number): any[] {
     ...fundDataMap.value[f.code] || {},
     _price: fundDataMap.value[f.code]?.price || 0,
     _rt_val: fundDataMap.value[f.code]?.rt_val || 0,
+    _rt_val_basis: fundDataMap.value[f.code]?.rt_val_basis || null,
     _rt_premium: fundDataMap.value[f.code]?.rt_premium || null,
     _rt_status: fundDataMap.value[f.code]?.rt_status || null,
     _rt_status_text: fundDataMap.value[f.code]?.rt_status_text || null,
@@ -264,7 +265,19 @@ function getPremiumColor(premium: number | null): string {
 // [2026-12-12 东哥定] 实时估值空值短标签与主看板 Dashboard.vue 逐字一致：
 //   周末/节假日显示「休」，不再显示用户看不懂的「无基准」；技术原因放 hover。
 function rtValCell(row: any) {
-  if (row._rt_val > 0) return h('span', { class: 'mono' }, row._rt_val.toFixed(4))
+  if (row._rt_val > 0) {
+    // [2026-12-14 东哥拍板 C] EARLY 单边卖盘用卖一 ask 估值，估值旁标橙色「ask」小字。
+    if (row._rt_val_basis === 'ask') {
+      return h('span', { class: 'mono' }, [
+        row._rt_val.toFixed(4),
+        h('span', {
+          style: 'font-size:9px;color:#ea580c;margin-left:2px;',
+          title: '买一盘口缺失（EARLY 单边卖盘），本估值按卖一 ask 价计算，非买一 bid 口径'
+        }, 'ask')
+      ])
+    }
+    return h('span', { class: 'mono' }, row._rt_val.toFixed(4))
+  }
   const st = row._rt_status || ''
   const why = row._rt_status_text || ''
   let label = '-'
@@ -280,6 +293,14 @@ function rtValCell(row: any) {
   } else if (st === 'futu_stale') {
     label = '报价污染'
     color = '#f59e0b'
+  } else if (st === 'unsubscribed') {
+    label = '暂取消订阅'
+    color = '#9ca3af'
+    title = `${why} · 已主动暂停行情订阅，非故障`
+  } else if (st === 'missing_quote') {
+    label = '缺行情'
+    color = '#9ca3af'
+    title = `${why} · 缺少对应股指期货行情，非链路故障`
   } else if (st === 'no_quote' || st === 'unknown') {
     label = '无取价源'
     color = '#f59e0b'

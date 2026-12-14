@@ -10,6 +10,8 @@
                 <component :is="Component" />
               </keep-alive>
             </router-view>
+            <!-- [AI-2026-12-13 东哥需求] 右下角提醒中心（替代 Telegram bot 巡逻；无事静默） -->
+            <OpsAlertDock />
           </n-dialog-provider>
         </n-notification-provider>
       </n-message-provider>
@@ -28,6 +30,7 @@ import {
   NLoadingBarProvider
 } from 'naive-ui'
 import type { GlobalThemeOverrides } from 'naive-ui'
+import OpsAlertDock from './components/shared/OpsAlertDock.vue'
 
 // 获取持久化的主题色，默认蓝色
 const savedColor = localStorage.getItem('theme_color') || '#2f6f8f'

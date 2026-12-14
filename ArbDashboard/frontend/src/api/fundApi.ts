@@ -95,6 +95,14 @@ export function getFundHoldingRecalcDetail(code: string, period: string = '2026H
   })
 }
 
+/** [2026-12-13] 对冲备忘录：读 hedge_beta_daily 逐日留痕（空单月/β/份手） */
+export function getFundHedgeBeta(code: string, limit: number = 60) {
+  return client.get(`/api/fund/${code}/hedge-beta`, {
+    params: { limit, _: Date.now() },
+    headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache', Expires: '0' },
+  })
+}
+
 /** B方案：手动触发 本地←ARM 拉取原油三基金 holding_static_val */
 export function syncOilStatic(code: string) {
   return client.post(`/api/fund/${code}/sync-oil-static`)

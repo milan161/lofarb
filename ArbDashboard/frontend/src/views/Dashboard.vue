@@ -435,6 +435,16 @@ const allColumns: DataTableColumns<any> = [
               title: '期货官方收盘结算数据截止日（当日官方行未入库，暂用最近交易日）'
             }, '截至 ' + String(asof).slice(5)),
           ])
+        } else if (row.rt_val_basis === 'ask') {
+          // [2026-12-14 东哥拍板 C] EARLY 单边卖盘（买一 bid 缺失）时用卖一 ask 估值，
+          //   估值数字旁标橙色「ask」小字，明确口径非买一 bid，避免拿卖价估值误导下单。
+          top = h('span', { class: cellCls, onClick, title: tip }, [
+            row.rt_val.toFixed(4),
+            h('span', {
+              style: 'font-size:9px;color:#ea580c;margin-left:2px;',
+              title: '买一盘口缺失（EARLY 单边卖盘），本估值按卖一 ask 价计算，非买一 bid 口径'
+            }, 'ask')
+          ])
         } else {
           top = h('span', { class: cellCls, onClick, title: tip }, row.rt_val.toFixed(4))
         }
@@ -465,6 +475,18 @@ const allColumns: DataTableColumns<any> = [
             class: cellCls, style: 'color:#f59e0b;font-size:10px;white-space:nowrap;', onClick,
             title: `${stTxt} · 富途给了不合理的报价（篮子成分价差超阈值）被残档闸门剔除，非休市、非链路故障`
           }, '报价污染')
+        } else if (st === 'unsubscribed') {
+          // [2026-12-14 东哥拍板] paused=1 = 主动取消订阅（不进富途白名单），非故障，灰色。
+          top = h('span', {
+            class: cellCls, style: 'color:#9ca3af;font-size:10px;white-space:nowrap;', onClick,
+            title: `${stTxt} · 已主动暂停该基金的行情订阅，恢复订阅后自动显示实时估值，非故障`
+          }, '暂取消订阅')
+        } else if (st === 'missing_quote') {
+          // [2026-12-14 东哥拍板] QDII 欧系期货（513080 法国CAC 等）缺期货锚点采样，非链路故障。
+          top = h('span', {
+            class: cellCls, style: 'color:#9ca3af;font-size:10px;white-space:nowrap;', onClick,
+            title: `${stTxt} · 缺少对应的欧系股指期货行情（锚点/现价未采到），采样恢复后自动显示`
+          }, '缺行情')
         } else if (st === 'no_quote' || st === 'unknown') {
           // [2026-12-11 东哥拍板] 「无」和「?」合并为「无取价源」：用户看板前不该看到天书符号，
           //   两类本质都是「系统没拿到价且说不清为什么」，统一标签、少一层困惑；
