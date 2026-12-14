@@ -215,5 +215,44 @@ class TestETFRotationValuation(unittest.TestCase):
         self.assertIsNone(f1206['premium'])
 
 
+class TestPostClosePremiumOfficialClose(unittest.TestCase):
+    """[2026-12-14 东哥拍板] 盘后 rt_premium = DB 官方收盘价 / 15:00估值 − 1；盘中不动。"""
+
+    def _rows(self):
+        return [
+            {'fund_code': '162411', 'price': 0.837, 'rt_val': 0.8233,
+             'rt_premium': 1.664, 'lof_ask1': 0.837, 'rt_premium_basis': 'ask'},
+            {'fund_code': '513350', 'price': 1.148, 'rt_val': 1.1040, 'rt_premium': None},
+            {'fund_code': '159518', 'price': 1.085, 'rt_val': 1.0526, 'rt_premium': None},
+            {'fund_code': 'NO_CLOSE', 'price': None, 'rt_val': 1.0, 'rt_premium': None},
+        ]
+
+    def test_盘后统一按官方收盘价并打标记(self):
+        from unittest.mock import patch
+        from services.realtime_freeze import apply_post_close_premium_from_official_close
+        rows = self._rows()
+        with patch('services.realtime_freeze.datetime') as mock_dt:
+            mock_dt.now.return_value.hour = 19
+            apply_post_close_premium_from_official_close(rows)
+        by = {r['fund_code']: r for r in rows}
+        self.assertAlmostEqual(by['162411']['rt_premium'], 1.664, places=3)
+        self.assertAlmostEqual(by['513350']['rt_premium'], 3.986, places=3)
+        self.assertAlmostEqual(by['159518']['rt_premium'], 3.078, places=3)
+        self.assertEqual(by['162411']['rt_premium_basis'], 'close')
+        self.assertIsNone(by['NO_CLOSE']['rt_premium'], "缺官方收盘价必须 fail-closed")
+
+    def test_盘中完全不改写(self):
+        from unittest.mock import patch
+        from services.realtime_freeze import apply_post_close_premium_from_official_close
+        rows = self._rows()
+        with patch('services.realtime_freeze.datetime') as mock_dt:
+            mock_dt.now.return_value.hour = 10
+            apply_post_close_premium_from_official_close(rows)
+        by = {r['fund_code']: r for r in rows}
+        self.assertAlmostEqual(by['162411']['rt_premium'], 1.664, places=3)
+        self.assertEqual(by['162411']['rt_premium_basis'], 'ask')
+        self.assertIsNone(by['513350']['rt_premium'])
+
+
 if __name__ == '__main__':
     unittest.main()

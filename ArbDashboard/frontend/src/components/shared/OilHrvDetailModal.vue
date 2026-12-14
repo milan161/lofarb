@@ -171,14 +171,23 @@
 
       <!-- 对冲穿透两表：静态估值(ETF市价) ≠ 对冲(期货月份匹配)，两个独立问题。交易端不传（东哥 11-26 定） -->
       <template v-if="showPenetration && hedgeExposure && hedgeExposure.etfs && hedgeExposure.etfs.length">
-        <div style="font-size: 13px; font-weight: bold; margin: 8px 0 6px;">底层 ETF → 实际持有合约月（穿透 · 季报权重 {{ hedgeExposure.report_period }} · 腿快照 as-of {{ hedgeExposure.as_of }}）</div>
+        <div style="font-size: 13px; font-weight: bold; margin: 8px 0 6px;">底层 ETF → 实际持有合约月（穿透 · 季报权重 {{ hedgeExposure.report_period }} · 腿快照 as-of {{ hedgeExposure.as_of }}）<span style="font-size: 10px; font-weight: 400; color: #8f9d90;"> · 角标「源 MM-DD」= 官网持仓基准日</span></div>
         <NTable :single-line="false" size="small" style="margin-bottom: 8px;">
           <thead>
             <tr><th>ETF</th><th>季报权重</th><th>结构 / 指数</th><th>当前持有合约</th><th>品种</th></tr>
           </thead>
           <tbody>
             <tr v-for="e in hedgeExposure.etfs" :key="e.etf">
-              <td style="font-weight: bold;">{{ e.etf }}<span v-if="e.pending" style="color: #b45309;"> *</span><span v-if="e.weight_source === 'exposure'" style="color: #b45309;" title="该标的在季报里没有，权重回落到敞口表副本列"> †</span></td>
+              <td style="font-weight: bold;">{{ e.etf }}<span v-if="e.pending" style="color: #b45309;"> *</span><span v-if="e.weight_source === 'exposure'" style="color: #b45309;" title="该标的在季报里没有，权重回落到敞口表副本列"> †</span><sup
+                v-if="sourceBadge(e)"
+                :title="sourceBadge(e)?.title"
+                :style="{
+                  fontSize: '9px', fontWeight: 400, marginLeft: '2px', padding: '0 3px',
+                  borderRadius: '3px', color: sourceBadge(e)?.color,
+                  background: sourceBadge(e)?.bg, border: '1px solid ' + sourceBadge(e)?.border,
+                  cursor: 'help', verticalAlign: 'super', whiteSpace: 'nowrap',
+                }"
+              >{{ sourceBadge(e)?.text }}</sup></td>
               <td>{{ e.weight_pct }}%</td>
               <td style="font-size: 11px; color: #6b7d70;">{{ e.structure }}</td>
               <td>
@@ -191,6 +200,9 @@
         </NTable>
         <div v-if="hedgeExposure.pending_nav_pct > 0" style="font-size: 11px; color: #b45309; margin-bottom: 12px;">
           * 标 {{ hedgeExposure.pending_nav_pct }}% 净值的 ETF（如 OILUSA：UBS CMCI 曲线多期限分散 swap，无「某个月」概念）未计入下方月份敞口。DBO 已于 2026-11-25 实测补腿（Feb27=2702），不再计入此项。
+        </div>
+        <div v-if="hedgeExposure.etfs.some(e => !!e.source_as_of && !!hedgeExposure.as_of && e.source_as_of < hedgeExposure.as_of)" style="font-size: 11px; color: #6b7d70; margin-bottom: 12px;">
+          <b style="color: #b45309;">源 MM-DD</b> = 官网持仓基准日（取核对留痕里的 as of），与上方「腿快照 as-of」（换月链写入日）是两套日期。1671（Simplex 月报）/1699（野村月度 xlsx）只能按月披露，常滞后 1~2 周，属正常；该日之前的月份以官网为准，之后按 roll 规则平移。鼠标悬停角标看来源与核对日。
         </div>
 
         <div style="font-size: 13px; font-weight: bold; margin: 8px 0 6px;">归一化对冲分布：该空哪个月（WTI 书占净值 {{ hedgeExposure.wti_book_nav_pct }}%，MCL 唯一能盖的部分）</div>
@@ -351,6 +363,33 @@ const fetchExposure = async () => {
     if (!r.ok) throw new Error(`HTTP ${r.status}`)
     hedgeExposure.value = unwrap(await r.json())
   } catch { hedgeExposure.value = null }
+}
+
+/**
+ * [2026-12-14 东哥拍板] 源基准日角标。
+ * 面板顶部那个 as-of 是 etf_contract_exposure 的腿快照日（换月链写入日），不是官网持仓日；
+ * 1671（Simplex 月报）与 1699（野村月度 xlsx）只能按月披露，官网基准日天然旧 1~2 周。
+ * 后端从 etf_holding_checks.note 的 "as of YYYY-MM-DD" 解析出 source_as_of 单独给，
+ * 这里只在拿得到时显示角标；拿不到（无留痕/解析不出）就什么都不画，不拿 as_of 顶替。
+ */
+const sourceBadge = (e: any) => {
+  const s = e?.source_as_of
+  if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return null
+  const legAsOf = hedgeExposure.value?.as_of || ''
+  // 只在官网基准日早于腿快照日时出角标：即月度/定期披露滞后的那几只（1671/1699）。
+  // 官网基准日不早于快照日（USO/BNO/OILK/03175/DBO 每日披露）就不画，避免无谓噪音。
+  if (!legAsOf || s >= legAsOf) return null
+  const sourceLabel = e.source_url ? String(e.source_url).split('/')[2] || '官网' : '官方披露'
+  const days = Math.round((new Date(legAsOf).getTime() - new Date(s).getTime()) / 86400000)
+  return {
+    text: `源 ${s.slice(5)}`,
+    color: '#b45309',
+    bg: '#fef3c7',
+    border: '#fcd34d',
+    title: `官网持仓基准日 as of ${s}（来源 ${sourceLabel}${e.source_verified_at ? '，核对于 ' + e.source_verified_at : ''}），比腿快照 as_of ${legAsOf} 早 ${days} 天\n` +
+      '这是官网/官方报告的持仓基准日；上方「腿快照 as-of」是换月链写入日，两者含义不同。' +
+      '月度披露滞后属正常：合约月以官网基准日为准，之后由 roll 链按规则平移。',
+  }
 }
 
 // —— 展示派生（逻辑全在 utils/oilHrv，本组件不重算口径）——

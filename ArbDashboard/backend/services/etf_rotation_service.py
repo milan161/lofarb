@@ -293,6 +293,8 @@ class ETFRotationService:
                 'rt_unavailable': _dash.get('rt_unavailable'),
                 # [2026-12-14 东哥拍板 C] 透传估值口径（ask=卖一兜底），前端在估值旁显示「ask」小字
                 'rt_val_basis': _dash.get('rt_val_basis'),
+                # [2026-12-14] 溢价口径：盘中=ask(卖一)，盘后=close(DB官方收盘价)，供排障/前端标注
+                'rt_premium_basis': _dash.get('rt_premium_basis'),
                 'type': ftype,
                 'group_id': gid,
                 'us_symbol': us_sym,

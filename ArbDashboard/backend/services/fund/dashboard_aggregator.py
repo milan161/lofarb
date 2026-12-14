@@ -16,7 +16,11 @@ import yaml
 from arbcore.calculators.valuation_data_engine import resolve_method
 from arbcore.calculators.unified_valuation import basket_valuation
 from arbcore.analysis.common import EUR_FUND_CODES
-from services.realtime_freeze import apply_post_close_price_convergence, apply_post_close_valuation
+from services.realtime_freeze import (
+    apply_post_close_price_convergence,
+    apply_post_close_valuation,
+    apply_post_close_premium_from_official_close,
+)
 from arbcore.utils.sina_throttle import throttle_sina_request as _throttle_sina_request
 
 from services.fund.http_clients import (
@@ -2102,6 +2106,8 @@ class DashboardAggregatorMixin:
                 #   si_premium 等其余列仍用 realtime_price 口径，不变。
                 if metrics.get('lof_ask1') and metrics.get('rt_val') and metrics['rt_val'] > 0:
                     metrics['rt_premium'] = round((metrics['lof_ask1'] / metrics['rt_val'] - 1) * 100, 3)
+                    # [2026-12-14] 口径标记：盘中=卖一砸单；盘后被 realtime_freeze 覆写为 close
+                    metrics['rt_premium_basis'] = 'ask'
                 # [AI-2026-12-06 修复] si_premium 实时溢价(SI) 休市空白：
                 #   原写法只用 realtime_price 作分子，但周末/盘后 quotes_dict 无实时价 ⇒ realtime_price=None
                 #   ⇒ si_val 虽已算出 1.0997，si_premium 仍恒 None（主看板「实时溢价(SI)」列显 '-'）。
@@ -2231,6 +2237,12 @@ class DashboardAggregatorMixin:
                 apply_post_close_valuation(result, self.db)
             except Exception as e:
                 logger.error(f"[盘后收敛] 估值收敛到15:00采样失败: {e}")
+            # [2026-12-14 东哥拍板] 盘后溢价统一用 DB 官方收盘价/已收敛估值，
+            #   不依赖盘中卖一（盘后常缺 ⇒ ETF轮动页空值）；盘中完全不动。
+            try:
+                apply_post_close_premium_from_official_close(result)
+            except Exception as e:
+                logger.error(f"[盘后收敛] 溢价改按官方收盘价计算失败: {e}")
 
             logger.debug(f"Dashboard数据生成完成，共 {len(result)} 只基金")
             _prof['valuation_done'] = _t.perf_counter()  # [埋点A] 估值循环段结束

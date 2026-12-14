@@ -510,6 +510,17 @@ const allColumns: DataTableColumns<any> = [
     title: '实时溢价', key: 'rt_premium', width: 80, align: 'center',
     render(row: any) {
       const makeTop = () => {
+        // [2026-12-14 东哥拍板] 盘后统一走后端按「DB官方收盘价/15:00估值」算好的值，
+        //   与 ETF轮动页同源同值；盘中仍用 curPrice(现价)/估值 前端现算（卖一/现价口径不变）。
+        const closed = row.rt_premium_basis === 'close' && row.rt_premium != null
+        if (closed) {
+          const p = Number(row.rt_premium)
+          return h('span', {
+            class: 'num-cell strong compact',
+            style: { color: priceColor(p) },
+            title: '盘后口径：官方收盘价 ÷ 15:00估值 − 1'
+          }, formatPremium(p))
+        }
         if (!row.rt_val || !curPrice(row)) return h('span', { class: 'num-cell muted' }, '-')
         const p = (curPrice(row) / row.rt_val - 1) * 100
         const children = [formatPremium(p)]

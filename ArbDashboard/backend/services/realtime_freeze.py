@@ -10,6 +10,9 @@
   ≥15:00 时把 rt_val/realtime_price 收敛到 fund_intraday_quotes 当日 15:00 的真实采样。
   🔴 与 §5.1 被禁的冻结兜底**本质不同**：那是拿缓存假值兜底；这是读数据库里 15:00 那一刻
   真实算出的估值（分母用当时 XOP 实时价，非昨收），是真实历史数据、可回看，与现价收敛同族。
+- [2026-12-14 东哥拍板] 新增「盘后溢价收敛」apply_post_close_premium_from_official_close：
+  ≥15:00 时 rt_premium 统一 = DB 官方收盘价 price / 已收敛的 15:00 rt_val − 1，
+  盘中不动（仍为卖一砸单口径），两页（主看板/ETF轮动）由此同源同值。
 """
 # [AI-2026-10-09] 精简：删除 JSON 原子写/路径常量/进程锁（rt_freeze.json、rt_cache.json 写入已随冻结机制一并取消）
 import logging
@@ -110,3 +113,40 @@ def apply_post_close_valuation(result: list, db=None) -> None:
             continue
     if converged:
         logger.info("[盘后收敛] %d 只基金 rt_val/现价已收敛到当日15:00真实采样", converged)
+
+
+def apply_post_close_premium_from_official_close(result: list) -> None:
+    """[2026-12-14 东哥拍板] 盘后（≥15:00）实时溢价统一按 DB 官方收盘价计算。
+
+    口径（仅在盘后生效，盘中完全不动）：
+      rt_premium = price / rt_val - 1
+      · 分子 = DB official close（`unified_fund_history.price`，即主看板「收盘价」列）
+      · 分母 = 已收敛到当日 15:00 真实采样的 rt_val（本函数在 apply_post_close_valuation 之后调用）
+
+    为什么改：盘中 rt_premium = lof_ask1/rt_val−1（砸单开仓口径）；盘后 A 股无 live 盘口，
+    `lof_ask1` 常缺失 ⇒ 后端 rt_premium=None ⇒ ETF轮动页显 '-'，而主看板屏幕用现价现算仍有值，
+    两页分叉（实测 162411 卖一 1.664% vs 现价 1.421%）。盘后统一改用官方收盘价作分子，
+    不依赖任何盘口字段：所有 price>0 且 rt_val>0 的基金都能出值，两页同源同值。
+
+    🔴 盘中不调用本函数：盘中仍走卖一砸单口径，禁止用昨收冒充实时溢价。
+    🔴 fail-closed：price 或 rt_val 缺失/非正 → 保持原值（None 显 '-'），绝不臆造。
+    标记 `rt_premium_basis='close'` 供前端识别：盘后直接显示后端字段，不再用 realtime_price 现算。
+    """
+    if datetime.now().hour < 15:
+        return
+    if not result:
+        return
+    changed = 0
+    for item in result:
+        try:
+            _p = float(item.get('price') or 0)
+            _v = float(item.get('rt_val') or 0)
+        except (TypeError, ValueError):
+            continue
+        if _p <= 0 or _v <= 0:
+            continue
+        item['rt_premium'] = round((_p / _v - 1) * 100, 3)
+        item['rt_premium_basis'] = 'close'
+        changed += 1
+    if changed:
+        logger.info("[盘后溢价] %d 只 rt_premium 已按官方收盘价/15:00估值计算", changed)
