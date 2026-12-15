@@ -375,6 +375,27 @@ def get_matrix() -> Dict[str, Any]:
                       and (state is None or p['state'] == state))
 
     ib_route = sorted(s for s, p in perm.items() if (p.get('route') or '').upper() == 'IB')
+
+    # [2026-12-15 东哥定] 8001 系统页「Network B 行情状态牌」：列出每只走 IB 的美股 ETF，
+    #   带**上市地**（ARCA/BATS）与**对应套利 LOF 基金**（主标的 + 篮子成分两个来源合并）。
+    #   只读展示，取代原「主标的取源」可点胶囊；东哥要一眼看清"哪些走 IB、对应哪几只 LOF"。
+    #   route=IB 事实来自库（INDA 已按 12-10 实测剔除、改 FUTU），随 seed 脚本自动更新。
+    _etf2lof: Dict[str, set] = {s: set() for s in ib_route}
+    for r in build_rows():
+        code = r.get('code')
+        mains = [r.get('val_main')] + [b.get('symbol') for b in (r.get('basket') or [])]
+        for sym in mains:
+            if sym in _etf2lof:
+                _etf2lof[sym].add(code)
+    ib_etf_lof = [
+        {
+            'symbol': s,
+            'exchange': (perm.get(s) or {}).get('exchange') or '',
+            'lofs': sorted(_etf2lof[s]),
+        }
+        for s in ib_route
+    ]
+
     return {
         'ib_ok': pick('ETF', venue='IB'),
         'ib_no': pick('ETF', venue='NONE'),
@@ -382,6 +403,7 @@ def get_matrix() -> Dict[str, Any]:
         'fut_no': pick('FUT', state='no'),
         'fut_unknown': pick('FUT', state='unknown'),
         'ib_route_symbols': ib_route,
+        'ib_etf_lof': ib_etf_lof,
         'tested_at': max((str(p.get('tested_at') or '') for p in perm.values()), default=''),
         'notes': {s: p['note'] for s, p in perm.items() if p.get('note')},
     }

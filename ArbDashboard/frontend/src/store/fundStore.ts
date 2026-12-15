@@ -19,7 +19,6 @@ export interface FundItem {
   rt_premium: number | null
   rt_frozen?: boolean
   rt_frozen_note?: string
-  rt_frozen?: boolean
   volume: number
   shares: number
   shares_added: number

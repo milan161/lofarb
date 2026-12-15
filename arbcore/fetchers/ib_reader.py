@@ -42,11 +42,14 @@ logger = logging.getLogger(__name__)
 #      超时视为无报价 → 落富途兜底。原缺陷：只判 `bid>0 且 bid!=ask`，
 #      冻价会被当成真实卖一 —— 这正是 12-09 10:01 裸空 30 股 GLD 的根因。
 #
-# 历史背景（EARLY 免费期，保留备查）：
-#   09:00-10:00 还能拿到数据，是因为 EARLY 盘前时段 IB 免费给；
-#   10:00 一到 `_pick_mkt_exchange()` 切 SMART，就必然零 tick。
+# 历史背景（12-09 未买订阅时的事故，保留备查；现已买 ARCA，口径见下）：
+#   当时 09:00-10:00 能拿到数据，是因为 EARLY 盘前时段 IB 免费给；
+#   10:00 一到就零 tick，根因是**没买订阅(10168)**，不是"切 SMART"本身。
 #   2026-12-09 实测：10:00:04 最后一次 tick → 10:10:10 看门狗才动（606s）→
-#   10:20:10 又动一次（1206s）→ 10:20:32 手动重启才恢复。**哑火整整 20 分钟**。
+#   10:20:10 又动一次（1206s）→ 10:20:32 手动重启才恢复。哑火整整 20 分钟。
+#   ⇒ 12-09 19:07 已买 NYSE Network B(ARCA)：10:00 后 DAY 段走真实上市地
+#     (GLD/XOP/SPY=ARCA、INDA=BATS)拿得到真盘口，此事故不再重演。
+#   ⇒ 但 EARLY 段(09:00-09:59)仍只能用 EARLY，真实上市地全废（12-15 实测，见 docs/207_a F 节）。
 #   期间所有盘口/折价全靠富途供数（富途每 30s 推一次 GLD，交易未受影响）。
 #
 # 🔴🔴 【本模块（clientId=2）只是 IB 三条连接之一 —— 以后别再误伤】
@@ -235,6 +238,11 @@ class IBReader(EWrapper, EClient):
         self.connection_ready = False
         self.connect_time = 0.0
         self.subscribe_time = {}            # sym -> 订阅发起时间戳(死订阅检测用)
+        # [AI-2026-12-15] sym -> 建订阅时实际用的 exchange。跨时段(EARLY↔DAY)主动重订用：
+        # 订阅一旦建立，Contract.exchange 就写死；us_session() 到点翻转后不会自动改，
+        # 需比对"当前应有 exchange"与这里记录的值，不一致则 cancel 旧 ReqId 用新 exchange 重订。
+        # 生命周期跟随 symbol_req_ids：断连/清池处即使漏清也只是重建时被覆盖，无害。
+        self.symbol_req_exchange = {}
         # [AI-2026-08-06] 死订阅自愈参数：阈值 60→300(美东深夜/流动性差时 60s 零 tick 完全正常，
         # 原 60s 阈值实测导致 cancel+重订无限循环：13:13-13:22 触发 109 次，打断正常订阅并刷爆日志)；
         # 连续重订 sub_dead_max_retries 次仍零 tick → 停止重订并打 ERROR 提示重启 Gateway。
@@ -274,22 +282,29 @@ class IBReader(EWrapper, EClient):
     #   ② 美股现在在哪个段？        → us_session()（决定 exchange 参数）
     # ══════════════════════════════════════════════════════════════════════
 
-    # A 股交易窗口（本地时间分钟数）—— 与 LOFTrader 的 trading_session_gate 同口径
-    _A_SHARE_OPEN = 9 * 60 + 15
-    _A_SHARE_CLOSE = 15 * 60 + 5
+    # [2026-12-15 东哥定] 8000 行情取价/订阅窗口：北京时间 08:00–17:00（本地分钟数）。
+    #   放宽原因：日本交易所 09:00 开、香港交易所到 16:00 收，8000 看板要提前预热、
+    #   延后收尾，故比 A 股套利窗口宽松。🔴 这是「行情展示窗口」，与另两个窗口互相独立：
+    #     · 8001 下单门禁 trading_session_gate   = 09:15–15:05（禁止放宽，另仓）
+    #     · 15:00 估值冻结/分钟采样（market_calendar.is_a_share_session） = 09:15–15:00（不动）
+    #   三者口径不同是刻意设计，勿互相套用。
+    _A_SHARE_OPEN = 8 * 60        # 08:00 预热（原 09:15）
+    _A_SHARE_CLOSE = 17 * 60      # 17:00 收（原 15:05）
 
     def is_a_share_session(self):
-        """现在是否处于需要美股实时价的业务窗口：工作日 北京 09:15–15:05。
+        """现在是否处于 8000 需要美股实时价的行情窗口：工作日 北京 08:00–17:00。
 
         取代旧的 `is_us_night_session()`。它回答的是**业务问题**
-        （A 股在交易 ⇒ 估值/对冲需要美股实时价），不是美股开盘状态。
+        （看板在展示/预热 ⇒ 估值/对冲需要美股实时价），不是美股开盘状态。
+        [2026-12-15 东哥定] 窗口从 09:15–15:05 放宽到 08:00–17:00，覆盖日经开盘前预热
+        与港股收盘后收尾。🔴 8001 下单门禁(09:15–15:05) 与 15:00 估值冻结均**不依赖本函数**，
+        放宽本窗口不会让 8001 在非交易时段下单，也不会推迟 15:00 冻结。
 
         [2026-12-11 东哥定] 盘后也要看估值：环境变量 `ARB_IB_EXTENDED=1` 时，
         工作日全天（含盘后/夜盘）都保持 IB 订阅与取价；周末/节假日仍关，避免
-        周末零 tick 触发死订阅重订刷日志。默认 '0' 维持原 A 股窗口语义，零影响。
+        周末零 tick 触发死订阅重订刷日志。默认 '0' 维持 08:00–17:00 窗口。
         —— 本函数是「订阅端(_polling_loop_inner)」与「取价端(market_data_service)」
-           共用的唯一窗口判据，改这一处即可让盘后 IB 价回来，无需动 C 类内核
-           market_data_service.py。已购 ARCA + EARLY/扩展 24h 连续，"窗口外 tick
+           共用的唯一窗口判据。已购 ARCA + EARLY/扩展 24h 连续，"窗口外 tick
            恒为 0"的旧前提已失效。陈旧闸门(IB_STALE_SEC)仍在，冻价不会被当真价。
         """
         now = datetime.now()
@@ -366,7 +381,10 @@ class IBReader(EWrapper, EClient):
 
         ⚠️ EARLY 段（北京 09:00–10:00）仍返回 "EARLY" —— 该段是 IB 的小交易所
         （原 overnight / Blue Ocean），行情要用 exchange="EARLY" 才拿得到。
-        买订阅后这段能不能直接用真实上市地，**待 2026-12-10 09:00–10:00 实测**。
+        [2026-12-15 09:16 实测·已坐实] 买了 Network B 后 EARLY 段**仍只能用 EARLY**：
+        INDA/GLD/XOP/SPY/QQQ 用 EARLY 全拿到真盘口；改用真实上市地 ARCA/BATS
+        只回 last、bid/ask=-1，QQQ@NASDAQ 报 10089。⇒ EARLY 段不要改成真实上市地。
+        真实上市地只在 10:00 后的 DAY 段有效。详见 docs/207_a F 节。
         """
         if self.us_session() == 'EARLY':
             return "EARLY"
@@ -677,6 +695,26 @@ class IBReader(EWrapper, EClient):
                     continue
 
             for sym in self.symbols:
+                # [AI-2026-12-15] 跨时段主动重订：Contract.exchange 在建订阅时写死，
+                # us_session() 到点翻转(EARLY↔DAY)不会自动改。每轮比对"当前应有 exchange"
+                # 与订阅时记录的值，不一致就 cancel 旧 ReqId + 清映射，让下面用新 exchange 重订。
+                # 每天只在 09:00(→EARLY) 和 10:00(→真实上市地) 边界各触发一次，正常时段零开销。
+                want_exch = "CBOE" if sym == "VIX" else self._pick_mkt_exchange(sym)
+                if sym in self.symbol_req_ids and self.symbol_req_exchange.get(sym) != want_exch:
+                    old_rid = self.symbol_req_ids.pop(sym)
+                    self.mkt_req_ids.pop(old_rid, None)
+                    self.symbol_req_exchange.pop(sym, None)
+                    self.subscribe_time.pop(sym, None)
+                    self.last_tick_time.pop(sym, None)      # 新 exchange 重新计时，不沿用旧时段 tick
+                    self._dead_resub_count.pop(sym, None)   # 时段切换不算死订阅重订，计数清零
+                    try:
+                        self.cancelMktData(old_rid)
+                    except Exception:
+                        pass
+                    logger.info(
+                        f"[IB] {sym} 跨时段切换 exchange → {want_exch}，"
+                        f"已取消旧 ReqId={old_rid}，本轮用新 exchange 重订")
+
                 # 1. 建立并维持内存长连接订阅 (零违规风险)
                 if sym not in self.symbol_req_ids:
                     req_id = self._get_next_req_id()
@@ -686,16 +724,19 @@ class IBReader(EWrapper, EClient):
                     c = Contract()
                     c.symbol = sym
                     c.secType = "IND" if sym == "VIX" else "STK"
-                    # [AI-2026-12-07 口径更新] 实时订阅按时段切：EARLY 段(北京09-10)用 EARLY，其余用 SMART。
-                    # 实测 OVERNIGHT→10375 硬拒零 tick；EARLY 段 SMART/ARCA→10089 需额外订阅；只有 EARLY 拿真盘口。
-                    c.exchange = "CBOE" if sym == "VIX" else self._pick_mkt_exchange(sym)
+                    # 实时订阅 exchange 由 _pick_mkt_exchange() 按当前时段选（见该函数 docstring）：
+                    #   EARLY 段(冬令时北京 09:00-09:59) → "EARLY"（12-15 实测唯一可用）；
+                    #   其余 DAY 段 → 真实上市地(ARCA/BATS/NASDAQ)，表缺才回退 SMART。
+                    # VIX 是指数，固定 CBOE。不要在这里写死任何时段或 exchange。
+                    c.exchange = want_exch  # 用循环开头算好的当前时段 exchange（跨时段重订同样走这里）
                     c.currency = "USD"
                     # snapshot=False 开启持续长连接推送
                     self.reqMktData(req_id, c, "", False, False, [])
                     self.sources[sym] = "订阅请求中..."
                     self.subscribe_time[sym] = time.time()  # [AI-2026-08-06] 记录订阅时刻(死订阅检测用)
+                    self.symbol_req_exchange[sym] = want_exch  # [AI-2026-12-15] 记录本次订阅实际用的 exchange（跨时段比对基准）
                     # [AI-2026-08-03] 提升为 print 级别：用户需要看到订阅是否成功发出，debug 级别在控制台不可见
-                    print(f"[IBReader] 已发起 {sym} 夜盘长连接订阅 (ReqId: {req_id})")
+                    print(f"[IBReader] 已发起 {sym} 夜盘长连接订阅 (ReqId: {req_id}, exchange={want_exch})")
 
             # [AI-2026-08-06] 死订阅自愈：已订阅但超过 sub_dead_threshold 仍零 tick(连接健康)，
             # 取消并移除，让下一轮循环用新 ReqId 重订，无需整连。(last_tick_time 现仅在首 tick 打点)

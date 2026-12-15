@@ -21,6 +21,9 @@ code 命名约定（必须稳定，前端按 code 去重/抑制）：
     'ib_quote_stale'    IB 端口通但行情没 tick（业务侧登记）
     'futu_down'         富途 OpenD 未连（本模块读 reader 状态判定）
     'etf_no_quote'      IB 与富途都不可用 → 美股 ETF 无实时价（组合判定）
+    'ib_quote_fail'     [2026-12-15] route=IB 标的取不到 IB 真价 → error（业务侧登记，
+                        已禁富途兜底：宁可没价也不让富途价误导 IB 下单）
+    'futu_quote_fail'   [2026-12-15] route=FUTU 标的取不到价 → warning（业务侧登记）
 """
 from __future__ import annotations
 
@@ -161,21 +164,21 @@ def collect(container: Any = None) -> Dict[str, Any]:
 
     if not ib_alive:
         _add("ib_gateway_down", "warning", "IB 未连",
-             "IB Gateway 4001 无监听：期货（MCL/CL）实时价改用新浪延迟价，美股 ETF 自动切富途。"
-             "要用 IB 实时盘口请在本机打开 IB Gateway 后点侧栏「IB」。")
+             "IB Gateway 4001 无监听：期货（MCL/CL）实时价改用新浪延迟价；"
+             "走 IB 的 30 只美股 ETF（含 GLD/SPY/USO 等）无实时价、实时估值会为空——"
+             "已停用富途兜底，避免富途价误导 IB 下单。要用 IB 实时盘口请打开 Gateway 后点侧栏「IB」。")
         # 端口都没开，业务侧的「MCL 走新浪」是同因重复，抑制掉。
         by_code.pop("mcl_ib_fallback", None)
         if not futu["available"]:
             _add("etf_no_quote", "error", "ETF 无实时价",
-                 "IB 未连且富途 OpenD 未连接：美股 ETF 无实时价，实时估值会为空"
+                 "IB 与富途 OpenD 均未连接：美股 ETF 全部无实时价，实时估值会为空"
                  "（fail-safe 不给假价，不是程序坏了）。")
-        else:
-            _add("futu_only", "info", "ETF 走富途",
-                 "IB 未连，美股 ETF 实时价由富途 OpenD 独家供给（单源，富途掉线即无价）。")
+        # [2026-12-15] 原「IB未连→ETF走富途」提示已删禁兜底后不再成立（IB 标的不会切富途）。
     else:
         if not futu["available"]:
             _add("futu_down", "info", "富途未连",
-                 "富途 OpenD 未连接：美股 ETF 只剩盈透单源。若盈透也没价，实时估值会为空。")
+                 "富途 OpenD 未连接：走富途的标的（QQQ 系等）无实时价、对应基金估值会为空；"
+                 "走 IB 的 30 只不受影响。要恢复请点侧栏「富途」。")
 
     out = list(by_code.values())
     # info 排最后（warning/error 优先占屏位）

@@ -149,6 +149,13 @@ class MarketDataService:
         # [V10.1] 熔断器冷却：{source_key: tripped_at_timestamp}
         self._source_tripped: Dict[str, float] = {}
 
+        # [2026-12-15 东哥定] 取价故障分类告警 + route=IB 禁富途兜底：
+        #   集合登记"当前取不到价的标的"，只有该源**全部**失败标的都恢复后才 clear，
+        #   避免 30 只标的交叉调用时"一只成功就误清整条告警"。
+        self._ib_fail_symbols: Dict[str, float] = {}     # symbol -> 首次失败时间戳
+        self._futu_fail_symbols: Dict[str, float] = {}
+        self._quote_fail_lock = threading.Lock()
+
         # [2026-12-06 东哥拍板] 标的开市判定缓存 {(日期, 符号): bool}，跨日自动失效（TTL=当日）。
         #   52 只基金 × 每轮取价都查一次交易所日历代价不低（exchange_calendars 首次加载很重），
         #   按天缓存后一天只算一次；超 1024 条整体清空即可，无需定时器。
@@ -439,6 +446,56 @@ class MarketDataService:
             'tripped': {k: v for k, v in self._source_tripped.items()},
         }
 
+    # ── [2026-12-15 东哥定] 取价故障分类告警（ib_quote_fail / futu_quote_fail）──
+    # 语义：
+    #   route=IB 的标的取不到 IB 价 ⇒ 'ib_quote_fail' (error)，**不再走富途兜底**
+    #     （东哥：担心 IB 故障时富途价误导下单判断——IB 才是真实下单通道，没价就明说没价）。
+    #   route=FUTU 的标的（QQQ 系/混装）没价 ⇒ 'futu_quote_fail' (warning)，富途本就是它们的主源。
+    # 集合管理：一只标的成功取价只清它自己；全部恢复才 clear 整条告警，避免多标的互相误清。
+    def _note_quote_fail(self, source: str, symbol: str, reason: str = "") -> None:
+        """登记一条取价故障（同 code 覆盖式写，TTL 30 分钟）。"""
+        bucket = self._ib_fail_symbols if source == 'IB' else self._futu_fail_symbols
+        code = 'ib_quote_fail' if source == 'IB' else 'futu_quote_fail'
+        with self._quote_fail_lock:
+            bucket.setdefault(symbol, time.time())
+            failed = sorted(bucket.keys())
+        try:
+            from services import degrade_notice as _dn
+            if source == 'IB':
+                _dn.note(
+                    code,
+                    text=f"IB 取价故障：{len(failed)} 只走 IB 的美股 ETF 拿不到实时价（已停用富途兜底，"
+                         f"避免误导 IB 下单）。相关基金实时估值会为空，不是程序坏了。",
+                    short=f"IB 取价故障 {len(failed)} 只",
+                    detail=f"标的: {', '.join(failed)}；最近 {symbol}: {reason}",
+                    level='error', ttl=1800.0,
+                )
+            else:
+                _dn.note(
+                    code,
+                    text=f"富途取价故障：{len(failed)} 只走富途的美股 ETF（QQQ 系等）拿不到实时价，"
+                         f"相关基金实时估值会为空。请检查富途 OpenD 连接与订阅。",
+                    short=f"富途取价故障 {len(failed)} 只",
+                    detail=f"标的: {', '.join(failed)}；最近 {symbol}: {reason}",
+                    level='warning', ttl=1800.0,
+                )
+        except Exception as e:
+            silent_failures.note('services.market_data_service.note_quote_fail', e)
+
+    def _clear_quote_fail(self, source: str, symbol: str) -> None:
+        """某标的恢复取价：从失败集合移除；全部恢复才 clear 整条告警。"""
+        bucket = self._ib_fail_symbols if source == 'IB' else self._futu_fail_symbols
+        code = 'ib_quote_fail' if source == 'IB' else 'futu_quote_fail'
+        with self._quote_fail_lock:
+            bucket.pop(symbol, None)
+            still_failed = len(bucket)
+        if still_failed == 0:
+            try:
+                from services import degrade_notice as _dn
+                _dn.clear(code)
+            except Exception as e:
+                silent_failures.note('services.market_data_service.clear_quote_fail', e)
+
     # ── [2026-12-06 东哥拍板] 标的开市判断 + 日历按天缓存（替代原 A 股日期级总闸）──
     # CME Globex 近 24h 品种：只有「北京时间周六 06:00 之后 ~ 周一 07:00 之前」无盘，
     # 另每日 06:00-07:00 北京（ET 17:00-18:00）为结算维护。冬令时换算，夏令时整体早 1 小时。
@@ -627,8 +684,9 @@ class MarketDataService:
                     #   而 IB 停推之后 `prices[sym]` 里的旧值**永远不会变**，
                     #   于是一个冻在 343.08 的价被当成"真实卖一"返回，拿去挂了 6 分钟不成交的限价单。
                     #   `ib_reader.last_tick_time[sym]` 每收到一个 tick 就打点（含 bid/ask/last 任一），
-                    #   这里判"这个 tick 是几秒前的"，超时一律视为无报价 ⇒ 落富途兜底。
-                    #   ⚠️ 宁可误判陈旧（富途有自己的残档闸门兜着），也不能把冻价当真实盘口。
+                    #   这里判"这个 tick 是几秒前的"，超时一律视为无报价。
+                    #   [2026-12-15 东哥定] 禁富途兜底后：陈旧 ⇒ 判无报价 ⇒ 告警 ib_quote_fail + None。
+                    #   ⚠️ 宁可误判陈旧（宁缺毋假），也绝不把冻价当真实盘口喂给 IB 下单。
                     _tick_ts = (getattr(self.ib_reader, 'last_tick_time', {}) or {}).get(symbol, 0)
                     _age = (time.time() - _tick_ts) if _tick_ts else None
                     if _age is None or _age > IB_STALE_SEC:
@@ -640,7 +698,7 @@ class MarketDataService:
                             logger.warning(
                                 f"⏳ [IB陈旧] {symbol} 最后一次 tick "
                                 f"{'从未收到' if _age is None else f'{int(_age)}s 前'}"
-                                f"（阈值 {IB_STALE_SEC}s）⇒ 判为无报价，落富途兜底")
+                                f"（阈值 {IB_STALE_SEC}s）⇒ 判为无报价，告警不兜底")
                         bid = ask = last = 0
                     # [AI-2026-08-03] 仅当长连接推送了真实盘口（买一价≠卖一价）才返回 IB 实时盘口。
                     # bid==ask 说明长连接未推送真实盘口（仅历史成交价快照或无数据），严禁把成交价
@@ -648,6 +706,7 @@ class MarketDataService:
                     # 无真实盘口时不返回 IB，让前端走其他数据源或显示"等待数据"，避免误导。
                     if bid > 0 and bid != ask:
                         self._circuit_record_success('IB')
+                        self._clear_quote_fail('IB', symbol)  # [2026-12-15] 取到真价 → 从故障集合移除
                         # [AI-2026-08-03] 补齐买一/卖一盘口数量：bid_size(买一量)/ask_size(卖一量)
                         # 均来自 IB tickSize 回调写入 prices[sym]。amount 保持兼容(=买一量)。
                         bid_size = price_data.get('bid_size', 0) if isinstance(price_data, dict) else 0
@@ -674,88 +733,25 @@ class MarketDataService:
                 if now - last_log > 30:
                     logger.info(f"⏳ IB正在获取{symbol}，请稍后...")
                     self._ib_wait_log_time[symbol] = now
-                # IB 有数据但没盘口 → 不返回，继续走富途备用源
+                # [2026-12-15 东哥定] IB 连接正常但没盘口/没该标的 ⇒ 登记故障，不兜底。
+                self._note_quote_fail('IB', symbol, "IB 已连接但无真实盘口/未推送该标的")
             elif not in_window and self.ib_reader and self.ib_reader.connected:
-                logger.debug(f"[MDS] 非 A 股交易窗口，跳过IB直接走富途 {symbol}")
+                # 窗口外（08:00 前 / 17:00 后 / 周末）：非交易时段，不告警、不兜底，返回占位。
+                logger.debug(f"[MDS] 行情窗口外，IB 不取价 {symbol}")
             elif self.ib_reader and not self.ib_reader.connected:
-                logger.debug(f"⚠️ IB未连接（待手动连接），美股ETF{symbol}尝试回退至富途")
+                # IB 未连接（用户没点 IB 按钮）⇒ 告警 IB 故障，不落富途。
+                self._note_quote_fail('IB', symbol, "IB 未连接（请点侧栏「IB」按钮）")
             else:
-                logger.debug(f"⚠️ IB Reader未初始化，美股ETF{symbol}尝试回退至富途")
-            
-            # 2. 富途备用源（全时段可用）
-            if self.futu_reader:
-                if getattr(self.futu_reader, 'disabled', False) and not self._circuit_is_tripped('富途'):
-                    # [2026-12-07 东哥拍板] IB 拿不到价 + 富途没连（本地模式要手动点）→
-                    # 代码自动后台重连富途（30s 节流），等价于替东哥点"富途"按钮。
-                    # 本次仍返回 None（重连+播种需要几秒），下一轮取价即可拿到富途价。
-                    self._maybe_autoreconnect_futu(symbol)
-                if self._circuit_is_tripped('富途') or getattr(self.futu_reader, 'disabled', False):
-                    # [AI-2026-07-15] 熔断或禁用状态直接跳过，避免调 get_prices 返回"禁用"产生刷屏 WARNING
-                    logger.debug(f"🔴 富途已熔断/禁用，跳过兜底 {symbol}")
-                    return None
-                # [2026-12-09 东哥定·残档 fail-closed] 已知该标的富途无实时报价 ⇒ 直接返回
-                # "无报价"占位，连 get_prices 都不必调（futu_reader 那边也会跳过它的 ORDER_BOOK）。
-                # 放在这里而不是 get_prices 之后，是为了连"计一次熔断失败"都免掉。
-                _stale = self._stale_quote_result(symbol)
-                if _stale is not None:
-                    return _stale
-                try:
-                    success, msg, prices = self.futu_reader.get_prices([symbol])
-                    if success and symbol in prices:
-                        quote = prices[symbol]
-                        bid = quote.get('bid', 0)
-                        ask = quote.get('ask', 0)
-                        last = quote.get('last', 0)
-                        # [AI-2026-08-03] 富途刚连上、订阅尚未推送真实盘口时，get_prices 会返回
-                        # success=True 但 bid/ask/last 全为 0。若照常返回，前端会显示“富途”来源
-                        # + 0 价格/数量，误导用户（典型现象：点“富途连接”后沙盘美股盘口全 0，
-                        # 几秒后 IB 接管才正常）。全 0 视为无数据，落到下方“都拿不到”分支，
-                        # 与“源头不产生错价”原则一致；且不计失败，避免热身期误触发熔断。
-                        if bid > 0 or ask > 0 or last > 0:
-                            self._circuit_record_success('富途')
-                            bid_size = quote.get('bid_size', 0)
-                            ask_size = quote.get('ask_size', 0)
-                            return {
-                                'symbol': symbol,
-                                'price': last if last > 0 else bid,
-                                'bid': bid,
-                                'ask': ask if ask > 0 else bid,
-                                'bid_size': bid_size,
-                                'ask_size': ask_size,
-                                'source': '富途'
-                            }
-                    else:
-                        # [AI-2026-07-15] 禁用状态不计数（用户未手动连接）
-                        # [AI-2026-08-04] A股非交易时段(session_closed)是预期行为不是故障，
-                        # 计入熔断会导致熔断状态延续到次日开盘、开盘瞬间拿不到富途数据。
-                        if not getattr(self.futu_reader, 'disabled', False) \
-                                and not getattr(self.futu_reader, 'session_closed', False):
-                            # [AI-2026-09-22] 白名单外标的是"设计内不订阅"（非 DB 权威篮子/IB 核心池），
-                            # 拿不到价属预期，不计熔断、不刷 WARNING，避免禁用↔恢复抖动
-                            if not self.futu_reader.is_subscribable(symbol):
-                                logger.debug(f"[富途] {symbol} 不在订阅白名单，不计熔断")
-                            elif self.futu_reader.is_stale(symbol):
-                                # [2026-12-09 东哥定·残档 fail-closed] 残档是富途对这只票的
-                                # 固有缺陷（不是链路故障），计失败只会把好好的富途熔断掉，
-                                # 连带把 GLD/SPY 这些正常标的的取价一起打死。
-                                logger.debug(f"[富途] {symbol} 残档（富途无报价），不计熔断")
-                            else:
-                                self._circuit_record_failure('富途')
-                                now = time.time()
-                                last_warn = self._futu_warn_cooldown.get(symbol, 0)
-                                if now - last_warn > 300:
-                                    logger.warning(f"⚠️ 富途备用源获取{symbol}失败: {msg}")
-                                    self._futu_warn_cooldown[symbol] = now
-                except Exception as e:
-                    if not getattr(self.futu_reader, 'disabled', False):
-                        self._circuit_record_failure('富途')
-                    logger.error(f"⚠️ 富途备用源获取{symbol}异常: {e}")
-            
-            # 3. 都拿不到数据：区分原因返回
+                self._note_quote_fail('IB', symbol, "IB Reader 未初始化")
+
+            # ── [2026-12-15 东哥定·铁律] route=IB 标的【禁富途兜底】──
+            # 东哥原话：担心 IB 故障时走富途行情会误导（真正下单走 IB，富途有价也会下单失败），
+            # 所以要告警提醒「IB 出故障」。⇒ 这批 30 只标的取不到 IB 真价就是 None，
+            # 不再偷偷切富途。route=FUTU 的标的走下面独立分支，不受本规则影响。
             if in_window:
-                return None  # 交易窗口内：IB+富途都失败，正常返回None
+                return None  # 行情窗口内：IB 无价 ⇒ None（告警已在上面登记）
             if self.ib_reader and self.ib_reader.connected:
-                return {       # 窗口外：IB有连接但没行情，富途也无数据
+                return {       # 窗口外：IB有连接但没行情，返回占位（非故障）
                     'symbol': symbol,
                     'price': 0,
                     'bid': None,
@@ -764,7 +760,7 @@ class MarketDataService:
                     'source': '窗口外无报价'
                 }
             return None # [FIX] 美股不能继续往下走A股引擎
-                    
+
         elif source == 'FUTU':
             # [V10.1] 熔断检查
             # [AI-2026-07-15] 增加 disabled 检查，避免禁用状态下调 get_prices 产生刷屏 WARNING
@@ -787,6 +783,7 @@ class MarketDataService:
                         # [AI-2026-08-03] 同 IB 分支备用源：富途全 0 视为无数据，不返回错误 0 价。
                         if bid > 0 or ask > 0 or last > 0:
                             self._circuit_record_success('富途')
+                            self._clear_quote_fail('FUTU', symbol)  # [2026-12-15] 取到富途价 → 移除故障登记
                             bid_size = quote.get('bid_size', 0)
                             ask_size = quote.get('ask_size', 0)
                             return {
@@ -812,6 +809,9 @@ class MarketDataService:
                                 logger.debug(f"[富途] {symbol} 残档（富途无报价），不计熔断")
                             else:
                                 self._circuit_record_failure('富途')
+                                # [2026-12-15 东哥定] route=FUTU 标的取价失败 ⇒ 登记"富途故障"告警。
+                                # 上面已排除未连接/休市/白名单外/残档这些预期情况，这里才是真故障。
+                                self._note_quote_fail('FUTU', symbol, msg)
                                 # [V10.1] 去重：同一 symbol 300 秒内只记一次 warning
                                 now = time.time()
                                 last_warn = self._futu_warn_cooldown.get(f'futu_{symbol}', 0)
@@ -821,6 +821,7 @@ class MarketDataService:
                 except Exception as e:
                     if not getattr(self.futu_reader, 'disabled', False):
                         self._circuit_record_failure('富途')
+                        self._note_quote_fail('FUTU', symbol, str(e)[:80])
                     # [V10.1] 异常也加去重
                     now = time.time()
                     last_err = self._futu_warn_cooldown.get(f'futu_err_{symbol}', 0)

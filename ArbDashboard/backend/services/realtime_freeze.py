@@ -95,6 +95,14 @@ def apply_post_close_valuation(result: list, db=None) -> None:
             _px = float(r[2]) if r[2] is not None else 0
             if _rt > 0:
                 item['rt_val'] = round(_rt, 4)
+                # [2026-12-15 东哥定] 15:00 冻结标签：只在 rt_val 真正收敛到当日 15:00
+                # 真实采样的行打标（估值逻辑一行不动，纯展示标记）。前端 Dashboard.vue
+                # 已有 rt_frozen 渲染（"冻"徽标），后端此前恒 None 故一直不显示。
+                item['rt_frozen'] = True
+                item['rt_frozen_note'] = (
+                    f"实时估值已冻结于当日 15:00 收盘（采样 {r[1]}），"
+                    f"分母用当时真实行情，非昨收缓存；15:00 后不再随盘中行情变化。"
+                )
                 converged += 1
             if _px > 0:
                 # 与现价收敛同口径：盘后现价 = 15:00 采样里的 LOF 收盘价
