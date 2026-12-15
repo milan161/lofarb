@@ -41,6 +41,7 @@ from services.fund.cache_store import (
 )
 from services.fund.fx_quotes import (
     _get_realtime_spot_fx, _get_realtime_jpy_spot_fx, _get_realtime_eur_spot_fx, _get_db_latest_spot,
+    get_live_spot_fx,
 )
 from services.fund.futures_quotes import (
     _is_trading_day, _sina_field, _nk_quote_date, _quote_newer_than_base,
@@ -191,7 +192,7 @@ class DashboardAggregatorMixin:
                             current_fx = _daily_snapshot.get('usd_cny_mid')
                         if code in _FUNDS_WITH_SPOT_RATE:
                             spot_col = 'eur_cny_spot' if code in EUR_FUND_CODES else 'usd_cny_spot'
-                            spot_fx = _daily_snapshot.get(spot_col) or 0
+                            spot_fx = get_live_spot_fx(spot_col) or 0
                             if spot_fx > 0:
                                 current_fx = spot_fx
                     except Exception as e:
@@ -417,7 +418,7 @@ class DashboardAggregatorMixin:
                 current_fx = _daily_snapshot.get('eur_cny_mid')
             if code in _FUNDS_WITH_SPOT_RATE:
                 _spot_col = 'eur_cny_spot' if code in EUR_FUND_CODES else 'usd_cny_spot'
-                _spot = _daily_snapshot.get(_spot_col) or 0
+                _spot = get_live_spot_fx(_spot_col) or 0
                 current_fx = _spot if _spot > 0 else 0
             if not current_fx or current_fx <= 0:
                 return out
@@ -1261,7 +1262,7 @@ class DashboardAggregatorMixin:
                                 base_date = t1_row[0]
                                 nav_base = float(t1_row[1])
                                 fx_base = float(t1_row[2])
-                                fx_current = _daily_snapshot.get('jpy_cny_spot') or 0.0
+                                fx_current = get_live_spot_fx('jpy_cny_spot') or 0.0
                                 if fx_current > 0 and fx_base > 0 and nav_base > 0:
                                     pos = float(fund.get('pos_ratio', 0.95))
                                     rt_val = basket_valuation(
@@ -1290,7 +1291,7 @@ class DashboardAggregatorMixin:
                                 ).fetchone()
                                 nk_base = float(nk_base_row[0]) if nk_base_row else 0.0
                                 # 当前 JPY/CNY 在岸价（实时估值用对在岸价，不用中间价）
-                                fx_current = _daily_snapshot.get('jpy_cny_spot') or 0.0
+                                fx_current = get_live_spot_fx('jpy_cny_spot') or 0.0
                                 if nk_base > 0 and fx_current > 0 and fx_base > 0 and nav_base > 0:
                                     pos = float(fund.get('pos_ratio', 0.95))
                                     # [AI-2026-07-27] 复用统一估值核心：NK期货价作单组件(weight=1.0)，hedge=None
@@ -1788,7 +1789,7 @@ class DashboardAggregatorMixin:
                                 # [V11.0] 在岸价基金：用快照里的在岸价（启动时已从新浪加载）
                                 if code in _FUNDS_WITH_SPOT_RATE:
                                     spot_col = 'eur_cny_spot' if code in EUR_FUND_CODES else 'usd_cny_spot'
-                                    spot_fx = _daily_snapshot.get(spot_col) or 0
+                                    spot_fx = get_live_spot_fx(spot_col) or 0
                                     if spot_fx > 0:
                                         current_fx = spot_fx
                                         logger.debug(f"[{code}] 使用快照在岸价: {spot_fx}")
@@ -1890,7 +1891,7 @@ class DashboardAggregatorMixin:
                             if not metrics.get('rt_val') and category == 'QDII日本':
                                 try:
                                     # 获取在岸价
-                                    jpy_spot = _daily_snapshot.get('jpy_cny_spot') or 0
+                                    jpy_spot = get_live_spot_fx('jpy_cny_spot') or 0
                                     # [AI-2026-07-27] T-1 基准(NAV+日元在岸价)，日经/TOPIX 共用
                                     t1_row = conn.execute("""
                                         SELECT h.date, h.nav, COALESCE(r.jpy_cny_spot, r.jpy_cny_mid) AS fx_base
@@ -1963,7 +1964,7 @@ class DashboardAggregatorMixin:
                             if not metrics.get('rt_val') and code in EUR_FUND_CODES:
                                 try:
                                     from arbcore.fetchers.eu_futures_store import t_day_component
-                                    eur_spot = _daily_snapshot.get('eur_cny_spot') or 0
+                                    eur_spot = get_live_spot_fx('eur_cny_spot') or 0
                                     bd_eur = calculator.get_base_data(code)
                                     if bd_eur and eur_spot > 0:
                                         comp = t_day_component(None, code, bd_eur.get('date'))
@@ -2025,7 +2026,7 @@ class DashboardAggregatorMixin:
                                                         b_position = float(fund.get('pos_ratio') or 0.95)
                                                     # [V11.0] 在岸价基金：用快照在岸价，不降级
                                                     if code in _FUNDS_WITH_SPOT_RATE:
-                                                        spot_fx = _daily_snapshot.get('usd_cny_spot') or 0
+                                                        spot_fx = get_live_spot_fx('usd_cny_spot') or 0
                                                         fx = spot_fx if spot_fx > 0 else 0
                                                     else:
                                                         # current_fx 可能为空，从 base_data 补充(mid真值)

@@ -115,6 +115,22 @@ def _get_realtime_eur_spot_fx() -> Optional[float]:
     return None
 
 
+# [2026-12-15 东哥拍板] ETF 实时估值汇率改为盘中实时从新浪取（与 woody 群同款口径）
+def get_live_spot_fx(spot_col: str) -> Optional[float]:
+    """按在岸价列名返回**实时**汇率（新浪，15s 缓存；失败回退 DB 9:20 真值）。
+
+    替代启动时锁死的 ``_daily_snapshot[spot_col]``——后者每日 09:26 抓一次、盘中不刷新，
+    导致与 woody 盘中实时汇率差 0.1~0.2pp（2026-12-15 六组 woody 数据实证）。
+    仅用于实时估值路径；盘后 rt_val 由 apply_post_close_valuation 采样覆盖，不受影响。
+    返回 None = 实时与 DB 均无真值，调用方显 '-'，禁止臆造（SUPREME 铁律）。
+    """
+    if spot_col == 'jpy_cny_spot':
+        return _get_realtime_jpy_spot_fx()
+    if spot_col == 'eur_cny_spot':
+        return _get_realtime_eur_spot_fx()
+    return _get_realtime_spot_fx()  # usd_cny_spot 及默认
+
+
 # [AI-2026-08-07] 真源备用：live 在岸价拉取失败时，回退 DB exchange_rate 表最新落库真值
 # （每日 9:20 由 daily_updater 从新浪入库的 usd_cny_spot / jpy_cny_spot，是真实值非假数据，符合铁律）
 def _get_db_latest_spot(sym_col: str) -> Optional[float]:

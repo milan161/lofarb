@@ -15,6 +15,7 @@ import sys
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 _BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _ROOT_DIR = os.path.abspath(os.path.join(_BACKEND_DIR, "..", "..", ".."))
@@ -252,6 +253,40 @@ class TestPostClosePremiumOfficialClose(unittest.TestCase):
         self.assertAlmostEqual(by['162411']['rt_premium'], 1.664, places=3)
         self.assertEqual(by['162411']['rt_premium_basis'], 'ask')
         self.assertIsNone(by['513350']['rt_premium'])
+
+
+class TestLiveSpotFx(unittest.TestCase):
+    """[2026-12-15] ETF 汇率实时入口：全站唯一，委托不重复爬新浪"""
+
+    def test_get_live_spot_fx_dispatch(self):
+        from services.fund import fx_quotes
+        with patch.object(fx_quotes, '_get_realtime_spot_fx', return_value=6.6986) as pusd, \
+             patch.object(fx_quotes, '_get_realtime_jpy_spot_fx', return_value=4.1377) as pjpy, \
+             patch.object(fx_quotes, '_get_realtime_eur_spot_fx', return_value=7.1924) as peur:
+            self.assertEqual(fx_quotes.get_live_spot_fx('usd_cny_spot'), 6.6986)
+            self.assertEqual(fx_quotes.get_live_spot_fx('jpy_cny_spot'), 4.1377)
+            self.assertEqual(fx_quotes.get_live_spot_fx('eur_cny_spot'), 7.1924)
+            self.assertEqual(fx_quotes.get_live_spot_fx('unknown_col'), 6.6986)  # 默认走 usd
+        pusd.assert_called()
+        pjpy.assert_called_once()
+        peur.assert_called_once()
+
+    def test_etf_rotation_delegates_to_unified_entry(self):
+        """ETF轮动服务不再自带 requests.get 爬新浪，委托统一入口"""
+        from services import etf_rotation_service as m
+        from services.fund import fx_quotes
+        svc = m.ETFRotationService.__new__(m.ETFRotationService)
+        # get_realtime_fx_spot 内部 `from services.fund.fx_quotes import get_live_spot_fx`
+        # → patch 源模块属性
+        with patch.object(fx_quotes, 'get_live_spot_fx', return_value=6.6986) as p:
+            val = svc.get_realtime_fx_spot()
+        self.assertEqual(val, 6.6986)
+        p.assert_called_once_with('usd_cny_spot')
+
+    def test_fail_closed_when_no_fx(self):
+        from services.fund import fx_quotes
+        with patch.object(fx_quotes, '_get_realtime_spot_fx', return_value=None):
+            self.assertIsNone(fx_quotes.get_live_spot_fx('usd_cny_spot'))
 
 
 if __name__ == '__main__':

@@ -88,39 +88,18 @@ class ETFRotationService:
     # ─── 汇率: 实时在岸价（ETF 用） ─────────────────────
 
     def get_realtime_fx_spot(self) -> float:
-        """从新浪获取 USD/CNY 实时在岸价（ETF 基金用，实盘市场汇率）"""
-        now = time.time()
-        # [2026-12-12] 15s 本地 TTL（_fx_cache 原先声明了却从未使用）：页面 3s 轮询时避免
-        #   每次都走新浪 3s 节流 + 3s 超时，盘后无行情时这是纯等待。
-        if now - _fx_cache['time'] < 15 and _fx_cache['rate'] > 0:
-            return _fx_cache['rate']
+        """USD/CNY 实时在岸价（ETF 用）。
 
-        try:
-            _throttle_sina()
-            resp = requests.get(
-                "http://hq.sinajs.cn/list=fx_susdcny",
-                headers={"Referer": "https://finance.sina.com.cn/"},
-                timeout=3.0,
-                proxies={"http": None, "https": None}
-            )
-            resp.encoding = 'gbk'
-            if resp.text and '="' in resp.text:
-                parts = resp.text.split('"')[1].split(',')
-                if len(parts) >= 2:
-                    rate = float(parts[1])
-                    if rate > 0:
-                        _fx_cache['rate'] = rate
-                        _fx_cache['time'] = now
-                        logger.debug(f"[FX] 新浪在岸价: {rate}")
-                        return rate
-        except Exception as e:
-            logger.warning(f"[FX] 获取新浪在岸价失败: {e}")
-
-        # [AI-2026-08-07] 实时拉取失败：回退 DB 当日真实在岸价（exchange_rate.usd_cny_spot，每日9:20由daily_updater入库），
-        # 仍无则返 None（缺失即显 --，禁止用 7.25 假常量掩盖，SUPREME 铁律）
-        db_spot = self._get_db_spot('usd_cny_spot')
-        if db_spot is not None:
-            return db_spot
+        [2026-12-15 东哥拍板] 全站**唯一**新浪在岸价入口 = ``fx_quotes.get_live_spot_fx``
+        （底层走 arbcore.sina_cache 批量节流 + 15s TTL，失败回退 DB 真值）。
+        本方法原自带一套 requests.get('fx_susdcny') + 独立 15s 缓存，与主看板/其它模块
+        重复爬新浪、易触发封 IP；现委托统一入口，保留方法签名不改调用方（重构非删除）。
+        """
+        from services.fund.fx_quotes import get_live_spot_fx
+        rate = get_live_spot_fx('usd_cny_spot')
+        if rate is not None and rate > 0:
+            return rate
+        # 统一入口也无真值（新浪失败 + DB 空）→ None，缺失显 '--'，禁止臆造
         return None
 
     def _get_db_spot(self, col: str) -> Optional[float]:
