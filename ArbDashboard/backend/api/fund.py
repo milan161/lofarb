@@ -104,6 +104,19 @@ def get_minute_curve(code: str, days: int = 1, curve: str = 'holding'):
         return {"status": "error", "data": {"ok": False, "arm_missing": False, "points": []}}
 
 
+@router.get("/api/fund/{code}/japan_opportunity")
+def get_japan_opportunity(code: str, days: int = 40):
+    """[2026-12-16 东哥定] QDII日本日频套利机会面板 + 近 5/10/20 日分位（持仓穿透页日本分支用）。
+    只读主库（unified_fund_history + usa_etf_daily_prices + index_history），不联网、不写库。"""
+    try:
+        from services.fund.japan_opportunity import get_japan_opportunity as _jp
+        data = _jp(code, days, db_path=get_container().root_db_path)
+        return {"status": "ok" if data.get("ok") else "error", "data": data}
+    except Exception as e:
+        logger.error(f"japan_opportunity {code} failed: {e}")
+        return {"status": "error", "message": str(e)}
+
+
 @router.get("/api/fund/{code}/basket")
 async def get_fund_basket(code: str):
     data = get_container().fund_service.get_fund_basket(code)

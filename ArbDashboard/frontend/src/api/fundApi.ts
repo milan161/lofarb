@@ -57,6 +57,11 @@ export function getFundBasket(code: string) {
   return client.get(`/api/fund/${code}/basket`)
 }
 
+/** [2026-12-16 东哥定] QDII日本日频套利机会面板（表观溢价/误差/底层偏离/真实溢价 + 5/10/20 日分位） */
+export function getJapanOpportunity(code: string, days: number = 40) {
+  return client.get(`/api/fund/${code}/japan_opportunity`, { params: { days }, headers: { 'Cache-Control': 'no-cache' } })
+}
+
 /** 基金估值元数据（深度分析页用） */
 export function getFundValuationMeta(code: string) {
   return client.get(`/api/fund/${code}/valuation_meta`)
