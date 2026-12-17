@@ -9,6 +9,9 @@
               <span class="fx-label">美元/人民币 (在岸价)</span>
               <span class="fx-value">{{ fxSpot || '获取中...' }}</span>
               <span class="fx-time">ETF 用</span>
+              <span class="fx-fetch-time" title="在岸价实际抓取时刻（每 15 秒刷新，秒数跳动说明汇率在实时更新）">
+                <span class="fx-pulse"></span>{{ fxSpotTime || '--:--:--' }}
+              </span>
             </div>
             <div class="fx-item">
               <span class="fx-label">美元/人民币 (中间价)</span>
@@ -174,6 +177,7 @@ interface FundData {
 interface PricesResponse {
   funds: Record<string, FundData>
   fx_spot: number
+  fx_spot_time?: string | null
   fx_mid: number
   us_prices: Record<string, number>
   update_time: string
@@ -199,6 +203,7 @@ const GROUP_NAMES: Record<number, string> = { 1: '油气', 2: '生物科技', 3:
 const groups = ref<Group[]>([])
 const fundDataMap = ref<Record<string, FundData>>({})
 const fxSpot = ref('')
+const fxSpotTime = ref('')
 const fxMid = ref('')
 const updateTime = ref('')
 const activeTab = ref('g1')
@@ -276,6 +281,16 @@ function rtValCell(row: any) {
         }, 'ask')
       ])
     }
+    // [2026-12-16 东哥拍板] 无 bid/ask 退成交价(last)，红字「last」明示口径，同主看板。
+    if (row._rt_val_basis === 'last') {
+      return h('span', { class: 'mono' }, [
+        row._rt_val.toFixed(4),
+        h('span', {
+          style: 'font-size:9px;color:#dc2626;margin-left:2px;font-weight:bold;',
+          title: '盘口 bid/ask 均缺失（夜盘流动性差），本估值按最近成交价 last 计算，非盘口买一价'
+        }, 'last')
+      ])
+    }
     return h('span', { class: 'mono' }, row._rt_val.toFixed(4))
   }
   const st = row._rt_status || ''
@@ -338,6 +353,7 @@ async function fetchPrices() {
       const data: PricesResponse = json.data
       fundDataMap.value = data.funds || {}
       fxSpot.value = data.fx_spot > 0 ? data.fx_spot.toFixed(4) : '获取中...'
+      fxSpotTime.value = data.fx_spot_time || ''
       fxMid.value = data.fx_mid > 0 ? data.fx_mid.toFixed(4) : '-'
       updateTime.value = data.update_time
       if (targetFund.value) {
@@ -457,6 +473,14 @@ onUnmounted(() => {
 .fx-label { font-size: 12px; color: #24596f; font-weight: 600; }
 .fx-value { font-size: 20px; font-weight: 800; color: #1f3b2a; /* [AI-2026-10-12 重做 字体统一token] Consolas/monospace 旧栈 → var(--co-font-mono) */ font-family: var(--co-font-mono); }
 .fx-time { font-size: 11px; color: #8f9d90; }
+/* [2026-12-15 东哥拍板] 在岸价抓取时刻：呼吸点 + 等宽绿字，秒数跳动即汇率在实时刷新 */
+.fx-fetch-time { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-family: var(--co-font-mono); color: #2e7d4f; font-weight: 600; }
+.fx-pulse { width: 6px; height: 6px; border-radius: 50%; background: #2e7d4f; box-shadow: 0 0 0 0 rgba(46, 125, 79, .6); animation: fx-pulse 2s infinite; }
+@keyframes fx-pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(46, 125, 79, .6); }
+  70%  { box-shadow: 0 0 0 6px rgba(46, 125, 79, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(46, 125, 79, 0); }
+}
 
 .main-card { border-radius: 8px; }
 

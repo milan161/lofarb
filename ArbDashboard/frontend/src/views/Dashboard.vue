@@ -71,6 +71,14 @@
                 +{{ degradeWarnings.length - compactWarnings.length }}
               </span>
             </span>
+            <!-- [2026-12-15 东哥要求] 富途正常态提示：后端 /api/system/warnings 的 futu_ok，
+                 只在真连上且无取价故障时给；独立于 warnings（那是降级登记簿且被 slice(0,2) 截）。 -->
+            <span v-if="futuOk" class="degrade-chip dch-ok" :title="futuOk.text">{{ futuOk.short }}</span>
+            <!-- [2026-12-15 东哥拍板] 机会雷达：弹出「我的自选」成交额/新增份额榜，发现交易量大、申购多的套利机会。 -->
+            <n-button size="small" class="radar-btn" @click="showRadarModal = true"
+                      title="查看我的自选：成交额 / 新增份额排行（发现交易活跃、份额净增的套利机会）">
+              机会雷达
+            </n-button>
             <!-- [2026-12-07 东哥拍板] TAB行数据源自解释：美股ETF实时行情来源，省得每次怀疑"是不是IB没给价"。
                  三选一按真实供价源（GLD 的 source）显示：来自盈透 / 来自富途 / 暂无；字体加大加黑便于识别。 -->
             <span class="quote-source-hint" :title="`当前美股 ETF 实时行情来源：${quoteSourceText}（IB 优先，无价自动切富途，富途需 OpenD 在线）`">{{ quoteSourceText }}</span>
@@ -101,6 +109,9 @@
 
     <!-- [AI-2026-10-07] 历史记录弹窗抽为共享组件 FundHistoryModal：主看板与实时估值页（TradeWorkbench）共用 -->
     <FundHistoryModal v-model:show="showHistoryModal" :fund-code="selectedFund?.fund_code || ''" :fund="selectedFund" />
+
+    <!-- [2026-12-15 东哥拍板] 自选机会雷达弹窗：成交额/新增份额排序榜 -->
+    <WatchlistRadarModal v-model:show="showRadarModal" :rows="watchlistRows" />
 
     <!-- 白银比价弹窗 -->
     <!-- [AI-2026-11-14 修 BUG] 真正原因不是高度/定位，而是 NModal 没 import（已补）。
@@ -137,6 +148,7 @@ import { formatPrice, formatValuation, formatPercent, formatPremium,
 // [AI-2026-10-10] 主看板移除原油持仓口径小字/表头T-2净值改名：fundApi 实时持仓接口导入已删（迁往原油穿透页）
 import SilverRatio from './SilverRatio.vue'
 import FundHistoryModal from '../components/FundHistoryModal.vue'
+import WatchlistRadarModal from '../components/WatchlistRadarModal.vue'
 
 // ===== Stores =====
 // [AI-2026-10-10] 删除 const router = useRouter()：名称列跳转入口已移除，router 无其它引用
@@ -176,11 +188,13 @@ const quoteSourceText = computed(() => {
 //   独立轮询 30s：不塞进 fetchData（那是 3s 一轮，会让后端每 3s 探一次端口）。
 const degradeWarnings = ref<any[]>([])
 const compactWarnings = computed(() => degradeWarnings.value.slice(0, 2))
+const futuOk = ref<any>(null)
 const fetchWarnings = async () => {
   try {
     const res = await fetch('/api/system/warnings')
     const d = await res.json()
     degradeWarnings.value = (d?.data?.warnings || []) as any[]
+    futuOk.value = d?.data?.futu_ok || null
   } catch {
     /* 提示接口挂了不能影响看板主流程，静默 */
   }
@@ -218,6 +232,12 @@ const fetchGlobalOverview = async () => {
 const showHistoryModal = ref(false)
 const showSilverRatioModal = ref(false)
 const selectedFund = ref<any>(null)
+// [2026-12-15 东哥拍板] 机会雷达：从看板现有行里筛出自选基金，只读不写、不发新接口。
+const showRadarModal = ref(false)
+const watchlistRows = computed(() => {
+  const codes = new Set(watchlist.value || [])
+  return (tableData.value || []).filter((r: any) => codes.has(String(r.fund_code)))
+})
 const isCashManagementFund = computed(() => {
   return ['511880', '511360', '511520'].includes(selectedFund.value?.fund_code)
 })
@@ -408,7 +428,9 @@ const allColumns: DataTableColumns<any> = [
     title: () => h('div', { class: 'col-title-wrapper' }, [
       h('div', { style: 'font-size: 12px; font-weight: bold;' }, '实时估值')
     ]),
-    key: 'rt_val_display', width: 80, align: 'center',
+    // [2026-12-15 东哥定] 80→116：原宽度装不下「4位小数 + 冻/ask 徽章」，数字被拆成两行。
+    // 列定义走 h() 渲染，不继承 .num-cell 的 scoped nowrap（见全局 .frozen-cell 补 nowrap）。
+    key: 'rt_val_display', width: 116, align: 'center',
     // [AI-2026-10-09] className 'col-rt-val' 已随整列底色删除（无任何 css 引用）⇒ 一并移除
     render(row: any) {
       // [AI-2026-08-20] 盘后(≥15:00)实时估值无意义，优先显示"冻"标签
@@ -444,6 +466,16 @@ const allColumns: DataTableColumns<any> = [
               style: 'font-size:9px;color:#ea580c;margin-left:2px;',
               title: '买一盘口缺失（EARLY 单边卖盘），本估值按卖一 ask 价计算，非买一 bid 口径'
             }, 'ask')
+          ])
+        } else if (row.rt_val_basis === 'last') {
+          // [2026-12-16 东哥拍板] 夜盘流动性差、无 bid/ask 时退成交价(last)估算，
+          //   红字「last」明示这是成交价口径（非盘口 bid），一眼辨别、不误导下单。
+          top = h('span', { class: cellCls, onClick, title: tip }, [
+            row.rt_val.toFixed(4),
+            h('span', {
+              style: 'font-size:9px;color:#dc2626;margin-left:2px;font-weight:bold;',
+              title: '盘口 bid/ask 均缺失（夜盘流动性差），本估值按最近成交价 last 计算，非盘口买一价'
+            }, 'last')
           ])
         } else {
           top = h('span', { class: cellCls, onClick, title: tip }, row.rt_val.toFixed(4))
@@ -1026,7 +1058,10 @@ const tableScrollX = computed(() => {
 .dch-warning { background: #fdf3e3; color: #b45309; border-color: #f2d09a; }
 .dch-error { background: #fdeceb; color: #b91c1c; border-color: #f3b8b3; }
 .dch-info { background: #eef3f0; color: #4b6355; border-color: #cfdbd5; }
+.dch-ok { background: #e8f5ec; color: #166534; border-color: #b6e0c2; }
 .dch-more { background: #f5f5f4; color: #6b7280; border-color: #e5e7eb; }
+/* [2026-12-15 东哥拍板] TAB 行「机会雷达」按键：紧邻搜索框左侧，不抢 TAB 视线 */
+.radar-btn { margin-left: 10px; flex-shrink: 0; font-size: 12px; }
 /* [2026-12-06] 实时估值整列空白时的总说明条：浅灰、不抢眼，但一眼能看出「休市 ≠ 故障」 */
 .rt-closed-hint {
   display: flex;
@@ -1301,7 +1336,9 @@ const tableScrollX = computed(() => {
      原因：n-data-table (Naive UI) 渲染 slot 时，slot vnode 不继承父组件的 data-v-xxx 属性，
      所以 .freeze-badge[data-v-xxx] 选择器无法匹配 cell 内的 span。改为全局（不 scoped）即可生效。-->
 <style>
-.frozen-cell { display: inline-flex; align-items: center; gap: 8px; }
+/* [2026-12-15] n-data-table 的 h() 单元格拿不到 .num-cell 的 scoped nowrap，
+   数字 + 「冻」徽章会在窄列里折成两行；此处全局补 nowrap，列宽同步 80→116。 */
+.frozen-cell { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .freeze-badge {
   display: inline-block;
   margin-left: 6px;

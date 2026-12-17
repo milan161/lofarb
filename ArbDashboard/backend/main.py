@@ -95,6 +95,9 @@ _nav_scheduled_today_date = ""
 _morning_refreshed_today = False
 _morning_refresh_time = None
 market_data_service = MarketDataService(db)
+# [2026-12-15 东哥定·方案A] 8000 展示进程：IB 无价时用富途兜底【仅显示】，不看下单。
+# 物理隔离：8001 下单进程走自己的 runtime.py，不置此标志 ⇒ 下单链 fail-closed 一行未动。
+market_data_service.display_futu_fallback = True
 fund_service = FundService(db, market_data_service=market_data_service, config_service=config_service)
 holding_service = HoldingService(db, market_data_service=market_data_service)
 dashboard_snapshot_service = DashboardSnapshotService(

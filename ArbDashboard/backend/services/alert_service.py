@@ -255,6 +255,37 @@ def send_alert(msg: str, level: str = "warn", key: str = None) -> bool:
     icon = {"info": "ℹ️", "warn": "⚠️", "error": "🚨"}.get(level, "⚠️")
     text = f"{icon} [LOFarb·{level.upper()}] {msg}"
 
+    # [AI-2026-12-16 东哥拍板] BOT 只保留 ARM/AMD 保活巡检(Hermes #Oracle)。
+    # 本机事件告警(daily_updater/ops_daily/roll_guard)改走 8000 右下角系统提醒：
+    # 写本机 ops_alerts 表（dedup 沿用现有 6h 冷却），不再发 Telegram/ARM 转发。
+    # 任何写库异常都不影响主流程；下方 Telegram 投递保留但本路径已提前返回。
+    try:
+        from services import ops_alert_service as _oas
+        # [AI-2026-12-16 东哥反馈] VPS 同步失败曾一早刷 7 条（每个标的一个 key）+ 跨天不复消。
+        # ① 三类 VPS 失败 key(vps_fail_*/vps_miss_*/vps_gap_*)收敛为单一前缀，7 条并成 1 条；
+        # ② detail 去掉与 title 重复的首行，前端 white-space:pre-line 正确展示后续分行。
+        _k = key or ""
+        for _pfx in ("vps_fail_", "vps_miss_", "vps_gap_"):
+            if _k.startswith(_pfx):
+                _k = "vps_sync_" + _pfx[4:-1]   # vps_fail_* -> vps_sync_fail
+                break
+        dedup = "event:" + (_k or dk_local)
+        dk_local = _dd_key(dedup, text)
+        if not _dd_allowed(dk_local, COOLDOWN):
+            log.info("系统提醒被防刷跳过(key=%s): %s", dk_local, msg)
+            return False
+        _lines = msg.strip().splitlines()
+        _title = _lines[0][:120] if _lines else text[:120]
+        _detail = "\n".join(_lines[1:])[:900] if len(_lines) > 1 else msg[:900]
+        _oas.upsert(source="event", severity=level, title=_title,
+                    detail=_detail, dedup_key=dedup, link="")
+        _dd_mark(dk_local, COOLDOWN)
+        log.info("系统提醒已写入: %s", text)
+        return True
+    except Exception as e:
+        log.error("系统提醒写入失败(不影响主流程): %s", e)
+        return False
+
     if time.time() < _broken_until:
         log.warning("告警通道熔断中(剩余%ds)，跳过: %s", int(_broken_until - time.time()), msg)
         return False

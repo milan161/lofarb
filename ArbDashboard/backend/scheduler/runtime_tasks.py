@@ -246,49 +246,88 @@ async def lifespan(app: FastAPI):
                 return _popen_script_once([pe, sp] + args_list, sd, "daily_updater.py")
             return False
 
-        # 6. [V9.0] 9:30 清晨自动刷新 Woody/汇率/VPS
+        # 6. [V9.0] 09:18 清晨自动刷新 Woody/汇率/VPS（就绪探测 + 重试，拿到当天真实数据才算完成）
         # [AI-2026-08-02] 触发时刻可配：ARB_MORNING_REFRESH_AT="HH:MM"。
-        # [AI-2026-11-11 东哥拍板] 默认 09:20 → **09:30**，与 ARM systemd 的 09:30 对齐。
-        # 时序链：VPS woody 09:20 产出 → ARM 影子 09:25 兜底 → 两端清晨刷新 09:30 接力
-        #        （ARM 展示副本只从东京 VPS 读现成产物，必须等 VPS 全部落盘再去拉，
-        #         否则会拉到半成品）；ARM 健康检查 09:40，本机计划任务 10:00。
-        _mr_at = os.environ.get('ARB_MORNING_REFRESH_AT', '09:30')
+        # [AI-2026-12-16 东哥拍板] 本机默认 09:25 → **09:18**（要开盘前拿到当天 woody/汇率，主看板显示实时估值）；
+        #   ARM 侧用 Environment=ARB_MORNING_REFRESH_AT=09:25 覆盖，保持 09:25 不变（本轮不推 ARM 代码）。
+        # 🔴 关键：woody API / 官方中间价各有发布时窗，到 09:18 未必都已就绪，单次触发可能抓空；
+        #   老逻辑「触发即标记完成」会锁死到 18:00。故改为**就绪探测 + 重试**：
+        #   每 60s 检查当天 woody(fund_daily_factors) + 中间价(exchange_rate.usd_cny_mid) 是否真落库；
+        #   没拿到就重跑 --refresh-morning（清标记重抓，进程锁防并发），拿到真实当天数据才标记完成；
+        #   45 分钟仍拿不到 → 告警放弃。宁缺毋假：**绝不回退上一交易日中间价、绝不造假行**（东哥 12-16 铁律）。
+        _mr_at = os.environ.get('ARB_MORNING_REFRESH_AT', '09:18')
         try:
             _MR_H, _MR_M = (int(x) for x in _mr_at.split(':'))
         except Exception:
-            logger.warning(f"⚠️ [清晨刷新] ARB_MORNING_REFRESH_AT='{_mr_at}' 格式错误，回退 09:30")
-            _MR_H, _MR_M = 9, 30
+            logger.warning(f"⚠️ [清晨刷新] ARB_MORNING_REFRESH_AT='{_mr_at}' 格式错误，回退 09:18")
+            _MR_H, _MR_M = 9, 18
+
+        def _morning_data_ready(today: str) -> tuple:
+            """当天 woody 因子 + 官方中间价是否都已落库（只认真实当天数据，不回退旧值）。"""
+            try:
+                _con = sqlite3.connect(get_container().root_db_path, timeout=5)
+                try:
+                    _woody_n = _con.execute(
+                        "SELECT COUNT(*) FROM fund_daily_factors WHERE date=?", (today,)).fetchone()[0]
+                    _fx_row = _con.execute(
+                        "SELECT usd_cny_mid FROM exchange_rate WHERE date=?", (today,)).fetchone()
+                finally:
+                    _con.close()
+                _fx_v = _fx_row[0] if _fx_row else None
+                _ok = (_woody_n > 0) and (_fx_v is not None and float(_fx_v) > 0)
+                return _ok, f"woody={_woody_n}行 usd_cny_mid={_fx_v}"
+            except Exception as _e:
+                return False, f"就绪探测异常({_e})"
+
         async def morning_refresh_scheduler():
+            _first_try = None  # 本轮首次触发时刻（45min 超时保护）
             while True:
-                await asyncio.sleep(300)
+                await asyncio.sleep(60)
                 now = datetime.now()
                 # [AI-2026-10-12 东哥拍板] 仅周日跳过，周六放行——VPS crontab 每天跑，
                 # 周五美股数据必须周六清晨收（daily_updater 门控会走 _weekend_vps_pull_only）。
                 if now.weekday() == 6:
                     get_container().morning_refreshed_today = False
+                    _first_try = None
                     continue
                 today = now.strftime("%Y-%m-%d")
                 if get_container().morning_refreshed_today and today != get_container().morning_refresh_time:
                     get_container().morning_refreshed_today = False  # 新的一天
-                if not get_container().morning_refreshed_today and now.hour >= _MR_H and (now.hour > _MR_H or now.minute >= _MR_M):
+                    _first_try = None
+                if get_container().morning_refreshed_today:
+                    continue
+                if not (now.hour >= _MR_H and (now.hour > _MR_H or now.minute >= _MR_M)):
+                    continue
+                # 就绪探测（丢线程，避免 async 内同步 DB 阻塞事件循环）
+                _ok, _detail = await asyncio.to_thread(_morning_data_ready, today)
+                if _ok:
                     get_container().morning_refreshed_today = True
                     get_container().morning_refresh_time = today
-                    logger.info(f"⏰ [清晨刷新] 自动触发 --refresh-morning (Woody/汇率/VPS) @ {_MR_H:02d}:{_MR_M:02d}")
-                    system_status.add_milestone("INFO", f"⏰ {_MR_H:02d}:{_MR_M:02d} 自动清晨数据刷新")
-                    if _run_daily_updater(["--refresh-morning"]):
-                        logger.info("✅ [清晨刷新] 已启动 --refresh-morning")
-                    elif _is_script_running("daily_updater.py"):
-                        # [AI-2026-11-11 东哥] _popen_script_once 对「已在运行，防重跳过」也返回 False，
-                        # 旧文案一律打成「启动失败」WARNING ⇒ 正常防重被误读成故障
-                        # （11-11 16:50 实测：开机时 011 已在跑，16:50 定时器补触发被挡）。
-                        # 区分这两种 False，真失败仍报 WARNING。
-                        logger.info("ℹ️ [清晨刷新] daily_updater 已在运行，跳过重复启动（非失败）")
-                    else:
-                        logger.warning("⚠️ [清晨刷新] 启动失败")
+                    logger.info(f"✅ [清晨刷新] 当天 woody/汇率已就绪（{_detail}），完成 @ {now.strftime('%H:%M:%S')}")
+                    system_status.add_milestone("SUCCESS", f"⏰ 清晨数据就绪（{_detail}）")
+                    _first_try = None
+                    continue
+                # 未就绪：已有 daily_updater 在跑则等下一轮，避免并发堆积
+                if _is_script_running("daily_updater.py"):
+                    continue
+                if _first_try is None:
+                    _first_try = now
+                    logger.info(f"⏰ [清晨刷新] 到点启动（当天数据未就绪：{_detail}）@ {_MR_H:02d}:{_MR_M:02d}")
+                    system_status.add_milestone("INFO", f"⏰ {_MR_H:02d}:{_MR_M:02d} 自动清晨数据刷新（当天数据未就绪，重试中）")
+                if (now - _first_try).total_seconds() > 45 * 60:
+                    get_container().morning_refreshed_today = True
+                    get_container().morning_refresh_time = today
+                    logger.warning(f"⚠️ [清晨刷新] 重试 45 分钟仍未拿到当天 woody/汇率（{_detail}），放弃（不回退旧值、不造假行）")
+                    system_status.add_milestone("WARNING", "清晨刷新 45 分钟未拿到当天 woody/汇率，已放弃")
+                    _first_try = None
+                    continue
+                if _run_daily_updater(["--refresh-morning"]):
+                    _round = int((now - _first_try).total_seconds() // 60) + 1
+                    logger.info(f"✅ [清晨刷新] 已启动 --refresh-morning（第 {_round} 轮，{_detail}）")
 
         # [AI-2026-08-02] 总开关：设 ARB_NO_DAILY_UPDATER=1 可完全不注册清晨刷新定时器。
         # 用途：某个部署副本不需要自己触发 daily_updater（例如纯展示副本、或由外部 cron 统一调度）。
-        # 注意：ARM 已配通东京 VPS 后，09:30 清晨刷新是其静态因子的唯一自动更新入口，
+        # 注意：ARM 已配通东京 VPS 后，清晨刷新是其静态因子的唯一自动更新入口，
         #      在 ARM 上开启此开关会让静态数据重新变死，请谨慎。
         if os.environ.get('ARB_NO_DAILY_UPDATER', '0') == '1':
             logger.info("⏸️ [清晨刷新] 已被 ARB_NO_DAILY_UPDATER=1 禁用，定时器未注册")
@@ -334,6 +373,58 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(nav_update_scheduler())
         logger.info("⏰ [自动净值更新] 定时器已注册 (18:00 / 19:30 / 21:00)")
 
+        # 7.2 [2026-12-16 东哥拍板] QDII日本 HSV 下午拉回（本机专用）。
+        #
+        # 背景：东京 15:30 JST 收盘 = 北京 14:30，当天底层 ETF 收盘价下午即定格；
+        #   ARM `japan-eod-refresh.timer`（Mon..Fri 15:20）采价 + 重算 HSV 落 ARM 库。
+        #   但本机 `step13_oil_data_sync` 只在「收盘后/清晨刷新/周末补拉」三处触发，
+        #   下午没有入口 ⇒ ARM 15:20 算完，本机要等次日清晨才见到当天 HSV。
+        #   原油不受影响（美股 04:00 才收盘，本来就该隔夜），日本是唯一「当天下午能出」的品类。
+        #
+        # 本调度器 15:40（ARM 15:20 之后留 20 分钟）调 pull_oil_static_from_arm 拉回，
+        #   使本机持仓穿透页当天下午即显示 T 日 HSV。
+        # 🔴 仅本机注册（ARM 自身即权威源，无需拉自己；且 ARM 上跑会 ssh 到自己失败）。
+        # 🔴 必须 to_thread：pull_oil_static_from_arm 内含同步 ssh 子进程（20s 超时），
+        #   直接 await 会卡死单 worker 事件循环（与 /sync-oil-static 同款事故）。
+        try:
+            # ARM 判定与 holding_service._is_arm_runtime 同源（ARM 上该路径存在）：
+            # ARM 自身即 hsv 权威源，不需拉自己；且 ARM 上 ssh arm 会失败。
+            if not os.path.exists("/home/ubuntu/arbtest/database"):
+                _jp_pull_done = set()
+
+                async def _japan_hsv_pull_loop():
+                    """Mon..Fri 15:40 后拉回 ARM 算好的日本四只 HSV（当日幂等，只跑一次）。"""
+                    while True:
+                        await asyncio.sleep(300)
+                        _now = datetime.now()
+                        if _now.weekday() >= 5:
+                            continue
+                        _today = _now.strftime("%Y-%m-%d")
+                        # 跨天清理：标记里只要不含今天，说明是新的一天 → 清空重来
+                        if _today not in _jp_pull_done:
+                            _jp_pull_done.clear()
+                        else:
+                            continue  # 今天已拉过
+                        if _now.strftime("%H:%M") < "15:40":
+                            continue
+                        # 到点：拉一次（无论成败都只跑一次，避免高频打 ARM；失败靠次日清晨兜底）
+                        _jp_pull_done.add(_today)
+                        try:
+                            logger.info("⏰ [日本HSV下午拉回] 到点 15:40，从 ARM 拉取日本四只 holding_static_val ...")
+                            _r = await asyncio.to_thread(
+                                get_container().holding_service.pull_oil_static_from_arm)
+                            logger.info("✅ [日本HSV下午拉回] %s", _r.get("message", _r))
+                            system_status.add_milestone("SUCCESS", "⏰ 日本HSV下午拉回完成")
+                        except Exception as _e:  # noqa: BLE001
+                            logger.warning("⚠️ [日本HSV下午拉回] 失败（次日清晨兜底）: %s", _e)
+
+                asyncio.create_task(_japan_hsv_pull_loop())
+                logger.info("⏰ [日本HSV下午拉回] 定时器已注册（工作日 15:40，本机专用）")
+            else:
+                logger.info("ℹ️ [日本HSV下午拉回] ARM 运行时跳过（自身即权威源）")
+        except Exception as _e:  # noqa: BLE001
+            logger.warning("⚠️ [日本HSV下午拉回] 注册失败（不影响主流程）: %s", _e)
+
         # 7.5 [2026-10-08 移除] 原「收盘后数据流水线定时（15:35 自动 daily-close → export → upload）」。
         #   东哥确认该功能已取消、不再需要（deploy/H5web/daily_close_pipeline.py 已不存在）⇒ 整段删除：
         #   此前它 15:35 因脚本缺失每天静默告警，且引用的还是 deploy/ 迁移前的旧布局路径（src/deploy/…）。
@@ -347,6 +438,53 @@ async def lifespan(app: FastAPI):
     # 把 rt_val/rt_premium 快照到 database/rt_freeze.json）整段删除：程序估值与时间无关，
     # 行情展示走数据驱动（有真实盘口→显示，无数据→"等待数据"），禁止 15:00 快照覆盖 live 值。
     # rt_freeze.json / rt_cache.json 停止写入（历史文件保留）；rt_frozen 字段恒不写入。
+    #
+    # 🔴 [2026-12-15 东哥拍板 · 恢复 15:00 冻结，但口径改为「看板显示值」] 与原 4.6 被删机制
+    #   不同：拍的是 get_unified_dashboard_data 在盘后收敛**之前**算出的 rt_val（看板 15:00
+    #   那一刻显示值）落 dashboard_1500_snapshot 表；不是分钟采样表、不是 rt_freeze.json。
+    #   下方 4.6b 是**兜底**：15:00±30s 内即使无人打开看板，也主动触发一次全量重算来拍快照。
+    try:
+        from datetime import datetime as _dt15
+        from services.dashboard_1500_snapshot import in_capture_window as _in_snap_window
+        from services.fund.cache_store import _dashboard_cache as _dash_cache15
+
+        async def _dashboard_1500_snapshot_loop():
+            """每 10s 检查：命中 15:00±30s 且当日无快照 → to_thread 全量重算看板拍快照。
+
+            🔴 必须 to_thread：get_unified_dashboard_data 是同步重活（数只基金并行估值
+            1~10s），直接放事件循环会卡死所有接口（记忆里 9-30 事故）。
+            🔴 必须 invalidate 5s 缓存：否则命中缓存不会走到拍快照的代码段。
+            """
+            _done = set()   # 当日已成功拍 → 不再重复（跨天自动失效）
+            while True:
+                await asyncio.sleep(10)
+                _n = _dt15.now()
+                if not _in_snap_window(_n):
+                    continue
+                _today = _n.strftime('%Y-%m-%d')
+                if _today in _done:
+                    continue
+                try:
+                    from services.dashboard_1500_snapshot import has_snapshot as _has_snap
+                    if _has_snap(get_container().db, _today):
+                        _done.add(_today)   # 请求触发已拍到，兜底无需再动
+                        continue
+                except Exception:
+                    pass  # 读不到当无快照处理，让重算去建表/拍
+                def _force_capture():
+                    _dash_cache15.invalidate()  # 强刷，确保走到拍快照代码段
+                    return get_container().fund_service.get_unified_dashboard_data()
+                try:
+                    await asyncio.to_thread(_force_capture)
+                    _done.add(_today)
+                    logger.info("[1500快照] 兜底定时触发完成（15:00±30s 全量重算拍快照）")
+                except Exception as _e:
+                    logger.warning(f"[1500快照] 兜底定时重算失败（下个10s重试）: {_e}")
+
+        asyncio.create_task(_dashboard_1500_snapshot_loop())
+        logger.info("[1500快照] 15:00 兜底定时调度器已启动（每10s检查，命中窗口拍看板显示值）")
+    except Exception as e:
+        logger.warning(f"⚠️ [1500快照] 兜底定时调度器启动失败（请求触发仍可用）: {e}")
 
     # 4.7 [2026-08-20] 盘后收盘价兜底调度器：时间 ≥15:00 且今天 price 为 NULL 时，
     # 调 daily_updater 写今天官方收盘。解决主看板盘后显示"昨天收盘"的问题，无需等 15:35 流水线。

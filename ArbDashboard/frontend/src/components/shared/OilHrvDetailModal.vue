@@ -35,7 +35,7 @@
       <!-- 基础数据条：β/基准日/基准静态估值 对所有合约相同，只显示一次 -->
       <div style="font-size: 12px; color: #4a5f52; background: #f8f4ec; border-radius: 4px; padding: 6px 10px; margin-bottom: 8px;">
         <span style="font-weight: bold; color: #1f3b2a;">基础数据：</span>
-        β(仓位) <b>{{ firstContract?.valid_weight_sum != null ? (firstContract.valid_weight_sum * 100).toFixed(2) + '%' : '-' }}</b>
+        <span title="仓位覆盖 = 季报有效权重和，整基金原油总敞口系数；下方每手MCL份数按此口径算（实盘口径，与 woody 一致）" style="cursor: help; border-bottom: 1px dotted #8f9d90;">仓位覆盖</span> <b>{{ firstContract?.valid_weight_sum != null ? (firstContract.valid_weight_sum * 100).toFixed(2) + '%' : '-' }}</b>
         　｜　基准日 <b>{{ firstContract?.base_date || firstContract?.freeze_trade_date || '-' }}</b>
         　｜　基准静态估值 <b>{{ firstContract?.base_nav != null ? Number(firstContract.base_nav).toFixed(4) : '-' }}</b>
       </div>

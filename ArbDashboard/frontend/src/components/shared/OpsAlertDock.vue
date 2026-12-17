@@ -231,6 +231,9 @@ onUnmounted(() => {
 .ops-item-detail {
   color: #6b6375; font-size: 12px; margin-top: 3px; line-height: 1.5;
   word-break: break-all;
+  /* [AI-2026-12-16 东哥反馈] 详情里的 \n 之前被折叠成一行、全挤在一起；
+     pre-line 保留换行、同时允许长行自动折行。 */
+  white-space: pre-line;
 }
 .ops-item-meta {
   display: flex; gap: 8px; align-items: center;

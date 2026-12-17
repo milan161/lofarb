@@ -26,6 +26,8 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from arbcore.utils import silent_failures
+from arbcore.utils.ib_client_id import (
+    base_client_id, alt_client_id, CLIENT_ID_IN_USE)
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,9 @@ except ImportError:  # 本机 8000 venv 未装 ibapi 时不能拖垮主服务，
 
 HOST = "127.0.0.1"
 PORTS = [4001, 4002, 7496, 7497]
-CLIENT_ID = 92              # 避开 test 91、inspect 88、8000 行情侧 2、8001 下单侧 1
+# 默认 92（避开 test 91/inspect 88/8000 行情侧 2/8001 下单侧 1）；env 可覆盖；
+# [2026-12-16] 326=被占用时 connect_collector 自动换高段号重试（见 arbcore/utils/ib_client_id.py）
+CLIENT_ID = base_client_id("ARB_IB_GIFT_CLIENT_ID", 92)
 REQ_ID = 92001
 MARKET_DATA_TYPE = 3        # DELAYED 免费延迟流
 BJ = timezone(timedelta(hours=8))
@@ -293,24 +297,50 @@ print(json.dumps({'pushed': n}))
         return {"status": "error", "message": str(e)[:200]}
 
 
+# [2026-12-16] 326 换号后记住生效号：短连接每 5 分钟重建，若默认号仍被僵尸占用，
+#   不必每次都从默认号撞一遍 326 再换（省一次失败连接 + 日志噪音）。
+_ACTIVE_CLIENT_ID = None
+
+
 def connect_collector():
-    for port in PORTS:
-        c = GIFTCollector()
-        try:
-            c.connect(HOST, port, clientId=CLIENT_ID)
-        except Exception as e:
-            logger.debug("[gift-ib] 端口 %s 连接异常: %s", port, e)
-            continue
-        threading.Thread(target=c.run, daemon=True, name="gift-ib-run").start()
-        time.sleep(1.5)
-        if not c.isConnected():
-            logger.debug("[gift-ib] 端口 %s 未连上", port)
+    # [2026-12-16] clientId 可配 + 326 自动换号：旧进程残留占住默认号时，
+    #   不在同号上死等，换高段号再试（最多换 3 次，避免无限换号）。
+    global _ACTIVE_CLIENT_ID
+    cid = _ACTIVE_CLIENT_ID or CLIENT_ID
+    tried = {cid}
+    for swap in range(4):
+        for port in PORTS:
+            c = GIFTCollector()
             try:
-                c.disconnect()
+                c.connect(HOST, port, clientId=cid)
             except Exception as e:
-                silent_failures.note('arbcore.fetchers.ib_gift_collector.connect_collector', e)
-            continue
-        return c
+                logger.debug("[gift-ib] 端口 %s 连接异常: %s", port, e)
+                continue
+            threading.Thread(target=c.run, daemon=True, name="gift-ib-run").start()
+            time.sleep(1.5)
+            # 326=clientId 被占用 ⇒ 断干净、换号，跳出端口循环重来
+            if any(code == CLIENT_ID_IN_USE for code, _ in getattr(c, "errors", [])):
+                logger.warning("[gift-ib] clientId=%s 被占用(326)，换号重试(%s/3)", cid, swap + 1)
+                try:
+                    c.disconnect()
+                except Exception as e:
+                    silent_failures.note('arbcore.fetchers.ib_gift_collector.connect_collector.326', e)
+                new_cid = alt_client_id(tried)
+                tried.add(new_cid)
+                cid = new_cid
+                _ACTIVE_CLIENT_ID = cid   # 记住换后的号，下次采集直接用
+                break
+            if not c.isConnected():
+                logger.debug("[gift-ib] 端口 %s 未连上", port)
+                try:
+                    c.disconnect()
+                except Exception as e:
+                    silent_failures.note('arbcore.fetchers.ib_gift_collector.connect_collector', e)
+                continue
+            return c
+        else:
+            # 所有端口都试过且未遇 326 ⇒ 网关没开/其它故障，不再换号
+            return None
     return None
 
 

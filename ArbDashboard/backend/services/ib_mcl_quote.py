@@ -16,7 +16,8 @@
 8000 侧盘口 5s 轮询 + 分时曲线 3s tick + 估值页，短连接根本撑不住：
   · 每次建连 3~4s ⇒ 盘口永远滞后，且反复 connect/disconnect 会触发 IB Error326(客户端互踢)。
 所以本模块：
-  · 单例 + 后台常驻一条 IB 连接（clientId=96，避开 87/88-90/91/93/94/95/8000随机）；
+  · 单例 + 后台常驻一条 IB 连接（默认 clientId=96，env ARB_IB_MCL_CLIENT_ID 可覆盖；
+    326=被占用时自动换高段随机号重连，见 arbcore/utils/ib_client_id.py）；
   · 按需 reqMktData 订阅被请求的合约月（近月 2701 / 2702 / 2703 各自独立 reqId）；
   · tickPrice 回调把 BID/ASK/LAST 写进内存字典 ⇒ 取价函数零网络 IO、毫秒级返回；
   · 断线自动重连并恢复全部订阅；tick 超过 FRESH_SEC 视为陈旧 ⇒ 抛错让调用方回退新浪（宁缺毋假）。
@@ -42,6 +43,8 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from arbcore.utils import silent_failures
+from arbcore.utils.ib_client_id import (
+    base_client_id, alt_client_id, CLIENT_ID_IN_USE)
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +60,7 @@ except ImportError:  # pragma: no cover
 
 HOST = "127.0.0.1"
 PORT = 4001                 # 行情权限挂在实盘账户，必须连实盘 GW（4002 模拟测不到 MCL 实时）
-CLIENT_ID = 96              # 错开 87 合约查询 / 88-90 inspect / 91 延迟 / 93 权限 / 94 8001实时 / 95 depth / 8000随机(1000+)
+CLIENT_ID = base_client_id("ARB_IB_MCL_CLIENT_ID", 96)  # 默认 96（错开 87/88-90/91/93/94/95）；env 可覆盖；326 占用时自动换号
 REQ_BASE = 96000
 CONNECT_WAIT_SEC = 3.0
 FRESH_SEC = 30.0            # tick 超过 30s 未更新视为陈旧 → 回退新浪，防用旧价画假盘口
@@ -129,6 +132,7 @@ class _QuoteClient(EWrapper, EClient):
         EClient.__init__(self, self)
         self.svc = service
         self.ready = threading.Event()
+        self.id_in_use = threading.Event()   # [2026-12-16] 收到 326=clientId 被占用时置位，触发自动换号
         self.mode = None
 
     def nextValidId(self, orderId):
@@ -163,6 +167,9 @@ class _QuoteClient(EWrapper, EClient):
         # 农场/连接类通知不算失败；354(未订阅)/2152(无深度许可)等记入诊断
         if errorCode in (10197, 2104, 2106, 2107, 2157, 2158, 2108, 2119, 2105):
             return
+        # [2026-12-16] 326=clientId 已被占用（旧进程残留未释放）⇒ 置位让 _connect 换号重连
+        if errorCode == CLIENT_ID_IN_USE:
+            self.id_in_use.set()
         self.svc._on_error(reqId, errorCode, str(errorString)[:120])
 
     # 🔴 硬保护：本服务只读行情
@@ -190,6 +197,7 @@ class MCLQuoteService:
     def _setup(self):
         self._lock = threading.RLock()
         self._client = None
+        self._client_id = CLIENT_ID   # [2026-12-16] 当前生效号，326 占用时改为高段随机号
         self._subs = {}       # contract(4位) -> reqId
         self._levels = {}     # contract(4位) -> dict(last,bid,ask,ts)
         self._mode = None
@@ -236,15 +244,33 @@ class MCLQuoteService:
     def _connect(self):
         if not IBAPI_OK:
             return
+        with self._lock:
+            cid = self._client_id
         c = _QuoteClient(self)
         try:
-            c.connect(HOST, PORT, clientId=CLIENT_ID)
+            c.connect(HOST, PORT, clientId=cid)
         except Exception as e:
             self._reconnect_interval = min(self._reconnect_interval * 2, self._MAX_RECONNECT)
             logger.debug("[mcl-quote] 连接 4001 失败: %s", e)  # 降噪：改为 debug，退避拉长即可
             return
         threading.Thread(target=c.run, daemon=True, name="ib-mcl-quote-client").start()
-        if not c.ready.wait(timeout=CONNECT_WAIT_SEC):
+        # [2026-12-16] 326(被占用)与 nextValidId 竞速：326 先到 ⇒ 立刻换高段号重试，
+        #   不退避（这是"号被占"不是"网关没开"，退避只会拖慢恢复）。
+        deadline = time.monotonic() + CONNECT_WAIT_SEC
+        while not c.ready.is_set() and time.monotonic() < deadline:
+            if c.id_in_use.is_set():
+                try:
+                    c.disconnect()
+                except Exception as e:
+                    silent_failures.note('services.ib_mcl_quote._connect.326', e)
+                with self._lock:
+                    self._client_id = alt_client_id({cid})
+                    self._errors.append((CLIENT_ID_IN_USE, f"clientId={cid} 被占用，已换号 {self._client_id}"))
+                logger.warning("[mcl-quote] clientId=%d 被占用(326)，自动换号 → %d 并立即重连", cid, self._client_id)
+                self._reconnect_interval = 2.0   # 复位退避，下一轮 _guard 立刻用新号连
+                return
+            time.sleep(0.02)
+        if not c.ready.is_set():
             try:
                 c.disconnect()
             except Exception as e:
@@ -261,7 +287,7 @@ class MCLQuoteService:
         c.reqMarketDataType(1)      # LIVE（只认实时，回落 type3 会被拒）
         for contract in subs:
             self._subscribe(contract)
-        logger.info("[mcl-quote] ✅ 已连接 IB 4001 clientId=%d，恢复订阅 %s", CLIENT_ID, subs)
+        logger.info("[mcl-quote] ✅ 已连接 IB 4001 clientId=%d，恢复订阅 %s", cid, subs)
 
     def _on_disconnected(self):
         with self._lock:
@@ -353,7 +379,8 @@ class MCLQuoteService:
             return {
                 "connected": self._connected(),
                 "mode": self._mode,
-                "client_id": CLIENT_ID,
+                "client_id": self._client_id,   # [2026-12-16] 当前生效号（326 换号后可能 ≠ 默认 96）
+                "client_id_default": CLIENT_ID,
                 "subs": dict(self._subs),
                 "levels": {k: dict(v) for k, v in self._levels.items()},
                 "errors": list(self._errors[-10:]),

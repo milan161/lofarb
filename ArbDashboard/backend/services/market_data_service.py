@@ -156,6 +156,24 @@ class MarketDataService:
         self._futu_fail_symbols: Dict[str, float] = {}
         self._quote_fail_lock = threading.Lock()
 
+        # [2026-12-15 东哥定] 已知无行情源标的（quote_permission.state='no'）不报取价故障。
+        # 这批标的（COMT/QQQ/NASDAQ 独家等）库表已明确标注"IB API 无权限、不追"，取不到价是
+        # 设计内预期（主看板已显示"无取价源"），再刷"富途取价故障"告警是噪音。
+        # 只影响告警登记，不碰取价/订阅白名单。300s TTL 缓存，配置可在前端改后自动生效。
+        self._known_no_source: frozenset = frozenset()
+        self._known_no_source_ts: float = 0.0
+        self.KNOWN_NO_SOURCE_TTL = 300.0
+
+        # [2026-12-15 东哥定·方案A] 展示进程富途兜底开关 —— 默认【关闭】。
+        #   背景：IB 每天北京时间 13:15 左右因服务器自动重启导致数据场短线（ticket 已申请换 location），
+        #   这段窗口 route=IB 的 ETF 全部取不到价 → 主看板"无取价源"一片空，A股盘中看不到溢价率。
+        # ✅ 展示进程（8000 LOFarb）在 main.py 显式置 True：IB 无价时用富途价兜底【仅显示】，
+        #    并在返回里标注 source='富途兜底' + fallback=True，前端可区分来源。
+        # 🔴 下单进程（8001 LOFTrader）【不置此标志，保持 False】：route=IB 标的 IB 无价 ⇒ None
+        #    ⇒ fail-closed 不下单。下单链 one line 未动，富途价绝不渗入下单决策。
+        # 两进程各自 new 一个 MarketDataService（不同 OS 进程，实例内存不共享），故此标志物理隔离。
+        self.display_futu_fallback = False
+
         # [2026-12-06 东哥拍板] 标的开市判定缓存 {(日期, 符号): bool}，跨日自动失效（TTL=当日）。
         #   52 只基金 × 每轮取价都查一次交易所日历代价不低（exchange_calendars 首次加载很重），
         #   按天缓存后一天只算一次；超 1024 条整体清空即可，无需定时器。
@@ -452,8 +470,40 @@ class MarketDataService:
     #     （东哥：担心 IB 故障时富途价误导下单判断——IB 才是真实下单通道，没价就明说没价）。
     #   route=FUTU 的标的（QQQ 系/混装）没价 ⇒ 'futu_quote_fail' (warning)，富途本就是它们的主源。
     # 集合管理：一只标的成功取价只清它自己；全部恢复才 clear 整条告警，避免多标的互相误清。
+    def _is_known_no_source(self, symbol: str) -> bool:
+        """该标的库表已标注"无行情源"(state='no')？是则取不到价属预期，不报故障告警。
+
+        数据源：quote_permission.state='no'（现有 23 只，COMT/QQQ/NASDAQ 独家等）。
+        只读 state 列，不改取价/订阅白名单。缓存 300s，配置变更后自动刷新。
+        """
+        now = time.time()
+        if now - self._known_no_source_ts > self.KNOWN_NO_SOURCE_TTL:
+            try:
+                _con = self.db._get_conn()
+                try:
+                    rows = _con.execute(
+                        "SELECT UPPER(symbol) FROM quote_permission WHERE state='no'"
+                    ).fetchall()
+                    self._known_no_source = frozenset(str(r[0]).upper() for r in rows)
+                finally:
+                    try:
+                        _con.close()
+                    except Exception:
+                        pass
+            except Exception as e:
+                silent_failures.note('services.market_data_service.known_no_source', e)
+                # 读失败时保持上一版缓存（首次则为空集 ⇒ 退化为原行为，不影响正确性）
+            self._known_no_source_ts = now
+        return str(symbol or '').strip().upper() in self._known_no_source
+
     def _note_quote_fail(self, source: str, symbol: str, reason: str = "") -> None:
-        """登记一条取价故障（同 code 覆盖式写，TTL 30 分钟）。"""
+        """登记一条取价故障（同 code 覆盖式写，TTL 30 分钟）。
+
+        [2026-12-15 东哥定] 已知无源标的（state='no'）跳过：主看板已显示"无取价源"，
+        状态栏再刷一条故障告警是重复噪音。取价/订阅逻辑完全不动。
+        """
+        if self._is_known_no_source(symbol):
+            return
         bucket = self._ib_fail_symbols if source == 'IB' else self._futu_fail_symbols
         code = 'ib_quote_fail' if source == 'IB' else 'futu_quote_fail'
         with self._quote_fail_lock:
@@ -744,12 +794,23 @@ class MarketDataService:
             else:
                 self._note_quote_fail('IB', symbol, "IB Reader 未初始化")
 
-            # ── [2026-12-15 东哥定·铁律] route=IB 标的【禁富途兜底】──
-            # 东哥原话：担心 IB 故障时走富途行情会误导（真正下单走 IB，富途有价也会下单失败），
-            # 所以要告警提醒「IB 出故障」。⇒ 这批 30 只标的取不到 IB 真价就是 None，
-            # 不再偷偷切富途。route=FUTU 的标的走下面独立分支，不受本规则影响。
+            # ── [2026-12-15 东哥定·铁律] route=IB 标的【下单链禁富途兜底】──
+            # 东哥原话：担心 IB 故障时走富途行情会误导下单（真正下单走 IB，富途有价也会下单失败），
+            # ⇒ 下单进程（8001，display_futu_fallback=False）取不到 IB 真价就是 None + 告警，fail-closed。
+            # ── [2026-12-15 东哥定·方案A] 展示进程（8000，标志=True）例外 ──
+            # 展示只需"看得见价"，不涉及下单：IB 无价时用富途兜底显示（source 标注"富途兜底"），
+            # 兜底成功即撤销该标的的 IB 故障登记（有价了就不报故障）。下单进程永不进此分支。
+            # [2026-12-15 东哥二次拍板] 展示兜底不受 in_window 限制：富途 5×23h 全时段有价，
+            # 展示进程(8000)只要 IB 没拿到真价就该用富途兜底显示——盘后 17:00 之后同样要看得见价。
+            # 窗口判据 is_a_share_session() 只管 IB 订阅开不开，不该闸住走富途的兜底。
+            # 下单进程(8001) display_futu_fallback=False，永不进此分支，fail-closed 红线不动。
+            if getattr(self, 'display_futu_fallback', False):
+                _fb = self._futu_display_fallback(symbol)
+                if _fb is not None:
+                    self._clear_quote_fail('IB', symbol)
+                    return _fb
             if in_window:
-                return None  # 行情窗口内：IB 无价 ⇒ None（告警已在上面登记）
+                return None  # 下单进程 / 兜底失败：IB 无价 ⇒ None（告警已在上面登记）
             if self.ib_reader and self.ib_reader.connected:
                 return {       # 窗口外：IB有连接但没行情，返回占位（非故障）
                     'symbol': symbol,
@@ -844,6 +905,55 @@ class MarketDataService:
         if symbol not in self.realtime_manager.symbols:
             self.realtime_manager.subscribe([symbol])
         return self.realtime_manager.get_quote(symbol)
+
+    def _futu_display_fallback(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """[2026-12-15 东哥定·方案A] 展示兜底：IB 无价时用富途盘口顶上，仅展示。
+
+        调用方只有 get_realtime_quote 的 IB 分支，且必须 self.display_futu_fallback=True
+        （只有 8000 展示进程置位；8001 下单进程永不调用本方法）。
+
+        门禁与 FUTU 主分支一致（全 0 当无数据、熔断/禁用/休市不取），但**不登记任何取价故障告警**
+        —— 兜底是展示的补丁，富途自己没价是另一回事，不应把 route=IB 标的的 IB 故障
+        误记成 futu_quote_fail。返回的 quote 带 source='富途兜底' + fallback=True，
+        让前端/估值展示能标注来源（东哥要"用富途兜底显示"，来源是透明的）。
+        """
+        reader = self.futu_reader
+        if reader is None or getattr(reader, 'disabled', False) \
+                or getattr(reader, 'session_closed', False):
+            return None
+        if self._circuit_is_tripped('富途'):
+            logger.debug(f"[展示兜底] 富途已熔断，跳过 {symbol}")
+            return None
+        # 已知无源标的（COMT/QQQ 等 state='no'）：库表明确无行情源，兜底也无意义，直接放弃
+        if self._is_known_no_source(symbol):
+            return None
+        try:
+            success, _msg, prices = reader.get_prices([symbol])
+            if not success or symbol not in prices:
+                return None
+            quote = prices[symbol] or {}
+            bid = quote.get('bid', 0) or 0
+            ask = quote.get('ask', 0) or 0
+            last = quote.get('last', 0) or 0
+            # 与 FUTU 主分支同门禁：全 0 = 无数据，不拿空价污染展示
+            if not (bid > 0 or ask > 0 or last > 0):
+                return None
+            self._circuit_record_success('富途')  # 兜底拿到价也算富途活着
+            return {
+                'symbol': symbol,
+                'price': last if last > 0 else bid,
+                'bid': bid,
+                'ask': ask if ask > 0 else bid,
+                'bid_size': quote.get('bid_size', 0) or 0,
+                'ask_size': quote.get('ask_size', 0) or 0,
+                'amount': quote.get('bid_size', 0) or 0,
+                'source': '富途兜底',
+                'fallback': True,          # 前端/估值可据此标注"兜底价"
+                'stale': False,
+            }
+        except Exception as e:
+            logger.debug(f"[展示兜底] 富途取 {symbol} 异常: {e}")
+            return None
 
     # [AI-2026-08-03] 双源盘口对比（仅展示用，不改任何计算路径）。
     # 实时估值计算仍只用 IB（见 get_realtime_quote 的 IB 优先逻辑），本方法把 IB 与富途

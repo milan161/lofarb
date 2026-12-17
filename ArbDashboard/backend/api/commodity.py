@@ -420,19 +420,24 @@ def calc_realtime_valuation(
 
 
 @router.get("/api/funds/oil_rt_val")
-def calc_oil_rt_val(code: str = Query(..., description="原油基金代码（160723/161129/501018）")):
+def calc_oil_rt_val(
+    code: str = Query(..., description="原油基金代码（160723/161129/501018）"),
+    contract: str = Query(None, description="对冲合约月（如2702）；不传则用近月。前端可切换，选哪月取哪月 MCL 价"),
+):
     if code not in OIL_RT_FUNDS:
         return JSONResponse(status_code=422, content={
             "status": "error", "message": "仅原油三只基金走 hrv(CL/MCL) 口径"})
     try:
         def _fetch_with(level):
-            def _f(contract):
-                q = get_container().holding_service.fetch_cl_quote_levels(contract)
+            def _f(c):
+                q = get_container().holding_service.fetch_cl_quote_levels(c)
                 return (q[level], q[3])
             return _f
 
         results = {}
         selected = None
+        active_contracts: list = []
+        all_months: list = []   # 本基金本次可取的合约月（前端选择器选项，随换月自动更新）
         for level in (0, 1, 2):  # last / bid / ask
             r = get_container().holding_service.get_realtime_valuation(code, cl_fetcher=_fetch_with(level))
             if not r or r.get("status") not in ("ok", "partial"):
@@ -440,7 +445,16 @@ def calc_oil_rt_val(code: str = Query(..., description="原油基金代码（160
                     "status": "error",
                     "message": f"{code} hrv[{level}] 基准不可用: {(r or {}).get('message')}"})
             if selected is None:
-                selected = r.get("selected_contract")
+                # [2026-12-16 东哥] 前端可指定对冲合约月（谁用谁选，不依赖会过期的配置表）；
+                # 校验该月在 get_realtime_valuation 算出的 contracts 里，非法则回退近月 active[0]。
+                active_contracts = r.get("active_contracts") or []
+                all_months = [m for m in (r.get("contracts") or {}).keys()
+                              if (r["contracts"][m] or {}).get("status") == "ok"]
+                default_c = r.get("selected_contract")
+                selected = contract if (contract and contract in all_months) else default_c
+                if contract and selected != contract:
+                    logger.warning("[%s] oil_rt_val 请求合约 %s 不在可算月份 %s，回退 %s",
+                                   code, contract, all_months, selected)
             c = (r.get("contracts") or {}).get(selected) or {}
             if c.get("status") != "ok" or not c.get("hrv") or c["hrv"] <= 0:
                 return JSONResponse(status_code=422, content={
@@ -469,6 +483,9 @@ def calc_oil_rt_val(code: str = Query(..., description="原油基金代码（160
             "status": "ok",
             "code": code,
             "selected_contract": selected,
+            "active_contracts": active_contracts,  # 前端合约月选择器渲染用
+            "available_contracts": all_months,     # 本次可取合约月（前端下拉选项，随换月自动更新）
+            "requested_contract": contract,        # 前端这次请求的月（便于核对是否被回退）
             # safe = CL 买一档 hrv（开仓侧）；peg = CL 卖一档 hrv（平仓侧）；last = 现价档
             "safe": results[1],
             "peg": results[2],

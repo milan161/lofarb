@@ -415,8 +415,11 @@ class IntradaySamplerService:
         if not (hsv > 0 and hrv > 0):
             return None
         premium = (lof_price / hrv - 1) * 100 if lof_price > 0 else None
-        open_prem = (lof_bid / hrv - 1) * 100 if lof_bid > 0 else None
-        close_prem = (lof_ask / hrv - 1) * 100 if lof_ask > 0 else None
+        # [2026-12-17 修正] 四口径铁律（东哥 12-16 定）：①开仓砸单 = LOF**卖一** ÷ 估值 − 1；
+        #   ③平仓砸单 = LOF**买一** ÷ 估值 − 1。原实现两列写反（open 用 bid / close 用 ask），
+        #   与 _sample_oil(459-460)、通用分支(949-951) 及主看板 rt_premium(lof_ask1) 不一致 ⇒ 订正。
+        open_prem = (lof_ask / hrv - 1) * 100 if lof_ask > 0 else None
+        close_prem = (lof_bid / hrv - 1) * 100 if lof_bid > 0 else None
         return (hrv, premium, open_prem, close_prem, None, None, None)
 
     def _sample_oil(self, code: str, lof_price: float, lof_bid: float, lof_ask: float):
@@ -897,39 +900,50 @@ class IntradaySamplerService:
                             logger.info(f"[采样] {code} 篮子成分 {','.join(_stale_syms)} "
                                         f"富途无报价（残档）→ 本分钟不落库（宁缺毋假）")
                             continue
-                        # 计算实时估值（传入完整符号格式的current_etfs）
-                        res = self.calculator.calculate(fund, current_fx, current_etfs)
+                        # [2026-12-16 东哥拍板 C] 估值分母与砸单开/平**全部走实时盘口 bid/ask**，
+                        #   不再用 ETF 成交价(last)当分母；且多腿基金**所有腿**都换盘口价，
+                        #   不只 portfolio[0]（原实现只替主腿、其余腿仍是 last，口径不干净）。
+                        #   铁律 11d：任何基金估值分母禁用成交价/收盘价。美股 5×23 交易、
+                        #   A股时段=美股 EXTEND 有真实盘口，2026-12-16 定。
+                        #   取价规则：bid>0 用 bid；bid 缺失但 ask>0 用 ask（EARLY 单边属正常形态，11b）；
+                        #   两者都缺则保留原值（此时 _basket_stale_symbols 通常已拦截，属最后兜底）。
+                        etfs_bid = dict(current_etfs)
+                        etfs_ask = dict(current_etfs)
+                        for _sym, _ep in self.etf_prices.items():
+                            _b = _scalar_level(_ep.get('bid', 0))
+                            _a = _scalar_level(_ep.get('ask', 0))
+                            if _b > 0:
+                                etfs_bid[_sym] = _b
+                                etfs_ask[_sym] = _a if _a > 0 else _b
+                            elif _a > 0:
+                                etfs_bid[_sym] = _a
+                                etfs_ask[_sym] = _a
+
+                        # A 案：rt_val 分母 = 全腿 bid（与 open_premium 同源，消除 last 优先隐患）
+                        res = self.calculator.calculate(fund, current_fx, etfs_bid)
                         if not (res and res.get('rt_val') and res['rt_val'] > 0):
                             continue
                         rt_val = res['rt_val']
-                        premium = (price / rt_val - 1) * 100
+                        # [2026-12-16 东哥定] premium 列改①开仓砸单口径：分子用 LOF 卖一(ask)，
+                        #   与「单一位置统一①」一致。LOF 卖一缺失（收盘后 A股无盘口、只剩成交价）
+                        #   退现价 price 兜底；主看板兜底读该行时按 lof_ask1 是否为空判定并标 last。
+                        premium = None
+                        if lof_ask > 0:
+                            premium = (lof_ask / rt_val - 1) * 100
+                        elif price > 0:
+                            premium = (price / rt_val - 1) * 100
 
-                        # [2026-08-21] 计算真实开仓/平仓溢价率
-                        # open_premium = (LOF_ask1 / backendRtValSafe - 1) * 100  # 买LOF吃卖一
-                        # close_premium = (LOF_bid1 / backendRtValPeg - 1) * 100   # 卖LOF吃买一
-                        # backendRtValSafe: 用ETF买一价（bid）计算
-                        #   开仓时卖空ETF吃买一（低价），成本保守→估值偏低→溢价偏高
-                        # backendRtValPeg: 用ETF卖一价（ask）计算
-                        #   平仓时买平ETF吃卖一（高价），成本激进→估值偏高→溢价偏低
+                        # [2026-08-21] 真实开仓/平仓溢价率：
+                        #   open_premium = LOF卖一 / 估值Safe − 1（买LOF吃卖一、卖空ETF吃买一，成本保守）
+                        #   close_premium = LOF买一 / 估值Peg − 1（卖LOF吃买一、买平ETF吃卖一，成本激进）
+                        # 落库盘口列（主标的，供回溯）——取值口径不动
                         etf_symbol = portfolio[0].get('symbol', '') if portfolio else ''
                         etf_bid = _scalar_level(self.etf_prices.get(etf_symbol, {}).get('bid', 0)) if etf_symbol else 0
                         etf_ask = _scalar_level(self.etf_prices.get(etf_symbol, {}).get('ask', 0)) if etf_symbol else 0
 
-                        # 构建safe/peg两种估值所需的ETF价格字典
-                        etfs_safe = dict(current_etfs)  # 默认用last价
-                        etfs_peg = dict(current_etfs)
-                        if etf_symbol:
-                            # safe估值：用ETF bid价（开仓卖空ETF吃买一，成本保守）
-                            if etf_bid > 0:
-                                etfs_safe[etf_symbol] = etf_bid
-                            # peg估值：用ETF ask价（平仓买平ETF吃卖一，成本激进）
-                            if etf_ask > 0:
-                                etfs_peg[etf_symbol] = etf_ask
-
-                        # 计算backendRtValSafe和backendRtValPeg
-                        res_safe = self.calculator.calculate(fund, current_fx, etfs_safe)
-                        res_peg = self.calculator.calculate(fund, current_fx, etfs_peg)
-                        backend_rt_val_safe = res_safe.get('rt_val', 0) if res_safe else 0
+                        # Safe=rt_val（全腿 bid，同源）；Peg=全腿 ask 再算一次
+                        backend_rt_val_safe = rt_val
+                        res_peg = self.calculator.calculate(fund, current_fx, etfs_ask)
                         backend_rt_val_peg = res_peg.get('rt_val', 0) if res_peg else 0
 
                         open_premium = None

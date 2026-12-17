@@ -310,6 +310,13 @@ class DailyUpdater(BaseApp):
             
             if synced_data_list:
                 self.logger.info(f"[VPS] {data_type} 数据同步完成，共获取 {len(synced_data_list)} 天记录")
+                # [AI-2026-12-16 东哥反馈] 同步成功 => 自动消掉本机系统提醒里的 VPS 失败告警
+                # （仅清提醒，不碰数据/交易）。按前缀批量 resolve，失败则静默不影响主流程。
+                try:
+                    from services import ops_alert_service as _oas
+                    _oas.resolve_prefix('event:vps_sync_')
+                except Exception as _e:
+                    self.logger.debug(f"[VPS] 消警失败(忽略): {_e}")
             # [AI-2026-10-11] 状态化：区分「有今日文件」与「无今日文件」——
             # 后者可能是正常时滞（如本机 08:00 跑流水线时 VPS 16:30 的产物还没出），**不报警**。
             today = datetime.now().strftime('%Y-%m-%d')
@@ -1532,15 +1539,51 @@ class DailyUpdater(BaseApp):
         if vps_nav:
             target_date = self._vps_expected_trade_date('nav')
             window = self._vps_coverage_window('nav', target_date)
+            # [2026-12-17 东哥定 A] 只导最近 5 天（窗口起 = target-4d）+ **跳过库内已同值行**。
+            #   旧实现逐行 `_safe_save_fund_data`（每行 open+3SELECT+单行 commit，ARM 云盘 ~0.2s/行
+            #   × 2700 行 ≈ 10 分钟）⇒ 把整条流水线拖到 09:39，hsv 基准开盘后才刷新。
+            #   预读现有 nav 一次，值未变/窗口外直接跳过 → 秒级；补历史用 ARB_NAV_IMPORT_FULL=1（全量）。
+            _nav_full = os.environ.get('ARB_NAV_IMPORT_FULL', '0') == '1'
+            _nav_floor = None if _nav_full else window[0]
+            _exist_nav = {}
+            try:
+                _cn = self.db._get_conn()
+                try:
+                    for _r in _cn.execute(
+                            "SELECT fund_code, date, nav FROM unified_fund_history WHERE nav IS NOT NULL").fetchall():
+                        _exist_nav[(str(_r[0]), str(_r[1])[:10])] = _r[2]
+                finally:
+                    _cn.close()
+            except Exception as _e:
+                self.logger.warning(f"⚠️ [VPS-nav] 预读现有 nav 失败（退化逐行写）: {_e}")
+                _exist_nav = {}
+            _nav_written = 0
+            _nav_skipped = 0
             for entry in vps_nav:
                 content = entry.get('content', {})
                 for row in content.get('rows', []):
                     code_v = str(row.get('code', ''))
                     date_v = str(row.get('date', ''))[:10]
                     nav_v = row.get('nav')
-                    if code_v and date_v and nav_v:
-                        self._safe_save_fund_data(date_str=date_v, fund_code=code_v, nav=nav_v)
-            self.logger.info(f"✅ [VPS] 净值已导入（目标交易日 {target_date}）；下方按DB实际进度判定是否补位")
+                    if not (code_v and date_v and nav_v):
+                        continue
+                    if _nav_floor and date_v < _nav_floor:
+                        _nav_skipped += 1
+                        continue
+                    _old = _exist_nav.get((code_v, date_v))
+                    if _old is not None:
+                        try:
+                            if abs(float(_old) - float(nav_v)) <= 1e-6:
+                                _nav_skipped += 1
+                                continue
+                        except (TypeError, ValueError):
+                            pass
+                    self._safe_save_fund_data(date_str=date_v, fund_code=code_v, nav=nav_v)
+                    _exist_nav[(code_v, date_v)] = nav_v
+                    _nav_written += 1
+            self.logger.info(
+                f"✅ [VPS] 净值已导入（目标交易日 {target_date}，窗口起 {_nav_floor or '全量'}，"
+                f"写入 {_nav_written} 行、跳过 {_nav_skipped} 行）；下方按DB实际进度判定是否补位")
 
         # [2026-11-10 东哥新机制] 计算「DB净值落后预期日期」的 code（VPS给了陈旧值也算缺失）
         missing = [c for c in all_codes

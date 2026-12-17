@@ -6,10 +6,13 @@
 - 仅保留「盘后现价收敛」apply_post_close_price_convergence：
   ≥15:00 时把 realtime_price 收敛到官方收盘价 price，根治白银 AG0 夜盘源盘后残留当日
   tick(如1.985)被当现价的问题（原 2026-08-21 冻结逻辑中唯一保留的段落，一处根治）。
-- [2026-12-11 东哥拍板] 新增「盘后估值收敛」apply_post_close_valuation：
-  ≥15:00 时把 rt_val/realtime_price 收敛到 fund_intraday_quotes 当日 15:00 的真实采样。
-  🔴 与 §5.1 被禁的冻结兜底**本质不同**：那是拿缓存假值兜底；这是读数据库里 15:00 那一刻
-  真实算出的估值（分母用当时 XOP 实时价，非昨收），是真实历史数据、可回看，与现价收敛同族。
+- [2026-12-15 东哥拍板 · 推翻 12-11 采样表口径] 新增「盘后估值冻结」apply_post_close_valuation：
+  ≥15:00 时 rt_val 冻结到**看板 15:00 那一刻显示的实时估值快照**（dashboard_1500_snapshot 表，
+  由 get_unified_dashboard_data 在盘后收敛之前拍下），并对快照里的基金打 rt_frozen「冻」标记。
+  🔴 数据源从 fund_intraday_quotes 分钟采样表改为看板快照：采样表只覆盖 ~20 只 target_codes、
+  时刻是分钟级（13:11/13:35…），导致只有个别基金带「冻」，不符"全看板统一冻结 15:00 显示值"。
+  🔴 与 §5.1 被禁的冻结兜底**本质不同**：那是拿缓存假值兜底；这是读 15:00 真实拍下的看板值，
+  是真实历史数据、可回看。快照里没有的基金 → 不动、不标（fail-closed，绝不臆造）。
 - [2026-12-14 东哥拍板] 新增「盘后溢价收敛」apply_post_close_premium_from_official_close：
   ≥15:00 时 rt_premium 统一 = DB 官方收盘价 price / 已收敛的 15:00 rt_val − 1，
   盘中不动（仍为卖一砸单口径），两页（主看板/ETF轮动）由此同源同值。
@@ -17,6 +20,8 @@
 # [AI-2026-10-09] 精简：删除 JSON 原子写/路径常量/进程锁（rt_freeze.json、rt_cache.json 写入已随冻结机制一并取消）
 import logging
 from datetime import datetime
+
+from services.dashboard_1500_snapshot import read_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -42,19 +47,19 @@ def apply_post_close_price_convergence(result: list) -> None:
 
 
 def apply_post_close_valuation(result: list, db=None) -> None:
-    """[2026-12-11 东哥拍板] 盘后（≥15:00）把 rt_val/现价收敛到 fund_intraday_quotes 当日 15:00 真实采样。
+    """[2026-12-15 东哥拍板 · 推翻 12-11 采样表口径] 盘后（≥15:00）把 rt_val 冻结到
+    **看板 15:00 显示的实时估值快照**（dashboard_1500_snapshot 表）。
 
-    🔴 与 §5.1 被禁的"冻结兜底"本质不同（东哥 12-11 明确拍板）：
-      - 冻结兜底 = 把估值拍成快照缓存、拿旧值顶替 → 禁止；
-      - 本函数   = 直接读数据库里 15:00 那一刻**真实算出的估值**（分母用当时 XOP/MCL 实时价，
-        非昨收），是真实历史数据、可历史回看，与 apply_post_close_price_convergence 同族同调用点。
+    🔴 数据源 = 看板自身在 15:00 那一刻显示的 rt_val（get_unified_dashboard_data 在
+    盘后收敛之前拍下），不再从 fund_intraday_quotes 分钟采样表拼凑——后者只覆盖
+    ~20 只 target_codes、时刻是分钟级（13:11/13:35…），导致只有个别基金带「冻」，
+    与东哥要的「全看板统一冻结 15:00 显示值」不符。
 
-    为什么需要：美股 5×23 交易，A股 15:00 收盘后 XOP 仍在动（实测 15:00 bid=165.0 → 盘后 159.24）。
-    若盘后估值引擎仍取实时 XOP，主看板与 ETF轮动会因两条数据路径算出不同的 rt_val（实测差 0.18%）。
-    收敛到同一个 15:00 真实采样 ⇒ 两页逐字一致，且"跟着 LOF/ETF 收盘价走"（东哥口径）。
+    🔴 与 §5.1 被禁的"冻结兜底"本质不同：那是拿缓存旧值顶替；这是读 15:00 真实拍下的
+    看板值，是真实历史数据、可回看。两页（主看板/ETF轮动）读同一张表 ⇒ 同源同值。
 
-    取值优先级（每基金）：当日 time='15:00' 那条 > 当日最后一条有 rt_val 的分钟点。
-    fail-closed：当日无采样（采样服务没跑/非交易日）→ 不动该基金，保留原值，绝不臆造。
+    fail-closed：当日无快照 / 快照里没这只基金 → 不动该基金 rt_val、不打「冻」，
+    绝不臆造（东哥 12-15 拍板：今天 15:00 已过、没拍到 ⇒ 今天全部不冻）。
 
     就地修改 result；异常只 warning，绝不影响看板其它列。
     """
@@ -64,63 +69,41 @@ def apply_post_close_valuation(result: list, db=None) -> None:
         return
     try:
         today = datetime.now().strftime('%Y-%m-%d')
-        conn = db._get_conn()
-        try:
-            # 一次查全部：当日每基金 15:00 优先、否则最后一条。用 time DESC 排序后按基金取第一条。
-            rows = conn.execute(
-                "SELECT fund_code, time, price, rt_val, etf_bid1, etf_ask1 "
-                "FROM fund_intraday_quotes WHERE date=? AND rt_val>0 "
-                "ORDER BY fund_code, (time='15:00') DESC, time DESC",
-                (today,)).fetchall()
-        finally:
-            conn.close()
-        # 每基金取第一条（15:00 命中则排最前，否则当日内最新）
-        by_code = {}
-        for r in rows:
-            code = str(r[0]) if r[0] is not None else ''
-            if code and code not in by_code:
-                by_code[code] = r
+        captured_at, by_code = read_snapshot(db, today)
     except Exception as exc:
-        logger.warning("[盘后收敛] 读取当日15:00采样失败（本轮不收敛，保留原值）: %s", exc)
+        logger.warning("[盘后冻结] 读取当日15:00看板快照失败（本轮不冻结，保留原值）: %s", exc)
+        return
+    if not by_code:
+        logger.info("[盘后冻结] 当日无15:00看板快照 → 全部不冻（fail-closed，不臆造）")
         return
 
-    converged = 0
+    frozen = 0
     for item in result:
         code = str(item.get('fund_code') or '')
-        r = by_code.get(code)
-        if not r:
-            continue  # 当日无采样 → fail-closed，不动
+        snap = by_code.get(code)
+        if not snap:
+            continue  # 快照里没有 → fail-closed，不动不标
         try:
-            _rt = float(r[3]) if r[3] is not None else 0
-            _px = float(r[2]) if r[2] is not None else 0
-            if _rt > 0:
-                item['rt_val'] = round(_rt, 4)
-                # [2026-12-15 东哥定] 15:00 冻结标签：只在 rt_val 真正收敛到当日 15:00
-                # 真实采样的行打标（估值逻辑一行不动，纯展示标记）。前端 Dashboard.vue
-                # 已有 rt_frozen 渲染（"冻"徽标），后端此前恒 None 故一直不显示。
-                item['rt_frozen'] = True
-                item['rt_frozen_note'] = (
-                    f"实时估值已冻结于当日 15:00 收盘（采样 {r[1]}），"
-                    f"分母用当时真实行情，非昨收缓存；15:00 后不再随盘中行情变化。"
-                )
-                converged += 1
-            if _px > 0:
-                # 与现价收敛同口径：盘后现价 = 15:00 采样里的 LOF 收盘价
-                item['realtime_price'] = round(_px, 4)
-            # 对冲腿 15:00 价（供展示/排障；篮子主标的的买卖一）
-            for _key, _idx in (('etf_bid1', 4), ('etf_ask1', 5)):
-                _v = r[_idx]
+            _rt = float(snap.get('rt_val') or 0)
+            if _rt <= 0:
+                continue
+            item['rt_val'] = round(_rt, 4)
+            item['rt_frozen'] = True
+            item['rt_frozen_note'] = (
+                f"实时估值已冻结于当日 15:00 看板显示值（拍于 {captured_at}），"
+                f"15:00 后不再随盘中行情变化。"
+            )
+            # 对冲腿 15:00 看板盘口（供展示/排障，不参与估值）
+            for _key in ('etf_bid1', 'etf_ask1'):
+                _v = snap.get(_key)
                 if _v is not None and float(_v) > 0:
                     item[_key] = float(_v)
-            # 砸单口径 rt_premium = LOF卖一/rt_val−1（若该基金有 lof_ask1）
-            _ask = item.get('lof_ask1')
-            if _ask and float(_ask) > 0 and _rt > 0:
-                item['rt_premium'] = round((float(_ask) / _rt - 1) * 100, 3)
+            frozen += 1
         except (TypeError, ValueError) as exc:
-            logger.debug("[盘后收敛] %s 采样字段异常，跳过: %s", code, exc)
+            logger.debug("[盘后冻结] %s 快照字段异常，跳过: %s", code, exc)
             continue
-    if converged:
-        logger.info("[盘后收敛] %d 只基金 rt_val/现价已收敛到当日15:00真实采样", converged)
+    if frozen:
+        logger.info("[盘后冻结] %d 只基金 rt_val 已冻结到当日15:00看板显示值", frozen)
 
 
 def apply_post_close_premium_from_official_close(result: list) -> None:

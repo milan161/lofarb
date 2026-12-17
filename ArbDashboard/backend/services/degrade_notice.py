@@ -148,7 +148,9 @@ def collect(container: Any = None) -> Dict[str, Any]:
 
     items = snapshot()
     if cloud:
-        return {"warnings": items, "mode": "cloud", "ib_alive": None, "futu": None}
+        # 云端（ARM）没有富途 OpenD，正常态提示也不给（前端 v-if 自然不渲染）。
+        return {"warnings": items, "mode": "cloud", "ib_alive": None,
+                "futu": None, "futu_ok": None}
 
     ib_alive = ib_gateway_alive()
     futu = _futu_state(container)
@@ -184,4 +186,16 @@ def collect(container: Any = None) -> Dict[str, Any]:
     # info 排最后（warning/error 优先占屏位）
     order = {"error": 0, "warning": 1, "info": 2}
     out.sort(key=lambda x: (order.get(x.get("level", "warning"), 9), x.get("ts", 0)))
-    return {"warnings": out, "mode": "local", "ib_alive": ib_alive, "futu": futu}
+
+    # [2026-12-15 东哥要求] 富途正常态提示：只在「确实连上」且没有富途取价故障登记时给，
+    # 与 warnings 数组分离（那是降级登记簿，塞正常态既污染语义又会被前端 slice(0,2) 截掉）。
+    # 口径宁缺毋假：connected 但未真正取到价（futu_quote_fail 挂着）→ 不给正常提示。
+    futu_ok = None
+    if futu["available"] and "futu_quote_fail" not in by_code:
+        futu_ok = {
+            "short": "富途已连·正常取价",
+            "text": "富途 OpenD 已连接、正常返回实时盘口价（当前看板行情全部走富途）。"
+                    "实盘下单才走 IB，与看板取价无关；IB 未连不影响这里。",
+        }
+    return {"warnings": out, "mode": "local", "ib_alive": ib_alive,
+            "futu": futu, "futu_ok": futu_ok}

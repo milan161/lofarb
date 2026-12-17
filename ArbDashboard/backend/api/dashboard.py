@@ -191,6 +191,28 @@ async def get_dashboard(watchlist: str = None, category: str = None):
         return JSONResponse(status_code=500, content={"status": "error", "message": msg})
 
 
+@router.post("/api/dashboard/refresh")
+async def refresh_dashboard_snapshot():
+    """[2026-12-15] 运维：强制重建主看板全量快照（异步 to_thread，不阻塞事件循环）。
+
+    用途：盘后快照循环处于 idle（只在 DB 有新净值/期货结算时才重建），若后台服务在
+    行情源就绪之前生成了首屏快照（如重启后富途尚未手动重连），快照会定格在空值。
+    连上行情源后调本端点重建一次即可。不改任何估值口径，只重跑既有 refresh_once。
+    """
+    try:
+        svc = get_container().dashboard_snapshot_service
+        snap = await svc.refresh_once('_all', None, None)
+        return {
+            "status": "ok",
+            "updated_at": snap.get("updated_at"),
+            "compute_ms": snap.get("compute_ms"),
+            "funds": len(snap.get("data") or []),
+        }
+    except Exception as e:
+        logger.error(f"[dashboard refresh] 重建失败: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
 @router.get("/api/status")
 async def get_status():
     """运维状态接口（东哥专用，不改东京程序）。

@@ -28,10 +28,29 @@ def _is_trading_day(conn) -> bool:
     周末被判非交易日会连"昨结算价/官方估值"一起丢掉（与东哥"始终展示昨结算价"相冲突）。
     故此处**回退**日历守卫、保持原「中间价已公布」判据；周末涨跌幅错位改由消费端就地修正
     （prev_close 用 is_a_share_session 守卫，见 metrics prev_close 段），互不干扰。
+
+    [AI-2026-12-16 东哥拍板 · 修早盘竞态] 上面"中间价已公布"判据有致命时窗：交易日
+    daily_updater 09:20 才落当日中间价，09:00-09:20 最新一行(今日)mid 全空 ⇒ 误判非交易日
+    ⇒ 52 只实时估值整体跳过（12-16 实测全"无取价源"）。改为 A股交易日历 is_trading_day('A_SHARE', 北京日期)
+    判交易日：真实周末/法定假日仍 False（保留 10-11 昨结算价语义），交易日恒 True（哪怕 mid 未落库）。
+    日历库不可用/异常时降级回原「中间价已公布」判据，fail-safe 不崩。
     """
     now = time.time()
     if _trading_day_cache['value'] is not None and (now - _trading_day_cache['time']) < 60:
         return _trading_day_cache['value']
+    # [2026-12-16] 主判据：A股交易日历（已含 chinese_calendar 调休补班，东哥 10-13 校准口径）
+    try:
+        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+        from arbcore.utils.market_calendar import is_trading_day as _cal_is_trading_day
+        _bj_date = _dt.now(_tz(_td(hours=8))).date()  # 显式北京日期，勿用 date.today()（ARM 为 UTC）
+        _trading_day_cache['value'] = bool(_cal_is_trading_day('A_SHARE', _bj_date))
+        _trading_day_cache['time'] = now
+        if not _trading_day_cache['value']:
+            logger.info("[REALTIME] 今日 A股非交易日（交易日历），整体跳过实时估值计算")
+        return _trading_day_cache['value']
+    except Exception as _cal_err:
+        # 日历库不可用 ⇒ 降级原「中间价已公布」判据（fail-safe，不因日历异常全崩）
+        logger.warning("[REALTIME] 交易日历不可用(%s)，降级中间价判据: %s", type(_cal_err).__name__, _cal_err)
     try:
         row = conn.execute(
             "SELECT usd_cny_mid, hkd_cny_mid, jpy_cny_mid FROM exchange_rate ORDER BY date DESC LIMIT 1"

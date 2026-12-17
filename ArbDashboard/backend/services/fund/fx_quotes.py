@@ -115,6 +115,21 @@ def _get_realtime_eur_spot_fx() -> Optional[float]:
     return None
 
 
+# [2026-12-15 东哥拍板] 在岸价最近一次成功抓取时刻（供前端展示"汇率在跳动"）
+def get_spot_fx_fetched_at() -> Optional[str]:
+    """返回 USD/CNY 在岸价最近一次真正抓新浪的时刻（HH:MM:SS）。
+
+    读的是 ``_SPOT_FX_CACHE['time']``——只在成功抓到新浪价时更新，15s TTL 命中期间不刷新，
+    因此秒数跳动真实反映汇率刷新节奏（而非页面轮询时刻）。无有效实时值 → None（前端显 --:--:--）。
+    """
+    from datetime import datetime
+    ts = _SPOT_FX_CACHE.get('time') or 0
+    rate = _SPOT_FX_CACHE.get('rate') or 0
+    if ts > 0 and rate > 0:
+        return datetime.fromtimestamp(ts).strftime('%H:%M:%S')
+    return None
+
+
 # [2026-12-15 东哥拍板] ETF 实时估值汇率改为盘中实时从新浪取（与 woody 群同款口径）
 def get_live_spot_fx(spot_col: str) -> Optional[float]:
     """按在岸价列名返回**实时**汇率（新浪，15s 缓存；失败回退 DB 9:20 真值）。

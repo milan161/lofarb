@@ -162,32 +162,52 @@ def ack_all() -> int:
 # ---------------------------------------------------------------------------
 _ARM_CACHE: Dict[str, Any] = {"ts": 0.0, "data": [], "ok": False}
 _ARM_TTL = 120.0
+# [AI-2026-12-16 东哥拍板] ssh arm 实测约 30% banner 抖动。原逻辑一次失败即
+# ok=False + 清空 data，页面闪「ARM 未连上」且 ARM 告警瞬间消失。改：单次强制
+# 刷新内部重试 2 回；失败时保留上次成功数据/状态；连续失败 _ARM_FAIL_LIMIT 次
+# （约 6 分钟）才判定真离线。偶发抖动不再误报，真断连仍会报。
+_ARM_FAIL_STREAK = 0
+_ARM_FAIL_LIMIT = 3
 
 
 def fetch_arm_alerts(force: bool = False) -> List[Dict[str, Any]]:
-    """读 ARM 导出的 ops_alerts.json。失败/超时一律返回 []，绝不抛异常。"""
+    """读 ARM 导出的 ops_alerts.json。失败/超时保留上次缓存，绝不抛异常。"""
+    global _ARM_FAIL_STREAK
     if os.environ.get("ARB_ARM_ALERTS", "1") in ("0", "false"):
         return []
     now = time.time()
     if not force and _ARM_CACHE["ts"] and now - _ARM_CACHE["ts"] < _ARM_TTL:
         return _ARM_CACHE["data"]
     data: List[Dict[str, Any]] = []
-    ok = False
-    try:
-        p = subprocess.run(
-            ["ssh", "-o", "ConnectTimeout=4", "-o", "BatchMode=yes", "arm",
-             "cat ~/arbtest/logs/ops_alerts.json 2>/dev/null"],
-            capture_output=True, timeout=8)
-        if p.returncode == 0:
-            raw = p.stdout.decode("utf-8", "replace").strip()
-            if raw:
-                obj = json.loads(raw)
-                data = obj if isinstance(obj, list) else []
-            ok = True
-    except Exception:
-        data, ok = [], False
-    _ARM_CACHE.update({"ts": now, "data": data, "ok": ok})
-    return data
+    got = False
+    for attempt in range(2):
+        try:
+            p = subprocess.run(
+                ["ssh", "-o", "ConnectTimeout=4", "-o", "BatchMode=yes", "arm",
+                 "cat ~/arbtest/logs/ops_alerts.json 2>/dev/null"],
+                capture_output=True, timeout=8)
+            if p.returncode == 0:
+                raw = p.stdout.decode("utf-8", "replace").strip()
+                if raw:
+                    obj = json.loads(raw)
+                    data = obj if isinstance(obj, list) else []
+                got = True
+                break
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(0.4)
+    if got:
+        _ARM_FAIL_STREAK = 0
+        _ARM_CACHE.update({"ts": now, "data": data, "ok": True})
+    else:
+        _ARM_FAIL_STREAK += 1
+        # 抖动期保留上次成功 data + ok=True（页面不闪红字、告警不消失）；
+        # 连续失败达阈值判真离线时，同步清空 data 与红字保持一致。
+        if _ARM_FAIL_STREAK >= _ARM_FAIL_LIMIT:
+            _ARM_CACHE.update({"ok": False, "data": []})
+        _ARM_CACHE["ts"] = now
+    return _ARM_CACHE["data"]
 
 
 def export_for_arm(path: str, limit: int = 60) -> int:

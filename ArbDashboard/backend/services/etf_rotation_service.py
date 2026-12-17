@@ -198,6 +198,7 @@ class ETFRotationService:
         {
             "funds": { "162411": { price, rt_val, rt_premium, ... }, ... },
             "fx_spot": 7.2512,      # 在岸价（ETF 用）
+            "fx_spot_time": "11:34:20",  # 在岸价实际抓取时刻（前端展示跳动）
             "fx_mid": 7.2010,       # 中间价（LOF 用）
             "us_prices": { "XOP": 152.3, ... },
             "update_time": "..."
@@ -205,6 +206,9 @@ class ETFRotationService:
         """
         groups = self.get_rotation_list()
         fx_spot = self.get_realtime_fx_spot()   # 在岸价 → ETF
+        # [2026-12-15 东哥拍板] 汇率抓取时刻透传给前端，展示"在岸价在跳动"
+        from services.fund.fx_quotes import get_spot_fx_fetched_at
+        fx_spot_time = get_spot_fx_fetched_at()
         fx_mid = self.get_fx_mid()               # 中间价 → LOF
 
         # 收集所有需要行情的代码
@@ -283,6 +287,7 @@ class ETFRotationService:
         return {
             'funds': result_funds,
             'fx_spot': round(fx_spot, 4) if fx_spot is not None else None,
+            'fx_spot_time': fx_spot_time,   # 在岸价实际抓取时刻 HH:MM:SS（前端展示跳动）
             'fx_mid': round(fx_mid, 4) if fx_mid is not None else None,
             'us_prices': us_prices,
             'update_time': pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')

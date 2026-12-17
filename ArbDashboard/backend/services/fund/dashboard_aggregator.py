@@ -21,6 +21,8 @@ from services.realtime_freeze import (
     apply_post_close_valuation,
     apply_post_close_premium_from_official_close,
 )
+# [2026-12-15 东哥拍板] 15:00 看板快照：拍的是看板本身显示的 rt_val，非分钟采样表
+from services.dashboard_1500_snapshot import capture_from_dashboard
 from arbcore.utils.sina_throttle import throttle_sina_request as _throttle_sina_request
 
 from services.fund.http_clients import (
@@ -56,7 +58,24 @@ from services.fund.index_repo import (
 )
 from arbcore.utils import silent_failures
 
+# ── [2026-12-17 东哥拍板] 首轮 import 锁竞争修复（冷启动慢 9~18s 真凶）──
+# 线程栈铁证 logs/watchdog_stall_20261217_091048.txt：两个估值线程同时首次 import
+# eu_futures_store / sina_cache，抢 Python 全局 import 锁(_bootstrap:120 acquire)，
+# 连坐 501018=9242ms、首屏填充 18s。这几个模块都是纯底层、无循环依赖、import 无网络IO，
+# 在模块加载期(单线程)预热一次 ⇒ 估值循环内的 from...import 直接命中 sys.modules 缓存，
+# 不再有首轮锁竞争。循环内原 import 语句保留（幂等命中缓存），符合「重构优先于删除」。
+from arbcore.fetchers import eu_futures_store as _warm_eu_futures_store  # noqa: F401
+from arbcore.utils import sina_cache as _warm_sina_cache                # noqa: F401
+from arbcore.utils import market_calendar as _warm_market_calendar      # noqa: F401
+
 logger = logging.getLogger('services.fund_service')
+
+# [2026-12-17 东哥拍板] 程序1(Optarb, 127.0.0.1:5000 /api/futures) 实时接口自 2026-11-22
+#   起主动暂停（见 docs/100_7），本机 5000 端口无监听。161226/159985 的「优先级2」每轮
+#   仍 requests.get 撞 ConnectTimeout(1s)，静默计数刷屏、各拖慢 ~1s。这里用开关整体跳过
+#   该死请求，直接走优先级1(东财SSE)/优先级3(新浪)兜底。将来若恢复程序1，改成 True 即可。
+#   不放行且未删除代码：保留原逻辑供随时回退，符合「重构优先于删除」纪律。
+OPTARB_FUTURES_ENDPOINT_ENABLED = False
 
 # [2026-12-08 东哥拍板] 看板缓存 key 合并：全站唯一全量缓存，watchlist/category 仅本地过滤。
 _DASH_ALL_CACHE_KEY = '__all__'
@@ -956,6 +975,30 @@ class DashboardAggregatorMixin:
                 for _s in _comps:
                     if _s and _s not in _prefetch_symbols:
                         _prefetch_symbols.append(_s)
+            # [AI-2026-12-16 东哥拍板 方案A] 把循环内漏网的两类单点取价符号纳入本轮并发预取池：
+            #   ① 各基金 trade_etf（原 line 2011 循环内 get_realtime_quote，撞新浪全局节流锁）；
+            #   ② NK 日经期货（原 line 1281/1932 循环内 get_realtime_quote('NK')，同因撞锁 4~5s）。
+            #   预取阶段 8 线程并发 + sina_cache coalesce，N 个漏网符号只占 1 个节流窗口，
+            #   循环内改为只读 quotes_dict（见对应四处），彻底消除估值循环内同步撞锁。
+            for _c in codes:
+                try:
+                    # 与循环内 resolved_trade_etf 口径完全一致（DB/YAML 优先，空则 fallback related_index）
+                    _te = _trade_etf_of(_c)
+                    if not _te:
+                        _row = funds_df[funds_df['fund_code'] == _c]
+                        if not _row.empty:
+                            _te = _normalize_empty_symbol(_row.iloc[0].get('related_index', ''))
+                except Exception:
+                    _te = ''
+                if _te and _te != '-' and _te not in _prefetch_symbols:
+                    _prefetch_symbols.append(_te)
+            # 日本基金（QDII日本）走 NK 期货备用源，按 category 判定覆盖全部、不硬编码代码
+            try:
+                if any(str(f.get('category', '')) == 'QDII日本' for _, f in funds_df.iterrows()):
+                    if 'NK' not in _prefetch_symbols:
+                        _prefetch_symbols.append('NK')
+            except Exception:
+                pass
             # [2026-12-11 东哥拍板] 富途残档标的快照（只读）：供 rt_status 细化为「报价污染」，
             #   替代笼统的「源无报价」。一次取，循环内只做 set 交集，不额外烧接口额度。
             #   futu_reader 是禁改内核，这里只用现成的 get_stale_info() 只读方法。
@@ -1276,7 +1319,9 @@ class DashboardAggregatorMixin:
                                         if metrics.get('lof_ask1'):
                                             metrics['rt_premium'] = round((metrics['lof_ask1'] / rt_val - 1) * 100, 3)
                         else:
-                            nk_quote = self.market_data_service.get_realtime_quote('NK') if self.market_data_service else None
+                            # [AI-2026-12-16 方案A] 只读预取缓存（NK 已纳入 _prefetch_symbols），
+                            #   不再循环内 get_realtime_quote('NK') 撞新浪 3s 全局节流锁。
+                            nk_quote = quotes_dict.get('NK')
                             nk_current = float(nk_quote.get('price', 0) or 0) if nk_quote else 0.0
                             # 报价日期守卫：只在拿到价后才去取日期（周末 nk_current=0，零额外开销）
                             _nk_date = _nk_quote_date() if nk_current > 0 else ''
@@ -1327,7 +1372,8 @@ class DashboardAggregatorMixin:
                             vwap = _sse_reader.ag0_vwap
                         
                         # [优先级2] 若SSE还没数据（刚启动），尝试从程序1(5000端口)获取
-                        if ag_future_price <= 0 or settlement_price <= 0:
+                        # [2026-12-17] Optarb 5000 已停用，OPTARB_FUTURES_ENDPOINT_ENABLED=False 时整体跳过
+                        if OPTARB_FUTURES_ENDPOINT_ENABLED and (ag_future_price <= 0 or settlement_price <= 0):
                             try:
                                 r = requests.get("http://127.0.0.1:5000/api/futures", timeout=1.0)
                                 if r.status_code == 200:
@@ -1554,7 +1600,8 @@ class DashboardAggregatorMixin:
                             m_vwap         = _sse_reader.m0_vwap
 
                         # [优先级2] 若SSE还没数据（刚启动/无通道），尝试从程序1(5000端口)获取
-                        if m_future_price <= 0 or m_settlement <= 0:
+                        # [2026-12-17] Optarb 5000 已停用，OPTARB_FUTURES_ENDPOINT_ENABLED=False 时整体跳过
+                        if OPTARB_FUTURES_ENDPOINT_ENABLED and (m_future_price <= 0 or m_settlement <= 0):
                             try:
                                 import requests
                                 r = requests.get("http://127.0.0.1:5000/api/futures", timeout=1.0)
@@ -1807,6 +1854,10 @@ class DashboardAggregatorMixin:
                                 # [2026-12-14 东哥拍板 C] 统计篮子里用 ask 兜底的成分数（EARLY 单边卖盘）。
                                 #   >0 则本只基金 rt_val 含 ask 口径，透传前端显示「ask」小字。
                                 _ask_fallback_count = 0
+                                # [2026-12-16 东哥拍板] 统计用 last(成交价) 兜底的成分数：夜盘流动性差、
+                                #   富途/IB 无 bid 无 ask 时才退成交价。>0 则前端在估值旁标「last」，
+                                #   一眼看出该 rt_val 是成交价口径（非盘口 bid），避免误判。
+                                _last_fallback_count = 0
                                 if self.market_data_service:
                                     portfolio = fund_cfg.get('valuation_portfolio', [])
                                     from arbcore.utils.market_calendar import symbol_to_exchange, is_trading_day
@@ -1835,8 +1886,11 @@ class DashboardAggregatorMixin:
                                         # 此处容错：单个成分取价失败 → 记 WARNING 并跳过该成分(已加入 required_bases 但不进
                                         # current_etfs → 触发下方 _basket_missing_etf → 实时值干净为 None)，绝不让单只成分
                                         # 拖垮整只基金实时估值、更绝不回落到陈旧采样值兜底(见 2062 行 stale 分支)。
+                                        # [AI-2026-12-16 方案A] 只读预取缓存，miss 不再同步撞新浪节流锁。
+                                        #   篮子成分（含 ^GLD-EU 归一化后的 GLD）已在 _prefetch_symbols 内并发取过；
+                                        #   真 miss = 该源无价，跳过成分 → _basket_missing_etf → rt_val 保持 None（宁缺毋假）。
                                         try:
-                                            q = quotes_dict.get(sym_base) or self.market_data_service.get_realtime_quote(sym_base)
+                                            q = quotes_dict.get(sym_base)
                                         except Exception as e:
                                             # [FIX-2026-09-23] 路由 KeyError（symbol 未在 symbol_sources 声明，
                                             # 如 woody 合成对冲符号 znb_DAX/znb_NKY）= 设计内预期：该成分本就不参与
@@ -1856,7 +1910,10 @@ class DashboardAggregatorMixin:
                                             if _q_bid and _q_bid > 0:
                                                 current_etfs[sym_base] = _q_bid
                                             elif _q_price and _q_price > 0:
+                                                # [2026-12-16 东哥拍板] 夜盘流动性差、无 bid/ask 才退成交价(last)；
+                                                #   打标记供前端显示「last」，不静默当 bid 用。
                                                 current_etfs[sym_base] = _q_price
+                                                _last_fallback_count += 1
                                             elif _q_ask and _q_ask > 0:
                                                 # [2026-12-14 东哥拍板 C] 美股 EARLY 单边卖盘（bid=0、ask>0）时
                                                 #   用卖一 ask 估值，替代原先整只被门禁判缺价。打标记 rt_val_basis=ask
@@ -1878,9 +1935,11 @@ class DashboardAggregatorMixin:
                                     val_res = res.get('rt_val') if res else None
                                     if val_res and val_res > 0:
                                         metrics['rt_val'] = round(val_res, 4)
-                                        # [2026-12-14 东哥拍板 C] ask 兜底标记的 rt_val才有意义：
-                                        #   篮子含 ask 成分才标 ask，供前端估值数字旁显示「ask」小字。
-                                        if _ask_fallback_count > 0:
+                                        # [2026-12-14 东哥拍板 C] ask 兜底标记：篮子含 ask 成分才标 ask。
+                                        # [2026-12-16 东哥拍板] last 兜底优先于 ask 标注——成交价口径最需警示。
+                                        if _last_fallback_count > 0:
+                                            metrics['rt_val_basis'] = 'last'
+                                        elif _ask_fallback_count > 0:
                                             metrics['rt_val_basis'] = 'ask'
                                         # 重新计算溢价率
                                         if metrics.get('lof_ask1'):
@@ -1927,7 +1986,8 @@ class DashboardAggregatorMixin:
                                                 logger.debug(f"[{code}] TOPIX实时估值(备用源): tp={tp_current}, jpy={jpy_spot}, rt_val={rt_val:.4f}")
                                     else:
                                         # 日经225：NK 期货实时价（hf_NK）
-                                        nk_quote = self.market_data_service.get_realtime_quote('NK') if self.market_data_service else None
+                                        # [AI-2026-12-16 方案A] 只读预取缓存，不再循环内撞新浪全局节流锁
+                                        nk_quote = quotes_dict.get('NK')
                                         nk_price = nk_quote.get('bid') or nk_quote.get('price') if nk_quote else 0
                                         # 报价日期守卫（同主分支口径）：报价日必须严格晚于基准净值日
                                         _nk_date2 = _nk_quote_date() if nk_price > 0 else ''
@@ -2005,8 +2065,9 @@ class DashboardAggregatorMixin:
                                         pass  # 指数/无数据源符号不加入实时行情查询
                                     else:
                                         # [AI-2026-07-20] 实时估值用买一价 bid，无 bid 时降级用成交价 price
+                                        # [AI-2026-12-16 方案A] trade_etf 已纳入 _prefetch_symbols，只读缓存不撞锁
                                         try:
-                                            q = self.market_data_service.get_realtime_quote(trade_etf)
+                                            q = quotes_dict.get(trade_etf)
                                             etf_price = 0
                                             # [AI-2026-08-17] 同 1847 模式：A股源 bid 为5档list，必须降标量为买一价，否则 q['bid']>0 抛 list>int
                                             if q:
@@ -2053,7 +2114,7 @@ class DashboardAggregatorMixin:
                         metrics['rt_premium'] = None
                     else:
                         try:
-                            sample_query = "SELECT date, rt_val, premium FROM fund_intraday_quotes WHERE fund_code=? ORDER BY date DESC, time DESC LIMIT 1"
+                            sample_query = "SELECT date, rt_val, premium, lof_ask1 FROM fund_intraday_quotes WHERE fund_code=? ORDER BY date DESC, time DESC LIMIT 1"
                             sample_df = pd.read_sql(sample_query, conn, params=(code,))
                             if not sample_df.empty:
                                 sample_date = str(sample_df.iloc[0]['date'])
@@ -2070,6 +2131,14 @@ class DashboardAggregatorMixin:
                                         metrics['rt_val'] = float(rv)
                                         pm = sample_df.iloc[0]['premium']
                                         metrics['rt_premium'] = float(pm) if pm is not None else 0
+                                        # [2026-12-16 东哥拍板] 兜底行 lof_ask1 为空 = 该 premium 是
+                                        #   收盘后无盘口、用现价(成交价)兜底算的 ⇒ 标 last，与实时路径同款红字。
+                                        try:
+                                            _la = sample_df.iloc[0]['lof_ask1']
+                                            if pm is not None and (_la is None or pd.isna(_la) or float(_la) <= 0):
+                                                metrics['rt_val_basis'] = 'last'
+                                        except Exception:
+                                            pass
                                     else:
                                         metrics['rt_val'] = None
                                         metrics['rt_premium'] = None
@@ -2217,6 +2286,14 @@ class DashboardAggregatorMixin:
                     logger.debug("[VAL-PER-FUND] code=%s cat=%s took=%dms", code, category, _vf_ms)
 
                 result.append(fund_dict)
+
+            # 🔴 [2026-12-15 东哥拍板] 15:00 看板快照：必须在任何盘后收敛**之前**拍，
+            # 此刻 result 的 rt_val 才是「看板 15:00 显示的实时估值」本身（非分钟采样表拼凑）。
+            # 仅在 15:00±30s 窗口 + 当日无快照时落盘，幂等；拍失败只 warning 不影响看板。
+            try:
+                capture_from_dashboard(result, self.db, source='request')
+            except Exception as e:
+                logger.warning(f"[1500快照] 看板请求触发拍快照失败(不影响看板): {e}")
 
             # [AI-2026-10-09] 冻结机制已取消（东哥拍板：程序估值与时间无关）。
             # 盘后只做「现价收敛到官方收盘」：hour<15 直接 return；否则 realtime_price=price。
