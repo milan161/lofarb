@@ -970,11 +970,26 @@ class DashboardAggregatorMixin:
             # 逐基金、逐成分调用 get_realtime_quote 触发新浪 15s 节流+挂死。预取结果按归一化 symbol
             # 写入 quotes_dict，估值循环直接复用缓存，不再触发任何新浪请求。
             quotes_dict = {}
+            # [AI-2026-12-18 东哥定·bug修复] ^GLD-EU/^GLD-JP 等带 ^ 前缀是 woody 虚拟符号，
+            # 交易所不认，实时估值一律用原型(GLD/USO)。🔴 归一规则须与下方估值循环 sym_base 完全一致
+            # （去 ^ 前缀 + 去 -EU/-JP/-HK 地区后缀），否则预取 key 与循环读取 key 错位 → 整只基金
+            # 稳定 no_quote。此前用原始符号去重：GLD/^GLD-EU/^GLD-JP 是三个不同字符串，被拆成
+            # 3 次并发取价、写缓存时又都覆盖到归一后的 GLD key ⇒ 竞态污染（165513 三虚拟符号稳定失败）。
+            def _prefetch_base(_s):
+                _b = str(_s or '').replace('^', '')
+                for _sfx in ('-EU', '-JP', '-HK'):
+                    if _b.endswith(_sfx):
+                        _b = _b[:-len(_sfx)]
+                        break
+                return _b
+
             _prefetch_symbols = list(codes)
             for _comps in basket_symbols_by_fund.values():
                 for _s in _comps:
-                    if _s and _s not in _prefetch_symbols:
-                        _prefetch_symbols.append(_s)
+                    # 归一化后去重：GLD/^GLD-EU/^GLD-JP → 只并发取一次 GLD，杜绝覆盖竞态
+                    _b = _prefetch_base(_s)
+                    if _b and _b not in _prefetch_symbols:
+                        _prefetch_symbols.append(_b)
             # [AI-2026-12-16 东哥拍板 方案A] 把循环内漏网的两类单点取价符号纳入本轮并发预取池：
             #   ① 各基金 trade_etf（原 line 2011 循环内 get_realtime_quote，撞新浪全局节流锁）；
             #   ② NK 日经期货（原 line 1281/1932 循环内 get_realtime_quote('NK')，同因撞锁 4~5s）。
@@ -990,8 +1005,10 @@ class DashboardAggregatorMixin:
                             _te = _normalize_empty_symbol(_row.iloc[0].get('related_index', ''))
                 except Exception:
                     _te = ''
-                if _te and _te != '-' and _te not in _prefetch_symbols:
-                    _prefetch_symbols.append(_te)
+                if _te and _te != '-':
+                    _te = _prefetch_base(_te)  # 同篮子符号：归一后去重，避免与篮子 base 重复并发
+                    if _te and _te not in _prefetch_symbols:
+                        _prefetch_symbols.append(_te)
             # 日本基金（QDII日本）走 NK 期货备用源，按 category 判定覆盖全部、不硬编码代码
             try:
                 if any(str(f.get('category', '')) == 'QDII日本' for _, f in funds_df.iterrows()):
