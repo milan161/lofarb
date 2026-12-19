@@ -433,6 +433,8 @@ class IntradaySamplerService:
         合约：跟随 get_realtime_valuation 的 selected_contract（近月，自动换月，无需人工）。
         cl_fetcher 三档共用 _fetch_cl_quote 的 10s 缓存 ⇒ 一次真实抓取喂三条线。
         任一档估值失败 → 返回 None，本轮该基金 0 行（宁缺毋假，不编造）。
+        [2026-12-19 东哥拍板 C 方案] 基准日落后应有 T-1（stale_base）同样返回 None 拒写：
+          以前会静默用 T-2 基准算出偏 0.3~1.3pp 的假 op/cp 落库，污染雷达/回测/报警。
         """
         hs = self.holding_service
 
@@ -448,6 +450,11 @@ class IntradaySamplerService:
             r = hs.get_realtime_valuation(code, cl_fetcher=_fetch_with(level))
             if not r or r.get('status') not in ('ok', 'partial'):
                 logger.warning(f"🛢️ {code} hrv[{level}] 基准不可用: {(r or {}).get('message')}")
+                return None
+            if r.get('stale_base'):
+                logger.warning(
+                    f"🛢️ {code} hrv[{level}] 基准日 {r.get('base_date')} < 应有 "
+                    f"{r.get('expected_base_date')}（T-1 hsv 未就绪）→ 本轮拒采（C fail-closed）")
                 return None
             if selected is None:
                 selected = r.get('selected_contract')

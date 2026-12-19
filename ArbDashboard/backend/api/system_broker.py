@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -452,4 +453,56 @@ async def get_data_status():
             "today": today
         }
     }
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# [2026-12-19 东哥拍板] 启动门禁（开机健康检查）
+# ════════════════════════════════════════════════════════════════════════════
+# 开机后浏览器先打开 /startup（不是主看板）：逐项列出「开盘前必须就绪的客户端/数据」，
+# 全绿才让点「进入主看板」；未就绪默认等待（不误导），另给「跳过等待」（周末调试用）。
+# 判据实现全部在 services/startup_readiness.py（实时查库 + 端口/进程/管道探活）。
+@router.get("/api/system/startup-readiness")
+def get_startup_readiness():
+    """启动门禁清单（同步 def：内部有端口探活/查库，FastAPI 自动丢线程池不堵事件循环）。"""
+    try:
+        from services import startup_readiness
+        return {"status": "ok", "data": startup_readiness.collect(get_container())}
+    except Exception as e:
+        logger.warning(f"startup-readiness 失败: {e}")
+        return {"status": "error", "message": str(e), "data": None}
+
+
+@router.post("/api/system/startup-action")
+async def startup_action(request: Request):
+    """门禁页两个手动按钮：action = morning（重跑清晨刷新）| pull_arm（立即从 ARM 拉 hsv/冻结价）。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    action = str(body.get("action", "")).strip().lower()
+
+    if action == "morning":
+        # 复用既有手动任务入口（daily_updater --refresh-morning，进程锁防并发）
+        return await trigger_task("morning")
+
+    if action == "pull_arm":
+        if os.path.exists("/home/ubuntu/arbtest/database"):
+            return {"status": "ok", "message": "ARM 端自身即 hsv 权威，无需从 ARM 拉取"}
+        hs = get_container().holding_service
+        out = {}
+        try:
+            out["holding_static"] = await asyncio.to_thread(hs.pull_oil_static_from_arm)
+        except Exception as e:  # noqa: BLE001
+            out["holding_static"] = {"status": "error", "message": str(e)}
+        try:
+            out["futures_freeze"] = await asyncio.to_thread(hs.sync_futures_freeze_from_arm)
+        except Exception as e:  # noqa: BLE001
+            out["futures_freeze"] = {"status": "error", "message": str(e)}
+        ok = all((v or {}).get("status") == "ok" for v in out.values())
+        return {"status": "ok" if ok else "error",
+                "message": "已从 ARM 拉取 hsv/冻结价" if ok else "拉取有失败项，见 data",
+                "data": out}
+
+    return JSONResponse(status_code=400,
+                        content={"status": "error", "message": f"未知 action: {action!r}"})
 

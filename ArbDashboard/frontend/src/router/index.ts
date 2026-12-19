@@ -14,6 +14,14 @@ const router = createRouter({
   history: createWebHistory(),
   routes: [
     {
+      // [2026-12-19 东哥拍板] 启动门禁页：开机后 start_dashboard.bat 先打开本页（不是主看板），
+      // 逐项检查客户端（IB/富途/银河QMT 必须，通达信提示）与今日数据（T-1 hsv / CL 冻结价 /
+      // woody / 中间价），全绿点「进入主看板」才跳 /dashboard；未就绪默认等待，另有「跳过等待」。
+      path: '/startup',
+      name: 'StartupGate',
+      component: () => import('../views/StartupGate.vue')
+    },
+    {
       path: '/',
       component: MainLayout,
       redirect: '/dashboard',

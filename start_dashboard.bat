@@ -1,13 +1,10 @@
 @echo off
 title ArbTest Dashboard Launcher
 
-:: [AI-2026-08-20] Pre-flight: confirm the trading clients are already running.
-:: Enter = continue, Esc = abort this batch file.
-powershell -NoProfile -Command "$Host.UI.RawUI.FlushInputBuffer(); Write-Host ''; Write-Host '[PRE-FLIGHT] Make sure these clients are ALREADY RUNNING:' -ForegroundColor Yellow; Write-Host '   - IB Gateway      (US quotes)' -ForegroundColor White; Write-Host '   - Futu OpenD      (overseas ETF depth)' -ForegroundColor White; Write-Host '   - TDX / Tongdaxin (A-share order book)' -ForegroundColor White; Write-Host ''; Write-Host '[Enter] = clients are up, continue   [Esc] = abort and go start them' -ForegroundColor Cyan; while($true){$k=$Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown'); if($k.VirtualKeyCode -eq 13){break} if($k.VirtualKeyCode -eq 27){exit 1}}"
-if errorlevel 1 (
-  echo [CANCELLED] You chose to abort. Start the clients above, then re-run this file.
-  exit /b
-)
+:: [2026-12-19 东哥拍板] The manual client pre-flight (Enter/Esc prompt) was REMOVED.
+::   The gate page (/startup) now auto-detects IB Gateway / Futu OpenD / Galaxy QMT
+::   (must be running) and TDX (advisory only), plus T-1 hsv / CL freeze / woody / FX.
+::   This launcher opens /startup first; the main dashboard is entered from there.
 
 echo ========================================
 echo  Starting ArbTest Unified Dashboard...
@@ -147,5 +144,6 @@ echo  Backend : http://127.0.0.1:8000
 echo  Frontend: http://localhost:5173
 echo ========================================
 timeout /t 3 /nobreak > nul
-start http://localhost:5173
+:: [2026-12-19] Open the startup gate first (not the main dashboard).
+start http://localhost:5173/startup
 echo Done.

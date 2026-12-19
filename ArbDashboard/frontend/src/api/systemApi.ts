@@ -53,6 +53,16 @@ export function getDataStatus() {
   return client.get('/api/system/data-status')
 }
 
+/** [2026-12-19 东哥拍板] 启动门禁清单（客户端探活 + 今日数据实时查库） */
+export function getStartupReadiness() {
+  return client.get('/api/system/startup-readiness')
+}
+
+/** 启动门禁页手动按钮：action = 'morning'（重跑清晨刷新）| 'pull_arm'（立即从 ARM 拉 hsv/冻结价） */
+export function startupAction(action: 'morning' | 'pull_arm') {
+  return client.post('/api/system/startup-action', { action })
+}
+
 /** 获取交易账号列表 */
 export function getAccounts() {
   return client.get('/api/system/accounts')

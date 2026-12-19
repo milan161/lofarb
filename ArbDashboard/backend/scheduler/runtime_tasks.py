@@ -250,6 +250,8 @@ async def lifespan(app: FastAPI):
         # [AI-2026-08-02] 触发时刻可配：ARB_MORNING_REFRESH_AT="HH:MM"。
         # [AI-2026-12-16 东哥拍板] 本机默认 09:25 → **09:18**（要开盘前拿到当天 woody/汇率，主看板显示实时估值）；
         #   ARM 侧用 Environment=ARB_MORNING_REFRESH_AT=09:25 覆盖，保持 09:25 不变（本轮不推 ARM 代码）。
+        # [2026-12-19 东哥拍板 A] 开机时间不确定：启动后**先立即探测一次**（不再先空睡 60s）；
+        #   已过点且未就绪 → 2 秒内就触发 --refresh-morning，晚开机（09:25/10:00）不必再多等 1 分钟。
         # 🔴 关键：woody API / 官方中间价各有发布时窗，到 09:18 未必都已就绪，单次触发可能抓空；
         #   老逻辑「触发即标记完成」会锁死到 18:00。故改为**就绪探测 + 重试**：
         #   每 60s 检查当天 woody(fund_daily_factors) + 中间价(exchange_rate.usd_cny_mid) 是否真落库；
@@ -281,8 +283,10 @@ async def lifespan(app: FastAPI):
 
         async def morning_refresh_scheduler():
             _first_try = None  # 本轮首次触发时刻（45min 超时保护）
+            _boot_probe = True  # [2026-12-19 A] 启动后先立即探测一次（原实现先空睡 60s）
             while True:
-                await asyncio.sleep(60)
+                await asyncio.sleep(2 if _boot_probe else 60)
+                _boot_probe = False
                 now = datetime.now()
                 # [AI-2026-10-12 东哥拍板] 仅周日跳过，周六放行——VPS crontab 每天跑，
                 # 周五美股数据必须周六清晨收（daily_updater 门控会走 _weekend_vps_pull_only）。
