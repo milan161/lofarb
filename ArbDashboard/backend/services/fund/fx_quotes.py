@@ -34,6 +34,11 @@ def _get_realtime_spot_fx() -> Optional[float]:
     # （每日 9:20 由 daily_updater 从新浪入库的真值，非假数据，符合铁律）
     db_rate = _get_db_latest_spot('usd_cny_spot')
     if db_rate:
+        # [2026-12-18 修复] 回退 DB 真值也写 15s 缓存：否则新浪返空/失败时每轮重抓，
+        #   撞 3s 全局节流锁 ⇒ 估值循环逐只慢 3s（实测 valuation_loop 30s）。DB 真值同为当日落库真值，
+        #   缓存它不违反「禁旧值兜底」铁律（15s TTL 内是同一时点口径）。
+        _SPOT_FX_CACHE['rate'] = db_rate
+        _SPOT_FX_CACHE['time'] = now
         logger.debug(f"[FX] live在岸价失败，回退DB真值(9:20落库): {db_rate}")
         return db_rate
     # 连 DB 真值也无 → 返 None，显 --，禁止用缓存旧值/0.0 掩盖（SUPREME 铁律）
@@ -72,6 +77,9 @@ def _get_realtime_jpy_spot_fx() -> Optional[float]:
     # [AI-2026-08-07] live 失败 → 真源备用：回退 DB exchange_rate.jpy_cny_spot（9:20 落库真值）
     db_rate = _get_db_latest_spot('jpy_cny_spot')
     if db_rate:
+        # [2026-12-18 修复] 同 usd：回退真值写 15s 缓存，避免新浪返空时逐只撞 3s 锁
+        _JPY_SPOT_FX_CACHE['rate'] = db_rate
+        _JPY_SPOT_FX_CACHE['time'] = now
         logger.debug(f"[FX] live日元在岸价失败，回退DB真值(9:20落库): {db_rate}")
         return db_rate
     # 连 DB 真值也无 → 返 None，显 --（SUPREME 铁律）
@@ -110,6 +118,9 @@ def _get_realtime_eur_spot_fx() -> Optional[float]:
     # [AI-2026-10-07] live 失败 → 回退 DB exchange_rate.eur_cny_spot（9:20 落库真值）
     db_rate = _get_db_latest_spot('eur_cny_spot')
     if db_rate:
+        # [2026-12-18 修复] 同 usd/jpy：回退真值写 15s 缓存，避免新浪返空时逐只撞 3s 锁
+        _EUR_SPOT_FX_CACHE['rate'] = db_rate
+        _EUR_SPOT_FX_CACHE['time'] = now
         logger.debug(f"[FX] live欧元在岸价失败，回退DB真值(9:20落库): {db_rate}")
         return db_rate
     return None
@@ -144,6 +155,43 @@ def get_live_spot_fx(spot_col: str) -> Optional[float]:
     if spot_col == 'eur_cny_spot':
         return _get_realtime_eur_spot_fx()
     return _get_realtime_spot_fx()  # usd_cny_spot 及默认
+
+
+def prime_spot_fx_from_snap(snap: dict) -> None:
+    """[2026-12-18 东哥定] 方案A补全：把批量预取到的新浪汇率 raw 注入三个 15s 缓存。
+
+    根因：估值循环内 6 处 get_live_spot_fx 各自调 get_sina_quotes([单个汇率])，
+    每次撞 3s 全局节流锁 ⇒ 一轮 valuation_loop 稳定 30s（cProfile 实证）。
+    本函数让 dashboard_aggregator 在一次批量 get_sina_quotes 里同时抓汇率，
+    解析后写进本模块缓存；循环内 get_live_spot_fx 直接命中缓存、零取价。
+
+    解析口径与三个 _get_realtime_*_spot_fx 完全一致（单一规则出处）：
+      - fx_susdcny: parts[1] 直接用
+      - fx_sjpycny: parts[1] × 100（新浪每 1 日元）
+      - fx_seurcny: parts[1] 直接用（每 1 欧元）
+    无效/缺失的 symbol 不注入（缓存保持旧值或空，调用方仍走原路径兜底，fail-closed）。
+    本函数只写本模块缓存，不改任何取价语义、不碰估值公式。
+    """
+    now = time.time()
+    _inject_one(snap.get('fx_susdcny'), _SPOT_FX_CACHE, 1.0, now)
+    _inject_one(snap.get('fx_sjpycny'), _JPY_SPOT_FX_CACHE, 100.0, now)
+    _inject_one(snap.get('fx_seurcny'), _EUR_SPOT_FX_CACHE, 1.0, now)
+
+
+def _inject_one(raw, cache: dict, mult: float, now: float) -> None:
+    """把一条新浪 raw 解析为汇率并写缓存；无效则跳过（不动缓存）。"""
+    try:
+        if not raw:
+            return
+        parts = str(raw).split(',')
+        if len(parts) < 2 or not parts[1]:
+            return
+        rate = float(parts[1]) * mult
+        if rate > 0:
+            cache['rate'] = rate
+            cache['time'] = now
+    except (ValueError, TypeError, IndexError):
+        return
 
 
 # [AI-2026-08-07] 真源备用：live 在岸价拉取失败时，回退 DB exchange_rate 表最新落库真值

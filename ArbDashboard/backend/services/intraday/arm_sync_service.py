@@ -363,6 +363,48 @@ def sync_arm_intraday_to_local(fund_codes=None, date=None):
         return {'status': 'error', 'message': str(e)}
 
 
+def sync_nifty_index_today(date=None):
+    """[2026-12-18 东哥定] ARM nifty_index_quotes（Yahoo ^NSEI，ARM 采集）当日增量 → 本机。
+
+    8000 图2 用它与 GIFT 期货同轴对照（期货=USD 合约，与现货有基差/时段/延迟差）。
+    只 INSERT OR IGNORE（按 quote_ts_bj 去重），不删不覆盖；ARM 表未建/不可达 ⇒ 静默返回，不阻断曲线。
+    """
+    date = date or datetime.now().strftime('%Y-%m-%d')
+    remote_py = (
+        "python3 -c '"
+        "import sys,sqlite3,csv;"
+        'd="' + date + '";'
+        'c=sqlite3.connect("' + ARM_REMOTE_DB + '");'
+        'w=csv.writer(sys.stdout);'
+        'q="SELECT quote_ts_bj,price,source,fetched_at FROM nifty_index_quotes WHERE substr(quote_ts_bj,1,10)=? ORDER BY quote_ts_bj";'
+        '[w.writerow(["" if v is None else v for v in r]) for r in c.execute(q,[d])]'
+        "'"
+    )
+    try:
+        proc = subprocess.run(['ssh', 'arm', remote_py], capture_output=True, text=True,
+                              timeout=_SSH_TIMEOUT)
+        if proc.returncode != 0:
+            return {'status': 'error', 'message': (proc.stderr or '').strip()[:200]}
+        rows = [l for l in csv.reader(io.StringIO(proc.stdout)) if len(l) >= 4]
+        if not rows:
+            return {'status': 'ok', 'updated': 0}
+        conn = sqlite3.connect(LOCAL_DB)
+        try:
+            cur = conn.cursor()
+            cur.execute("CREATE TABLE IF NOT EXISTS nifty_index_quotes ("
+                        "quote_ts_bj TEXT PRIMARY KEY, price REAL, source TEXT, fetched_at TEXT)")
+            cur.executemany(
+                "INSERT OR IGNORE INTO nifty_index_quotes(quote_ts_bj,price,source,fetched_at) "
+                "VALUES (?,?,?,?)",
+                [(r[0], float(r[1]) if r[1] else None, r[2], r[3]) for r in rows])
+            conn.commit()
+        finally:
+            conn.close()
+        return {'status': 'ok', 'updated': len(rows)}
+    except Exception as e:  # noqa: BLE001
+        return {'status': 'error', 'message': str(e)}
+
+
 def ensure_history_ready(force: bool = False):
     """[2026-12-04 东哥定 架构级重构] 一次性「历史就绪」判断，取代原每 60s 反复同步当天。
 

@@ -3236,7 +3236,9 @@ class DailyUpdater(BaseApp):
             sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
             from services import hedge_beta as hb
             for code in ("160723", "161129", "501018"):
-                r = hb.rebuild(self.db, code, recent_days=10, write=True)
+                # [2026-12-18 修] rebuild 第一参是 db_path 字符串（内部 sqlite3.connect），
+                #   原传 DatabaseManager 对象 ⇒ expected str, bytes or os.PathLike object
+                r = hb.rebuild(self.db.db_path, code, recent_days=10, write=True)
                 self.logger.info(f"✅ [hedge_beta] {code}: 写 {r.get('written', 0)} 行")
         except Exception as e:
             self.logger.warning(f"⚠️ [hedge_beta] 落库失败(不中断流水线): {e}")

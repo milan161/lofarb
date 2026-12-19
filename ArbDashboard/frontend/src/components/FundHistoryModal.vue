@@ -589,7 +589,25 @@ const rtChartOption = computed(() => {
   return ({
   grid: { left: 56, right: hasFutures ? 104 : 56, top: 28, bottom: curveMultiDay.value ? 34 : 24 },
   legend: { top: 0, left: 56, itemWidth: 14, itemHeight: 2, textStyle: { fontSize: 11, color: '#4b5d52' } },
-  tooltip: { trigger: 'axis', textStyle: { fontSize: 11 } },
+  // [2026-12-18 东哥] tooltip 折价率系列（ARM分钟溢价/参考溢价/官方溢价/砸单开平仓线）补 % 后缀，与 8001 一致；
+  //   LOF价格 / NK期货价 等绝对价保持原样。
+  tooltip: {
+    trigger: 'axis',
+    textStyle: { fontSize: 11 },
+    formatter: (params: any) => {
+      const arr = Array.isArray(params) ? params : [params]
+      if (!arr.length) return ''
+      const head = String(arr[0].axisValueLabel ?? arr[0].axisValue ?? '')
+      const isPct = (n: string) => /溢价|折价|仓线/.test(n || '')
+      const lines = arr.map((p: any) => {
+        const n = String(p.seriesName || '')
+        const raw = p.value
+        const txt = raw == null ? '-' : (isPct(n) ? Number(raw).toFixed(3) + '%' : String(raw))
+        return `${p.marker ?? ''}${n}: ${txt}`
+      })
+      return [head, ...lines].join('<br/>')
+    },
+  },
   xAxis: {
     type: 'category',
     data: curveAxisLabels.value,

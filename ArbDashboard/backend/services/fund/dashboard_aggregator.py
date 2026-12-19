@@ -43,10 +43,10 @@ from services.fund.cache_store import (
 )
 from services.fund.fx_quotes import (
     _get_realtime_spot_fx, _get_realtime_jpy_spot_fx, _get_realtime_eur_spot_fx, _get_db_latest_spot,
-    get_live_spot_fx,
+    get_live_spot_fx, prime_spot_fx_from_snap,
 )
 from services.fund.futures_quotes import (
-    _is_trading_day, _sina_field, _nk_quote_date, _quote_newer_than_base,
+    _is_trading_day, _sina_field, _nk_quote_date, _quote_newer_than_base, set_nk_quote_snap,
     SSEFuturesReader, _sse_reader, _get_ag0_future_quote, _get_m0_future_quote,
     _extract_sina_vwap, _futures_session_open, _in_day_session_window,
     _futures_row_stale, _get_futures_official_price,
@@ -642,6 +642,8 @@ class DashboardAggregatorMixin:
     # 不碰后台定时红线（后台仍交易时段零 ARM 交互）；仅在打开曲线时由前端触发。
     _curve_sync_ts = {}
     _CURVE_SYNC_TTL = 60.0
+    # [2026-12-18 东哥定] Nifty 50 现货指数（Yahoo ^NSEI，ARM 采集）当日增量同步，同 60s 节流。
+    _nifty_sync_ts = 0.0
     # [2026-12-10 东哥定] N 日视图：按单基金补最近 N 个交易日缺失分钟点，5 分钟节流一次
     #（历史日不常变；与当天 60s 同步分开，避免多日切档反复 ssh）。
     _curve_history_sync_ts = {}
@@ -721,6 +723,15 @@ class DashboardAggregatorMixin:
                         sync_arm_intraday_to_local([fund_code], date=today)
                     except Exception as _se:
                         silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.sync', _se)
+            # [2026-12-18 东哥定] 164824：顺带增量拉当日 Nifty 50 现货指数（ARM 采 → 本机，60s 节流）。
+            #   前端与 GIFT 期货画同一右轴对照；失败/表不存在一律静默，不阻断曲线。
+            if fund_code == '164824' and now_mono - self._nifty_sync_ts >= self._CURVE_SYNC_TTL:
+                self._nifty_sync_ts = now_mono
+                try:
+                    from services.intraday.arm_sync_service import sync_nifty_index_today
+                    sync_nifty_index_today(datetime.now().strftime('%Y-%m-%d'))
+                except Exception as _ne:
+                    silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.nifty_sync', _ne)
         except Exception as _e:
             silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.sync_guard', _e)
 
@@ -766,6 +777,21 @@ class DashboardAggregatorMixin:
                             _gift_prices.append(float(_gr[1]))
                 except Exception as _ge:
                     silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.gift', _ge)
+            # [2026-12-18 东哥定] Nifty 50 现货指数（Yahoo ^NSEI，ARM 采集后同步）：与 GIFT 期货同轴对照。
+            #   期货≠指数（基差/时段/延迟），画同一条右轴看形态即可；表未建/无当日数据 → 留空不造假。
+            _nifty_minutes, _nifty_prices = [], []
+            if fund_code == '164824':
+                try:
+                    for _nr in conn.execute(
+                        "SELECT quote_ts_bj, price FROM nifty_index_quotes "
+                        "WHERE substr(quote_ts_bj,1,10)=? AND price IS NOT NULL AND price>0 "
+                        "ORDER BY quote_ts_bj ASC", (_d,)).fetchall():
+                        _nhm = str(_nr[0])[11:16]
+                        if len(_nhm) == 5 and _nhm[2] == ':':
+                            _nifty_minutes.append(int(_nhm[:2]) * 60 + int(_nhm[3:5]))
+                            _nifty_prices.append(float(_nr[1]))
+                except Exception as _ne:
+                    silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.nifty_index', _ne)
             _pts = []
             for r in _rows:
                 _t, _p = r[0], r[1]
@@ -830,6 +856,15 @@ class DashboardAggregatorMixin:
                             _pt['gift_price'] = _gift_prices[_idx] if _idx >= 0 else None
                         except (ValueError, IndexError):
                             _pt['gift_price'] = None
+                    # Nifty 现货指数（同款按分钟前向匹配）：前端与 GIFT 画同一右轴对照
+                    if _nifty_minutes:
+                        try:
+                            import bisect as _bisect_n
+                            _tmin_n = int(str(_t)[:2]) * 60 + int(str(_t)[3:5])
+                            _idx_n = _bisect_n.bisect_right(_nifty_minutes, _tmin_n) - 1
+                            _pt['nifty_index'] = round(_nifty_prices[_idx_n], 2) if _idx_n >= 0 else None
+                        except (ValueError, IndexError):
+                            _pt['nifty_index'] = None
                     _pts.append(_pt)
                 except (TypeError, ValueError, ZeroDivisionError):
                     continue
@@ -1057,9 +1092,32 @@ class DashboardAggregatorMixin:
                 _SNAP_NEEDED.append('nf_M0')
             if any(c in ('513000', '513520', '159866', '513880', '513800') for c in codes):
                 _SNAP_NEEDED += ['znb_TOPIX', 'znb_NKY', 'hf_NK']
+            # [2026-12-18 东哥定] 三个汇率 symbol 纳入同一批量窗口：
+            #   原循环内 6 处 get_live_spot_fx 各自 get_sina_quotes([单个汇率]) 撞 3s 全局节流锁
+            #   ⇒ 一轮估值循环稳定 30s（cProfile 铁证）。汇率是美元/日元/欧元基金的公共分母，
+            #   无条件纳入批量预取（与 nf_AG0/znb_TOPIX 同批，一个 3s 窗口全抓完），
+            #   预取后注入 fx_quotes 缓存，循环内直接命中、零取价。
+            _SNAP_NEEDED += ['fx_susdcny', 'fx_sjpycny', 'fx_seurcny']
+            # [2026-12-18] 161226 SI 估值取价漏网：get_si_based_valuation() 内部原本循环内
+            #   单独 get_sina_quotes(['hf_SI','fx_susdcnh']) 撞 3s 全局节流锁（VAL-SLOWEST
+            #   实测 161226 独慢 1811/4813ms，同轮其余 12ms）。并入本轮批量窗口，
+            #   并把快照显式透传给估值函数，循环内零取价、同一时点口径。
+            if '161226' in codes:
+                _SNAP_NEEDED += ['hf_SI', 'fx_susdcnh']
             if _SNAP_NEEDED:
                 from arbcore.utils.sina_cache import get_sina_quotes as _get_sina_snap
                 _SINA_SNAP = _get_sina_snap(_SNAP_NEEDED)
+                # 把批量抓到的汇率 raw 注入 fx_quotes 缓存 → 循环内 get_live_spot_fx 命中即返
+                try:
+                    prime_spot_fx_from_snap(_SINA_SNAP)
+                except Exception as _e_fxprime:
+                    silent_failures.note('services.fund.dashboard_aggregator.prime_spot_fx', _e_fxprime)
+                # [2026-12-18] hf_NK 快照注入 → 循环内 _nk_quote_date() 读本轮 raw，
+                #   不再 get_sina_quotes(['hf_NK']) 撞 3s 锁（watchdog 卡 15.7s 栈实证）
+                try:
+                    set_nk_quote_snap(_SINA_SNAP.get('hf_NK', ''))
+                except Exception as _e_nkprime:
+                    silent_failures.note('services.fund.dashboard_aggregator.prime_nk_date', _e_nkprime)
             else:
                 _SINA_SNAP = {}
 
@@ -1583,7 +1641,8 @@ class DashboardAggregatorMixin:
                                     calibration_factor=1.0,
                                     position=float(fund.get('pos_ratio') or 0.95),
                                     ag0_prev_settle=settlement_price,
-                                    ag0_realtime=ag_future_price
+                                    ag0_realtime=ag_future_price,
+                                    sina_quotes=_SINA_SNAP  # [2026-12-18] 本轮预取快照，避免循环内撞 3s 锁
                                 )
                                 if si_result and si_result.get('nav') and si_result['nav'] > 0:
                                     metrics['si_val'] = si_result['nav']

@@ -4,6 +4,7 @@ import traceback
 import logging
 import os
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from fastapi import APIRouter, Body, Query, Request
@@ -21,6 +22,57 @@ from core.arm_proxy import arm_api_via_ssh as _arm_api_via_ssh, is_arm as _is_ar
 
 logger = logging.getLogger("ArbTest")
 router = APIRouter()
+
+# ---------------------------------------------------------------------------
+# 展示专用 CL 取价 + oil holding-realtime 短缓存
+# 🔴 仅 /api/fund/{code}/holding-realtime 展示链路使用。
+#    下单/交易/账本估值仍直调 get_realtime_valuation(cl_fetcher=None)，不经此二函数。
+# ---------------------------------------------------------------------------
+_OIL_CL_TTL_S = 10.0
+_oil_cl_cache: dict = {}
+_oil_cl_lock = threading.Lock()
+
+_OIL_HR_TTL_S = 5.0
+_oil_hr_cache: dict = {}
+_oil_hr_lock = threading.Lock()
+
+
+def _cl_fetch_display(contract: str):
+    """展示专用 CL 取价：10s TTL，同合约持锁单飞（三原油并发只抓一次）。
+
+    与 commodity._cl_fetch_cached 同 TTL，但抓取期间持锁，避免首开 3 基金
+    同时 miss 后各自 urlopen 打爆同一行情源。失败不写缓存、照常抛错。
+    """
+    c = str(contract)
+    with _oil_cl_lock:
+        now = time.monotonic()
+        hit = _oil_cl_cache.get(c)
+        if hit and now - hit[0] < _OIL_CL_TTL_S:
+            return hit[1]
+        price_time = get_container().holding_service._fetch_cl_realtime(c)
+        _oil_cl_cache[c] = (time.monotonic(), price_time)
+        return price_time
+
+
+def _oil_holding_rt_display(code: str) -> dict:
+    """oil holding-realtime 展示缓存：5s 内复用成功估值 + 注入共享 CL 取价。
+
+    只缓存 status in (ok, partial)；error 不缓存以便立即恢复。
+    返回对象可能被调用方附加 staleness——命中时浅拷贝，避免污染缓存。
+    """
+    now = time.monotonic()
+    with _oil_hr_lock:
+        hit = _oil_hr_cache.get(code)
+        if hit and now - hit[0] < _OIL_HR_TTL_S:
+            return dict(hit[1])
+    data = get_container().holding_service.get_realtime_valuation(
+        code, cl_fetcher=_cl_fetch_display)
+    if isinstance(data, dict) and data.get("status") in ("ok", "partial"):
+        with _oil_hr_lock:
+            if len(_oil_hr_cache) > 16:
+                _oil_hr_cache.clear()
+            _oil_hr_cache[code] = (time.monotonic(), data)
+    return data
 
 
 @router.get("/api/fund/{code}/history")
@@ -269,7 +321,8 @@ def get_fund_holding_realtime(code: str):
         elif _kind == "japan":
             data = get_container().holding_service.get_realtime_valuation_japan(code)
         else:
-            data = get_container().holding_service.get_realtime_valuation(code)
+            # oil：展示专用 5s 响应缓存 + 共享 CL 单飞取价（三原油复用，首开不再各自重抓）
+            data = _oil_holding_rt_display(code)
         # [AI-2026-11-25 东哥需求] 本机 base_date 落后时后台自愈（从 ARM 补拉 hsv）。
         # 放在估值之后：先出数（哪怕 T-2），再让前端知道这个数是旧的、正在补。
         # 印度同样适用（都走 ARM 自算 + 本机拉回这条链），故不再限三原油。

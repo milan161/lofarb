@@ -1139,7 +1139,8 @@ class MarketDataService:
     
     # [AI-2026-07-03] 修复 SI 实时估值公式：对齐 Woody — 将 SI 转 CNY/kg 后与 AG0 昨结算比，而非直接用 SI 百分比涨跌幅
     def get_si_based_valuation(self, nav_t1: float, calibration_factor: float = 1.0, position: float = 0.95,
-                                ag0_prev_settle: float = 0, ag0_realtime: float = 0) -> Optional[Dict]:
+                                ag0_prev_settle: float = 0, ag0_realtime: float = 0,
+                                sina_quotes: Optional[Dict] = None) -> Optional[Dict]:
         """基于 SI 国际银价的实时估值（和 Woody GetRealtimeNetValue 一致）
         
         Woody 公式（PHP）：
@@ -1163,6 +1164,7 @@ class MarketDataService:
             position: 仓位比率（默认 0.95）
             ag0_prev_settle: AG0 昨结算价（必需！做比值基准）
             ag0_realtime: AG0 实时价格（用于参考）
+            sina_quotes: 可选，本轮看板预取快照 {symbol: raw}；传入后不再单独取新浪
         
         Returns:
             dict { 'nav', 'si_usd_oz', 'si_cny_per_kg', 'cnh_rate', 'ag0_prev_settle', 'position', 'source' } 或 None
@@ -1173,7 +1175,9 @@ class MarketDataService:
             # 7 条快照循环并发下被挤掉/超时 → "SI 实时价格获取失败"的历史性 bug（11-19 单日 86 次）。
             # 失败仍回退原直连函数（保留双保险，绝不静默用旧值兜底）。
             from arbcore.utils.sina_cache import get_sina_quotes
-            _quotes = get_sina_quotes(['hf_SI', 'fx_susdcnh'])
+            # [2026-12-18] 看板循环已把 hf_SI/fx_susdcnh 并入本轮批量预取快照：
+            #   传 sina_quotes 时只读快照（零取价、同一时点）；未传（独立调用）才自己取。
+            _quotes = sina_quotes if sina_quotes is not None else get_sina_quotes(['hf_SI', 'fx_susdcnh'])
 
             si_usd_oz = 0.0
             cnh_rate = 0.0

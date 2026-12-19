@@ -79,11 +79,32 @@ def _sina_field(raw, idx):
         return ''
 
 
+# [2026-12-18 东哥定] 本轮预取的 hf_NK 快照 raw，避免循环内 _nk_quote_date 再次
+#   get_sina_quotes(['hf_NK']) 撞 3s 全局节流锁（watchdog 实测事件循环卡 15.7s，栈落在此函数）。
+#   dashboard_aggregator 在批量预取后注入；每轮覆盖，无快照时回退原取价（fail-open  correctness 不变）。
+_NK_DATE_SNAP = {'raw': '', 'ts': 0.0}
+
+
+def set_nk_quote_snap(raw):
+    """由 dashboard_aggregator 批量预取后注入本轮 hf_NK raw（仅当前估值轮有效）。"""
+    _NK_DATE_SNAP['raw'] = raw or ''
+    _NK_DATE_SNAP['ts'] = time.time()
+
+
 def _nk_quote_date():
-    """NK(日经225期货) 的报价日期：新浪 hf_NK 第 12 位（YYYY-MM-DD）。取不到返回 ''。"""
+    """NK(日经225期货) 的报价日期：新浪 hf_NK 第 12 位（YYYY-MM-DD）。取不到返回 ''。
+
+    [2026-12-18] 优先读本轮预取注入的快照 raw；无快照才回退单独取价（保留独立调用兼容）。
+    """
     try:
-        from arbcore.utils.sina_cache import get_sina_quotes
-        return _sina_field((get_sina_quotes(['hf_NK']) or {}).get('hf_NK') or '', 12)
+        # 快照仅当轮有效（TTL 120s > 一轮估值间隔）；过期则回退实时取价，
+        # 避免 dashboard 停刷后别的路径拿到隔夜陈旧日期、误放行实时估值。
+        raw = _NK_DATE_SNAP.get('raw') or ''
+        age = time.time() - (_NK_DATE_SNAP.get('ts') or 0.0)
+        if not raw or age > 120:
+            from arbcore.utils.sina_cache import get_sina_quotes
+            raw = (get_sina_quotes(['hf_NK']) or {}).get('hf_NK') or ''
+        return _sina_field(raw, 12)
     except Exception:
         return ''
 
