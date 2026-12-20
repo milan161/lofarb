@@ -18,11 +18,11 @@
            汇率随 fetchRates 定时刷新，时钟每秒走；涨红跌绿沿用 --co-up/--co-down token。 -->
       <div class="top-rates">
         <span class="rate-clock">{{ currentDate }} <b>{{ currentTime }}</b></span>
-        <span class="rate-item">USD/CNY <b>{{ rates.usd_cny_mid || '-' }}</b>
+        <span class="rate-item">USD <b>{{ rates.usd_cny_mid || '-' }}</b>
           <i :class="rates.usd_change >= 0 ? 'up' : 'down'">{{ formatChange(rates.usd_change) }}</i></span>
-        <span class="rate-item">HKD/CNY <b>{{ rates.hkd_cny_mid || '-' }}</b>
+        <span class="rate-item">HKD <b>{{ rates.hkd_cny_mid || '-' }}</b>
           <i :class="rates.hkd_change >= 0 ? 'up' : 'down'">{{ formatChange(rates.hkd_change) }}</i></span>
-        <span class="rate-item">JPY/CNY <b>{{ rates.jpy_cny_mid || '-' }}</b>
+        <span class="rate-item">JPY <b>{{ rates.jpy_cny_mid || '-' }}</b>
           <i :class="rates.jpy_change >= 0 ? 'up' : 'down'">{{ formatChange(rates.jpy_change) }}</i></span>
       </div>
       <div class="top-right">
@@ -222,9 +222,11 @@ const menuOptions = [
 }
 .logo { height: 44px; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .logo-text { font-size: 17px; font-weight: 800; white-space: nowrap; background: linear-gradient(120deg, #24596f, #16786a); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-.top-menu { flex: 0 1 auto; }
+/* [2026-12-20 东哥定] 限制菜单宽度：naive-ui horizontal menu 内部会 flex:1 撑满容器，
+   不限制就会吞掉右侧空白把汇率挤到最右。三项菜单自然宽度约 260px，给 280px 足够。 */
+.top-menu { flex: 0 0 340px; width: 340px; }
 /* [2026-12-20 东哥定] 顶栏空白处放时钟 + 三汇率：紧凑、不换行、小屏可整体隐藏 */
-.top-rates { display: flex; align-items: center; justify-content: flex-start; gap: 14px; margin-left: 16px; font-size: 12px; white-space: nowrap; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.top-rates { display: flex; align-items: center; justify-content: flex-start; gap: 12px; margin-left: 16px; font-size: 12px; white-space: nowrap; flex: 0 0 auto; }
 .rate-clock { color: var(--co-text-3); font-family: var(--co-font-mono); }
 .rate-clock b { color: var(--co-text-2); font-weight: 700; margin-left: 2px; }
 .rate-item { color: var(--co-text-3); }
