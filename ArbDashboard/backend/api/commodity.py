@@ -422,11 +422,11 @@ def calc_realtime_valuation(
 @router.get("/api/funds/oil_rt_val")
 def calc_oil_rt_val(
     code: str = Query(..., description="原油基金代码（160723/161129/501018）"),
-    contract: str = Query(None, description="对冲合约月（如2702）；不传则用近月。前端可切换，选哪月取哪月 MCL 价"),
+    contract: str = Query(None, description="对冲/展示合约月（如2702）；不传则用近月。仅影响标题行 CL 价，不影响 hrv_leg 分母"),
 ):
     if code not in OIL_RT_FUNDS:
         return JSONResponse(status_code=422, content={
-            "status": "error", "message": "仅原油三只基金走 hrv(CL/MCL) 口径"})
+            "status": "error", "message": "仅原油三只基金走 hrv_leg 逐腿真实月口径"})
     try:
         def _fetch_with(level):
             def _f(c):
@@ -443,10 +443,17 @@ def calc_oil_rt_val(
             if not r or r.get("status") not in ("ok", "partial"):
                 return JSONResponse(status_code=422, content={
                     "status": "error",
-                    "message": f"{code} hrv[{level}] 基准不可用: {(r or {}).get('message')}"})
+                    "message": f"{code} hrv_leg[{level}] 基准不可用: {(r or {}).get('message')}"})
+            if r.get("stale_base"):
+                return JSONResponse(status_code=422, content={
+                    "status": "error",
+                    "message": f"{code} hrv_leg[{level}] 基准日 {r.get('base_date')} < 应有 "
+                               f"{r.get('expected_base_date')}（T-1 hsv 未就绪），拒绝交易分母"})
             if selected is None:
                 # [2026-12-16 东哥] 前端可指定对冲合约月（谁用谁选，不依赖会过期的配置表）；
                 # 校验该月在 get_realtime_valuation 算出的 contracts 里，非法则回退近月 active[0]。
+                # 🔴 [2026-12-20 东哥定] 该月现在只用于「标题行 CL 买/卖一展示 + 实盘对冲月」，
+                #    估值分母统一用 hrv_leg（逐腿真实月，Brent 腿用 BZ），不再按单月全腿换算。
                 active_contracts = r.get("active_contracts") or []
                 all_months = [m for m in (r.get("contracts") or {}).keys()
                               if (r["contracts"][m] or {}).get("status") == "ok"]
@@ -455,12 +462,13 @@ def calc_oil_rt_val(
                 if contract and selected != contract:
                     logger.warning("[%s] oil_rt_val 请求合约 %s 不在可算月份 %s，回退 %s",
                                    code, contract, all_months, selected)
-            c = (r.get("contracts") or {}).get(selected) or {}
-            if c.get("status") != "ok" or not c.get("hrv") or c["hrv"] <= 0:
+            hrv_leg = r.get("hrv_leg")
+            if not hrv_leg or hrv_leg <= 0:
                 return JSONResponse(status_code=422, content={
                     "status": "error",
-                    "message": f"{code} hrv[{level}] 失败: {c.get('message')}"})
-            results[level] = c["hrv"]
+                    "message": f"{code} hrv_leg[{level}] 失败: 穿透逐腿真实月不可用"
+                               f"（missing={r.get('hrv_leg_missing')}）"})
+            results[level] = hrv_leg
 
         # [2026-11-30] 单帧脏分母护栏：三档 hrv 与上一轮有效值偏差 >5% ⇒ 拒绝本轮，
         # 让前端沿用上次成功值（曲线/盘口都不画假尖峰）。不对 CL 原始价做硬编码区间，
@@ -471,11 +479,11 @@ def calc_oil_rt_val(
             for k, v in vals.items():
                 old = prev.get(k)
                 if old and old > 0 and abs(v / old - 1.0) > _OIL_RT_MAX_JUMP:
-                    logger.warning("[%s] hrv[%s] 单帧跳变 %.2f%%（%.6f → %.6f），拒绝本轮",
+                    logger.warning("[%s] hrv_leg[%s] 单帧跳变 %.2f%%（%.6f → %.6f），拒绝本轮",
                                    code, k, (v / old - 1.0) * 100, old, v)
                     return JSONResponse(status_code=422, content={
                         "status": "error",
-                        "message": f"{code} hrv[{k}] 单帧跳变超 {_OIL_RT_MAX_JUMP*100:.0f}%，拒绝"})
+                        "message": f"{code} hrv_leg[{k}] 单帧跳变超 {_OIL_RT_MAX_JUMP*100:.0f}%，拒绝"})
         _OIL_RT_LAST_GOOD[code] = vals
 
         q = get_container().holding_service.fetch_cl_quote_levels(selected) if selected else None
@@ -486,14 +494,17 @@ def calc_oil_rt_val(
             "active_contracts": active_contracts,  # 前端合约月选择器渲染用
             "available_contracts": all_months,     # 本次可取合约月（前端下拉选项，随换月自动更新）
             "requested_contract": contract,        # 前端这次请求的月（便于核对是否被回退）
-            # safe = CL 买一档 hrv（开仓侧）；peg = CL 卖一档 hrv（平仓侧）；last = 现价档
+            # [2026-12-20 东哥定] safe/peg/last 三档均为 hrv_leg：
+            #   CL 腿用对应档位（buy1/ask1/last），Brent 腿当前只有新浪 hf_OIL 成交价（无 bid/ask），三档共用。
             "safe": results[1],
             "peg": results[2],
             "last": results[0],
             "cl_bid": q[1] if q else None,
             "cl_ask": q[2] if q else None,
             "cl_time": q[3] if q else None,
-            "source": "hrv(CL/MCL) 三档，与分时曲线同口径",
+            "hrv_leg_missing": (r.get("hrv_leg_missing") if r else None),
+            "hrv_leg_stale": bool(r.get("hrv_leg_stale")) if r else False,
+            "source": "hrv_leg 逐腿真实月（含BZ）三档，与分时曲线/下单判据同口径",
         }
     except Exception as e:
         logger.error(f"[{code}] /api/funds/oil_rt_val 异常: {e}")

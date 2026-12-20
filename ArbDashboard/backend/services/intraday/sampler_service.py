@@ -425,12 +425,14 @@ class IntradaySamplerService:
     def _sample_oil(self, code: str, lof_price: float, lof_bid: float, lof_ask: float):
         """[AI-2026-11-21 东哥拍板 B] 原油基金 hrv 链路估值，返回 (rt_val, premium, open, close, bid, ask)。
 
-        口径（与 016 观察表 / 下单时刻估值同源）：
-          est(level) = hsv(base) × (1 + Σ wᵢ × (CL现价(level) / CL冻结ᵢ − 1))
+        口径（[2026-12-20 东哥定] 与 SmartTrade / auto_direct 完全同源）：
+          est(level) = hrv_leg（逐腿按真实合约月加权，Brent 腿用 BZ 实时价）
           premium     = LOF现价 / est(last) − 1
           open_premium= LOF卖一 / est(bid)  − 1   （开仓吃卖一，CL 用买一档→估值低→溢价高，与 ETF safe 同向）
           close_premium=LOF买一 / est(ask) − 1    （平仓吃买一，CL 用卖一档→估值高→溢价低，与 ETF peg 同向）
-        合约：跟随 get_realtime_valuation 的 selected_contract（近月，自动换月，无需人工）。
+        🔴 旧口径 contracts[selected_contract].hrv = 全腿假设同一 CL 月，仅作 A/B 诊断；
+           生产折价曲线/雷达/自动下单统一用 hrv_leg。BZ 当前只有新浪 hf_OIL 成交价（无 bid/ask），
+           因此 safe/peg 差异只来自 CL 腿，Brent 腿三档共用同一 BZ 现价。
         cl_fetcher 三档共用 _fetch_cl_quote 的 10s 缓存 ⇒ 一次真实抓取喂三条线。
         任一档估值失败 → 返回 None，本轮该基金 0 行（宁缺毋假，不编造）。
         [2026-12-19 东哥拍板 C 方案] 基准日落后应有 T-1（stale_base）同样返回 None 拒写：
@@ -458,11 +460,13 @@ class IntradaySamplerService:
                 return None
             if selected is None:
                 selected = r.get('selected_contract')
-            c = (r.get('contracts') or {}).get(selected) or {}
-            if c.get('status') != 'ok' or not c.get('hrv') or c['hrv'] <= 0:
-                logger.warning(f"🛢️ {code} hrv[{level}] 失败: {c.get('message')}")
+            hrv_leg = r.get('hrv_leg')
+            if not hrv_leg or hrv_leg <= 0:
+                logger.warning(
+                    f"🛢️ {code} hrv_leg[{level}] 失败: 逐腿真实月不可用 "
+                    f"(missing={r.get('hrv_leg_missing')})")
                 return None
-            results[level] = c['hrv']
+            results[level] = hrv_leg
 
         est_last, est_bid, est_ask = results[0], results[1], results[2]
         premium = (lof_price / est_last - 1) * 100 if lof_price > 0 else None

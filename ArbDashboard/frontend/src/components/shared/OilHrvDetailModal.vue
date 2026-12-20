@@ -22,6 +22,17 @@
 
     <div v-if="valuation" style="font-size: 13px;">
       <div style="font-size: 13px; font-weight: bold; margin: 4px 0 6px;">实时估值 · 溢价 · 反算对比（全 CL 合约同屏）</div>
+      <!-- [2026-12-20 东哥定] 生产主口径置顶：下方全合约表是 A/B 诊断，不是下单分母 -->
+      <div v-if="valuation?.hrv_leg" style="font-size: 12px; color: #0f5132; background: #e8f7f0; border-left: 3px solid #16786a; padding: 6px 10px; margin-bottom: 8px;">
+        生产主口径 <b>hrv_leg（逐腿真实月 + Brent 腿 BZ）</b>＝
+        <b style="font-size: 14px;">{{ Number(valuation.hrv_leg).toFixed(4) }}</b>
+        　｜　实时持仓溢价 <b :style="{ color: premiumColor(valuation.hrv_leg_premium, '#0f5132') }">{{ pctText(valuation.hrv_leg_premium, 3) }}</b>
+        　｜　累计贡献 <b>{{ pctText(valuation.hrv_leg_change_pct, 2) }}</b>
+        　｜　覆盖 <b>{{ valuation.hrv_leg_coverage != null ? (valuation.hrv_leg_coverage * 100).toFixed(0) + '%' : '-' }}</b>
+        <span v-if="valuation.hrv_leg_stale" style="color: #b45309;"> · 穿透快照过期</span>
+        <span v-if="Array.isArray(valuation.hrv_leg_missing) && valuation.hrv_leg_missing.length" style="color: #b45309;"> · {{ valuation.hrv_leg_missing.length }} 处回落</span>
+        <div style="font-weight: normal; margin-top: 3px;">下方按 CL 合约月展开的行只作 A/B 对照（全腿假设同一月）；SmartTrade 显示、分时曲线、自动砸单信号均以本行为准。</div>
+      </div>
       <!-- [2026-12-06 东哥定] 手数行压成一行：标签不换行 + 输入框紧跟 + 说明文字左侧起排不换行（节约纵向空间） -->
       <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: nowrap;">
         <span style="font-size: 12px; color: #6b7d70; white-space: nowrap; flex: 0 0 auto;">做空 MCL 手数（统一用于下方反算）</span>
@@ -35,7 +46,7 @@
       <!-- 基础数据条：β/基准日/基准静态估值 对所有合约相同，只显示一次 -->
       <div style="font-size: 12px; color: #4a5f52; background: #f8f4ec; border-radius: 4px; padding: 6px 10px; margin-bottom: 8px;">
         <span style="font-weight: bold; color: #1f3b2a;">基础数据：</span>
-        <span title="仓位覆盖 = 季报有效权重和，整基金原油总敞口系数；下方每手MCL份数按此口径算（实盘口径，与 woody 一致）" style="cursor: help; border-bottom: 1px dotted #8f9d90;">仓位覆盖</span> <b>{{ firstContract?.valid_weight_sum != null ? (firstContract.valid_weight_sum * 100).toFixed(2) + '%' : '-' }}</b>
+        <span title="仓位系数 β = 季报有效权重和；hrv_leg 口径下每手MCL份数按 hrv_leg_pos_pct 算" style="cursor: help; border-bottom: 1px dotted #8f9d90;">仓位系数 β</span> <b>{{ valuation?.hrv_leg_pos_pct != null ? (valuation.hrv_leg_pos_pct * 100).toFixed(2) + '%' : (firstContract?.valid_weight_sum != null ? (firstContract.valid_weight_sum * 100).toFixed(2) + '%' : '-') }}</b>
         　｜　基准日 <b>{{ firstContract?.base_date || firstContract?.freeze_trade_date || '-' }}</b>
         　｜　基准静态估值 <b>{{ firstContract?.base_nav != null ? Number(firstContract.base_nav).toFixed(4) : '-' }}</b>
       </div>

@@ -193,7 +193,9 @@ class TestSampleOilFailClosed(unittest.TestCase):
                 return {"status": "ok", "base_date": "2026-12-16",
                         "expected_base_date": "2026-12-17", "stale_base": self.stale,
                         "selected_contract": "2701",
-                        "contracts": {"2701": {"status": "ok", "hrv": 1.2}}}
+                        # [2026-12-20] 主口径必须是 hrv_leg；contracts[月].hrv 故意不同，防止回退旧口径
+                        "hrv_leg": 1.2,
+                        "contracts": {"2701": {"status": "ok", "hrv": 1.1}}}
 
         svc = IntradaySamplerService.__new__(IntradaySamplerService)
         svc.holding_service = FakeHS(True)
