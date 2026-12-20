@@ -295,14 +295,24 @@ def collect(container=None, now: Optional[datetime] = None,
     p = _default_probes() if probes is None else dict(probes)
     p = {"ib": False, "futu": False, "galaxy": False, "tdx": False, "trader": False, **p}
 
+    # [2026-12-20] 门禁文案带上实际命中的端口：Gateway 实盘 4001 / TWS 实盘 7496 / 模拟 4002/7497
+    _ib_port = None
+    if p["ib"]:
+        try:
+            from services import degrade_notice as _dn
+            _ib_port = _dn.ib_gateway_port(ttl=PROBE_TTL)
+        except Exception:
+            pass
+
     items: List[Dict[str, Any]] = []
 
     # ── 客户端（IB / 富途 / 银河QMT 必须；通达信仅提示）──
     items.append(_item(
-        "client_ib", "客户端", "IB Gateway（美股/期货行情 + 下单）", "required",
+        "client_ib", "客户端", "IB Gateway / TWS（美股期货行情 + 下单）", "required",
         bool(p["ib"]),
-        "端口 4001 已监听" if p["ib"] else "端口 4001 无监听（客户端未运行）",
-        "" if p["ib"] else "请先启动 IB Gateway 并登录（本机 127.0.0.1:4001），门禁每 3 秒自动重测。",
+        f"端口 {_ib_port} 已监听（Gateway 4001 / TWS 7496）" if p["ib"]
+        else "4001/7496/4002/7497 均无监听（IB 客户端未运行）",
+        "" if p["ib"] else "请先启动 IB Gateway 实盘(4001) 或 TWS 实盘(7496) 并登录；门禁每 3 秒自动重测。",
         blocking=bool(trading_day and not p["ib"])))
     items.append(_item(
         "client_futu", "客户端", "富途 OpenD（海外 ETF 盘口）", "required",

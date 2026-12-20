@@ -292,19 +292,18 @@ class MarketDataService:
     def _quote_client_alive(source: str) -> bool:
         """IB Gateway / 富途 OpenD 的进程端口是否在听（0.3s 超时）。
 
-        与 /startup 门禁同一判据（IB 4001 / 富途 11111），但这里不缓存：
-        守护线程 5s 一次，探到客户端起来即可立刻重连。
+        与 /startup 门禁同一判据（IB Gateway 4001 / TWS 7496 / 模拟 4002,7497；富途 11111），
+        但这里不缓存：守护线程 5s 一次，探到客户端起来即可立刻重连。
         """
         if source == "IB":
+            # 复用 degrade_notice 的多端口探活（ttl=0 强制真探），与门禁/降级提示同源。
             try:
-                from services import ib_mcl_quote as _mcl
-                host = getattr(_mcl, "HOST", "127.0.0.1")
-                port = int(getattr(_mcl, "PORT", 4001))
+                from services import degrade_notice as _dn
+                return bool(_dn.ib_gateway_alive(ttl=0))
             except Exception:
-                host, port = "127.0.0.1", 4001
-        else:
-            host = os.environ.get("FUTU_HOST", "127.0.0.1")
-            port = int(os.environ.get("FUTU_PORT", "11111"))
+                return False
+        host = os.environ.get("FUTU_HOST", "127.0.0.1")
+        port = int(os.environ.get("FUTU_PORT", "11111"))
         try:
             with socket.create_connection((host, port), timeout=0.3):
                 return True

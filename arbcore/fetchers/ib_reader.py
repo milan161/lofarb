@@ -176,10 +176,11 @@ class IBReader(EWrapper, EClient):
         self.client_id = client_id if client_id is not None else random.randint(1000, 9999)
         self.on_price_update = on_price_update  # 注入回调函数解耦 SocketIO
         self.db_manager = db_manager # 注入数据库管理器
-        # [端口优先级] 东哥只用 IB Gateway 实盘：4001=IB Gateway 实盘(唯一使用) > 4002=IB Gateway 模拟
-        #   > 7496=TWS 实盘 > 7497=TWS 模拟。⚠️ 7497 是 TWS 模拟端口、非 IB Gateway 实盘；
-        #   IB Gateway 实盘标准端口即 4001（历史日志亦证实 4001 连上实盘并订阅 12 只标的）。
-        self.target_ports = [4001, 4002, 7496, 7497] 
+        # [端口优先级] 2026-12-20 东哥可能从 IB Gateway 实盘切到 TWS 实盘：
+        #   4001=IB Gateway 实盘 > 7496=TWS 实盘 > 4002=IB Gateway 模拟 > 7497=TWS 模拟。
+        #   两款实盘客户端共用同一套账户与行情权限，门禁/自动连接/降级提示同口径
+        #   （degrade_notice.IB_CLIENT_PORTS）。⚠️ 7497 是 TWS 模拟端口，不是实盘。
+        self.target_ports = [4001, 7496, 4002, 7497] 
         self.current_port_index = 0
         self.connected = False
         self.retry_delay = 1.0 

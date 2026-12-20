@@ -42,9 +42,13 @@ _lock = threading.Lock()
 
 DEFAULT_TTL = 1800.0        # 业务侧登记默认 30 分钟
 # IB 端口探活：主看板 30s 轮询一次，30s 内复用结果 ⇒ 平均每 30s 才付一次 0.3s。
+# [2026-12-20 东哥需求] 下周可能从 IB Gateway 实盘(4001) 改开 TWS 实盘(7496)，
+#   两者都是同一套实盘账户，门禁/自动连接/降级提示必须都能认。顺序与 ib_reader.target_ports 一致：
+#   4001 Gateway实盘 > 7496 TWS实盘 > 4002 Gateway模拟 > 7497 TWS模拟。
 IB_PROBE_TTL = 30.0
 IB_PROBE_TIMEOUT = 0.25
-_ib_probe: Dict[str, Any] = {"ts": 0.0, "alive": None}
+IB_CLIENT_PORTS = (4001, 7496, 4002, 7497)
+_ib_probe: Dict[str, Any] = {"ts": 0.0, "alive": None, "port": None, "key": None}
 
 
 def note(code: str, text: str, short: str = "", level: str = "warning",
@@ -89,31 +93,47 @@ def snapshot() -> List[Dict[str, Any]]:
     return out
 
 
-def ib_gateway_alive(host: Optional[str] = None, port: Optional[int] = None,
-                     ttl: float = IB_PROBE_TTL) -> bool:
-    """IB Gateway 端口是否在听（带 TTL 缓存）。
+def ib_gateway_port(host: Optional[str] = None, port: Optional[int] = None,
+                    ttl: float = IB_PROBE_TTL, ports: Optional[tuple] = None) -> Optional[int]:
+    """返回第一个在听的 IB 客户端端口（Gateway 实盘 / TWS 实盘 / 模拟盘），没有则 None。
 
     只测 TCP 可连，不代表行情订阅正常 —— 后者由业务侧 note('ib_quote_stale')。
-    与 `holding_service._ib_mcl_levels` 用同一个地址常量（ib_mcl_quote.HOST/PORT）。
+    带 TTL 缓存，缓存键含端口列表，避免门禁(5s)/看板(30s)/行情守护(0s)互相踩。
     """
-    now = time.time()
-    if _ib_probe["alive"] is not None and (now - _ib_probe["ts"]) < ttl:
-        return bool(_ib_probe["alive"])
-    if host is None or port is None:
+    if port is not None:
+        candidates = (int(port),)
+    else:
+        candidates = tuple(int(p) for p in (ports if ports is not None else IB_CLIENT_PORTS))
+    if host is None:
         try:
             import services.ib_mcl_quote as _mcl
-            host = host or getattr(_mcl, "HOST", "127.0.0.1")
-            port = port or int(getattr(_mcl, "PORT", 4001))
+            host = getattr(_mcl, "HOST", "127.0.0.1")
         except Exception:
-            host, port = host or "127.0.0.1", port or 4001
-    alive = False
-    try:
-        with socket.create_connection((host, int(port)), timeout=IB_PROBE_TIMEOUT):
-            alive = True
-    except OSError:
-        alive = False
-    _ib_probe.update({"ts": now, "alive": alive})
-    return alive
+            host = "127.0.0.1"
+    host = str(host)
+    key = (host, candidates)
+    now = time.time()
+    if (_ib_probe.get("alive") is not None and _ib_probe.get("key") == key
+            and (now - _ib_probe["ts"]) < ttl):
+        return _ib_probe.get("port")
+
+    alive_port = None
+    for p in candidates:
+        try:
+            with socket.create_connection((host, p), timeout=IB_PROBE_TIMEOUT):
+                alive_port = p
+                break
+        except OSError:
+            continue
+    _ib_probe.update({"ts": now, "alive": alive_port is not None,
+                      "port": alive_port, "key": key})
+    return alive_port
+
+
+def ib_gateway_alive(host: Optional[str] = None, port: Optional[int] = None,
+                     ttl: float = IB_PROBE_TTL, ports: Optional[tuple] = None) -> bool:
+    """IB Gateway / TWS 端口是否在听（带 TTL 缓存）。保留旧签名，语义扩为多端口。"""
+    return ib_gateway_port(host=host, port=port, ttl=ttl, ports=ports) is not None
 
 
 def _futu_state(container: Any) -> Dict[str, Any]:
@@ -166,9 +186,10 @@ def collect(container: Any = None) -> Dict[str, Any]:
 
     if not ib_alive:
         _add("ib_gateway_down", "warning", "IB 未连",
-             "IB Gateway 4001 无监听：期货（MCL/CL）实时价改用新浪延迟价；"
+             "IB Gateway 4001 / TWS 7496 均无监听：期货（MCL/CL）实时价改用新浪延迟价；"
              "走 IB 的 30 只美股 ETF（含 GLD/SPY/USO 等）无实时价、实时估值会为空——"
-             "已停用富途兜底，避免富途价误导 IB 下单。要用 IB 实时盘口请打开 Gateway 后点侧栏「IB」。")
+             "已停用富途兜底，避免富途价误导 IB 下单。请登录 IB Gateway 实盘(4001) 或 TWS 实盘(7496)，"
+             "程序检测到端口后会自动连接。")
         # 端口都没开，业务侧的「MCL 走新浪」是同因重复，抑制掉。
         by_code.pop("mcl_ib_fallback", None)
         if not futu["available"]:
