@@ -82,7 +82,6 @@
             <!-- [2026-12-07 东哥拍板] TAB行数据源自解释：美股ETF实时行情来源，省得每次怀疑"是不是IB没给价"。
                  三选一按真实供价源（GLD 的 source）显示：来自盈透 / 来自富途 / 暂无；字体加大加黑便于识别。 -->
             <span class="quote-source-hint" :title="`当前美股 ETF 实时行情来源：${quoteSourceText}（IB 优先，无价自动切富途，富途需 OpenD 在线）`">{{ quoteSourceText }}</span>
-            <n-input v-model:value="searchKeyword" placeholder="搜索代码/名称..." class="search-input" size="small" clearable />
           </div>
 
           <!-- [2026-12-06 东哥拍板] 实时估值空白自解释：整列同时为空时给一行总说明，
@@ -168,7 +167,7 @@ const curPrice = (row: any): number => {
 // [AI-2026-10-10] 主看板移除原油持仓口径小字/表头T-2净值改名：原油三基金双估值整块（常量+轮询器）已删，数据源迁往原油穿透页
 
 // ===== 从 Store 解构响应式状态（保持与模板同名的变量，避免改模板） =====
-const { tableData, loading, currentTab, searchKeyword, watchlist,
+const { tableData, loading, currentTab, watchlist,
         filteredTableData, fundHistory, dashboardMeta, dashboardTabs,
         usQuoteSource } = storeToRefs(fundStore)
 
@@ -1045,7 +1044,6 @@ const tableScrollX = computed(() => {
   border-bottom: 1px solid #e2dac7;
   background: #fefdfa;
 }
-.search-input { width: 170px; margin-left: 12px; flex-shrink: 0; }
 /* [2026-12-07 东哥拍板] TAB行右侧数据源说明：加大加黑、醒目、不换行 */
 .quote-source-hint { font-size: 14px; font-weight: 700; color: #1f2937; white-space: nowrap; flex-shrink: 0; margin-left: 14px; }
 /* [2026-12-07 东哥要求] 主看板右上角降级提示 chip：warning 橙 / error 红 / info 灰绿，

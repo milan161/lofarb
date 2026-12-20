@@ -68,7 +68,7 @@ export const useFundStore = defineStore('fund', () => {
   watch(currentTab, (v) => {
     localStorage.setItem('dashboard_tab', v)
   })
-  const searchKeyword = ref('')
+  // [2026-12-20 东哥定] 搜索框已删，searchKeyword 一并移除。
   // [AI-2026-07-09] 动态 TAB：从数据库读取的真实分类列表（category 值与 TAB 名一致）
   const dbCategories = ref<string[]>([])
 
@@ -164,15 +164,6 @@ export const useFundStore = defineStore('fund', () => {
     } else {
       // [AI-2026-07-09] 分类已简化，currentTab 即数据库 category 值，直接精确过滤
       data = data.filter((item) => item.category === currentTab.value)
-    }
-
-    if (searchKeyword.value) {
-      const kw = searchKeyword.value.toLowerCase()
-      data = data.filter(
-        (item) =>
-          (item.fund_code || '').toLowerCase().includes(kw) ||
-          (item.fund_name || '').toLowerCase().includes(kw)
-      )
     }
 
     // [AI-2026-10-07] QDII欧美：删表头排序后，改用固定分组顺序
@@ -342,7 +333,7 @@ export const useFundStore = defineStore('fund', () => {
   loadWatchlist()
 
   return {
-    tableData, loading, currentTab, searchKeyword,
+    tableData, loading, currentTab,
     dashboardMeta,
     fundHistory, fundHistoryLoading, fundHistoryToday, fundHistoryTradingToday,
     intradayData, basketData,

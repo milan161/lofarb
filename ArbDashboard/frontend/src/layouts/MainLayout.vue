@@ -1,116 +1,70 @@
 <template>
-  <n-layout has-sider position="absolute" style="height: 100vh">
-    <n-layout-sider
-      bordered
-      collapse-mode="width"
-      :collapsed-width="64"
-      :width="150"
-      :collapsed="collapsed"
-      show-trigger
-      @collapse="collapsed = true"
-      @expand="collapsed = false"
-      style="background-color: #fefdfa; display: flex; flex-direction: column;"
-    >
+  <n-layout position="absolute" style="height: 100vh; display: flex; flex-direction: column;">
+    <!-- [2026-12-20 东哥定] 全局顶栏：ArbTest + 三个主菜单 + 行情源状态灯，全部放同一行 -->
+    <div class="app-topbar">
       <div class="logo">
-        <n-avatar 
-          round 
-          :size="32" 
-          :color="'var(--primary-color)'" 
-          style="font-weight: bold; color: white;"
-        >
-          ARB
-        </n-avatar>
-        <span v-if="!collapsed" class="logo-text">ArbTest</span>
+        <n-avatar round :size="30" :color="'var(--primary-color)'"
+          style="font-weight: bold; color: white;">ARB</n-avatar>
+        <span class="logo-text">ArbTest</span>
       </div>
-      
-      <!-- [2026-12-03 东哥定] 原 flex-grow:1 从未生效：naive 把侧栏内容包在
-           .n-layout-sider-scroll-container（display:block）里，sider 上的 flex 传不下去。
-           改为自然高度 + 允许收缩，把「撑满剩余空间」的活儿交给下方 .sidebar-footer--grow。 -->
-      <div style="flex: 0 1 auto; min-height: 0; overflow-y: auto;">
-        <n-menu
-          v-model:value="activeKey"
-          :collapsed="collapsed"
-          :collapsed-width="64"
-          :collapsed-icon-size="22"
-          :options="menuOptions"
-          :theme-overrides="menuThemeOverrides"
-          class="custom-menu"
-        />
-      </div>
-
-      <div class="sidebar-footer">
-      <!-- [2026-12-20 东哥拍板] IB / 富途 侧栏按键已删除（改为只读状态灯）。
-           启动门禁 /startup 负责要求 IB Gateway / 富途 OpenD 先运行；
-           8000 的行情守护线程现在本地/云端都常驻，探到客户端端口就自动连接、断线自愈。
-           Ctrl+C 后直接跑 runback.py 重启 8001 也一样自动连，不需要再手点这里。 -->
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 4px;">
-          <n-tag :type="hasIb ? 'success' : 'warning'" size="small" round
-            :style="{ fontWeight: 'bold', width: '100%', justifyContent: 'center' }"
-            :title="hasIb ? 'IB 行情已连接（自动守护）' : 'IB Gateway 未连接：请先启动客户端，程序会自动连'">
-            <template #icon><n-icon><Zap /></n-icon></template>
-            IB
-          </n-tag>
-          <n-tag :type="hasFutu ? 'success' : 'warning'" size="small" round
-            :style="{ fontWeight: 'bold', width: '100%', justifyContent: 'center' }"
-            :title="hasFutu ? '富途行情已连接（自动守护）' : '富途 OpenD 未连接：请先启动客户端，程序会自动连'">
-            <template #icon><n-icon><Zap /></n-icon></template>
-            富途
-          </n-tag>
+      <n-menu
+        v-model:value="activeKey"
+        mode="horizontal"
+        :options="menuOptions"
+        :theme-overrides="menuThemeOverrides"
+        class="top-menu"
+      />
+      <div class="top-right">
+        <div v-if="showDataAlert" class="nav-alert-bar">
+          <n-icon size="14" color="#a9790f"><AlertTriangle /></n-icon>
+          <span>{{ navAlertText }}</span>
         </div>
-         <!-- [AI-2026-10-06 二轮·东哥定调] 系统里程碑日志从主看板顶部移到侧栏按钮下方（券商"待连接"提示文字删除） -->
-         <div v-if="!collapsed" class="side-log">
-           <div v-for="(m, i) in sidebarMilestones" :key="i" class="side-log-item">
-             <span class="side-log-time">{{ m.time }}</span>
-             <span class="side-log-msg" :class="(m.level || 'info').toLowerCase()">{{ m.message }}</span>
-           </div>
-           <div v-if="sidebarMilestones.length === 0" class="side-log-empty">等待系统汇报…</div>
-         </div>
+        <!-- [2026-12-07 东哥定] IB 未买行情订阅 → XOP 等零 tick 属预期，常驻提示 -->
+        <div v-if="ibQuoteAlert" class="nav-alert-bar"
+          title="IB 行情未订阅，外盘价走富途免费行情；如需 IB 价请自行购买行情订阅">
+          <n-icon size="14" color="#a9790f"><AlertTriangle /></n-icon>
+          <span>IB 行情未订阅，外盘价走富途</span>
+        </div>
+        <!-- [2026-12-20 东哥定] 状态灯与 8001 顶栏同款：只显示当前连接状态，不再有可点按键。
+             连接由 8000 自动守护完成；客户端没起就显示「未连」，门禁页 /startup 会提示去启动。 -->
+        <span class="src-lamp" :class="hasIb ? 'on' : 'off'"
+          :title="hasIb ? 'IB 行情已连接（自动守护）' : 'IB Gateway/TWS 未连接：请先启动客户端，程序会自动连'">
+          {{ hasIb ? '✓ IB就绪' : '✗ IB未连' }}
+        </span>
+        <span class="src-lamp" :class="hasFutu ? 'on' : 'off'"
+          :title="hasFutu ? '富途行情已连接（自动守护）' : '富途 OpenD 未连接：请先启动客户端，程序会自动连'">
+          {{ hasFutu ? '✓ 富途就绪' : '✗ 富途未连' }}
+        </span>
       </div>
-    </n-layout-sider>
-    <n-layout>
-      <n-layout-header bordered style="height: 30px; display: flex; align-items: center; justify-content: flex-end; padding: 0 20px; background: var(--co-surface);">
-          <div v-if="showDataAlert" class="nav-alert-bar">
-            <n-icon size="14" color="#a9790f"><AlertTriangle /></n-icon>
-            <span>{{ navAlertText }}</span>
-          </div>
-          <!-- [2026-12-07 东哥定] IB 未买行情订阅 → XOP 等零 tick 属预期，常驻提示（不再控制台刷屏/反复重连） -->
-          <div v-if="ibQuoteAlert" class="nav-alert-bar" title="IB 行情未订阅，外盘价走富途免费行情；如需 IB 价请自行购买行情订阅">
-            <n-icon size="14" color="#a9790f"><AlertTriangle /></n-icon>
-            <span>IB 行情未订阅，外盘价走富途</span>
-          </div>
-        </n-layout-header>
-        <n-layout-content content-style="padding: 10px; background-color: var(--co-bg); height: calc(100vh - 30px); overflow: auto;">
-        <router-view v-slot="{ Component }">
-          <transition name="fade" mode="out-in">
-            <component :is="Component" />
-          </transition>
-        </router-view>
-      </n-layout-content>
-    </n-layout>
+    </div>
+
+    <!-- [2026-12-20 东哥定] 系统日志卡片已删除；菜单/状态灯全在顶栏，侧栏整体撤掉，内容区铺满全宽 -->
+    <n-layout-content
+      content-style="padding: 10px; background-color: var(--co-bg); height: calc(100vh - 44px); overflow: auto;"
+    >
+      <router-view v-slot="{ Component }">
+        <transition name="fade" mode="out-in">
+          <component :is="Component" />
+        </transition>
+      </router-view>
+    </n-layout-content>
   </n-layout>
 </template>
 
 <script setup lang="ts">
-import { ref, h, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, h, onMounted, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
-import { 
-  NLayout, 
-  NLayoutSider, 
-  NLayoutHeader, 
-  NLayoutContent, 
-  NMenu, 
-  NAvatar, 
-  NIcon,
-  NTag
-} from 'naive-ui'
 import {
-  AlertTriangle,
-  Zap,
-} from 'lucide-vue-next'
-import { useAppStore, useMarketStore } from '../store'
+  NLayout,
+  NLayoutContent,
+  NMenu,
+  NAvatar,
+  NIcon
+} from 'naive-ui'
+import { AlertTriangle } from 'lucide-vue-next'
+import { useMarketStore } from '../store'
 
-const collapsed = ref(false)
 // [2026-12-09 东哥反馈] 进入「持仓穿透」后左上阴影仍停在「套利看板」：
 //   activeKey 写死 'dashboard'，且菜单 label 用 RouterLink（router-link 点击不触发 n-menu 的 update:value）。
 //   改为跟随真实路由派生：/dashboard→套利看板、/penetration 或 /holding-analysis 等→持仓穿透、/etf-rotation→ETF轮动。
@@ -133,11 +87,10 @@ const showDataAlert = ref(false)
 const navAlertText = ref('')
 const ibQuoteAlert = ref(false)
 
-const appStore = useAppStore()
 const marketStore = useMarketStore()
 
 // [2026-11-24] 通达信/银河QMT/国金QMT 三个按钮已删，对应 hasTdx/hasGalaxy/hasGuojin 不再解构。
-const { hasIb, hasFutu, hasFutuNoData } = storeToRefs(marketStore)
+const { hasIb, hasFutu } = storeToRefs(marketStore)
 
 
 
@@ -145,15 +98,7 @@ const { hasIb, hasFutu, hasFutuNoData } = storeToRefs(marketStore)
 //   行情连接由 market_data_service 的守护线程自动完成（探到客户端端口就连、断线自愈），
 //   状态由下方 marketStore.fetchOverview() 每 30s 轮询；客户端没起时看 /startup 门禁页。
 
-// [AI-2026-10-06 二轮] 侧栏系统日志：读 appStore.milestones（本组件 onMounted 自行轮询，不依赖 Dashboard 页）。
-// 过滤券商"请点击左侧…"/"如需实时行情"提示（东哥定调删除的废话）。
-const { milestones } = storeToRefs(appStore)
-const sidebarMilestones = computed(() =>
-  (milestones.value || []).filter((m: any) => {
-    const msg = String(m.message || '')
-    return !msg.includes('请点击左侧') && !msg.includes('如需实时行情')
-  })
-)
+// [2026-12-20 东哥定] 侧栏「系统日志」卡片已删除：milestones 轮询与过滤逻辑一并移除。
 
 const fetchNavAlert = async () => {
   try {
@@ -186,9 +131,6 @@ onMounted(() => {
   // [AI-2026-07-15] 定期刷新数据源连接状态，避免 IB/富途退出后标签仍显示绿色
   marketStore.fetchOverview()
   setInterval(() => marketStore.fetchOverview(), 30000)
-  // [AI-2026-10-06 二轮] 侧栏日志数据源：本组件自行轮询系统里程碑，任何页面都保持新鲜
-  appStore.fetchSystemStatus()
-  setInterval(() => appStore.fetchSystemStatus(), 30000)
 })
 
 const menuOptions = [
@@ -217,64 +159,20 @@ const menuOptions = [
 </script>
 
 <style scoped>
-.logo { height: 46px; display: flex; align-items: center; padding: 0 14px; gap: 10px; }
-.logo-text { font-size: 18px; font-weight: 800; background: linear-gradient(120deg, #24596f, #16786a); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-/* [2026-12-03 东哥定] 侧栏纵向铺满 —— naive 的 scroll-container 默认 display:block，
-   导致 sider 上的 display:flex 形同虚设，内容总高 ~398px、视口 1000px，下方 600px 全浪费。
-   这里把 scroll-container 变成 flex 列，让日志面板能用上剩余高度。 */
-:deep(.n-layout-sider-scroll-container) {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
+/* [2026-12-20 东哥定] 顶栏：ArbTest + 三个主菜单 + 状态灯同一行 */
+.app-topbar {
+  height: 44px; flex: 0 0 44px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 12px; border-bottom: 1px solid var(--co-border);
+  background: var(--co-surface);
 }
-.sidebar-footer {
-  padding: 6px;
-  border-top: 1px solid var(--co-border);
-  background: var(--co-surface-2);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  /* [2026-12-03 东哥二次反馈] 不再 flex:1 拉满：日志只有 8 条时会把下方撑成一大块空灰底，
-     看着像坏了。改成「内容多高就多高」。 */
-  flex: 0 0 auto;
-}
-/* [AI-2026-10-06 东哥需求] 5个券商按键压缩：小字号+紧padding，省宽度给主看板 */
-.sidebar-footer :deep(.n-tag) { font-size: 10px; padding: 0 3px; height: 22px; }
-.sidebar-footer :deep(.n-tag .n-base-slot) { margin-right: 1px; }
-/* [AI-2026-10-06 二轮] 侧栏系统日志（原主看板顶部日志卡移此）：紧凑纵向滚动列表
-   [2026-12-03 东哥定] 去掉了原来的 max-height:180px（只能显示 6 行，天天要拖滚动条）。
-   现在：高度跟着日志条数走；条数多到顶满侧栏时，由 max-height 封顶并在面板内部滚动，
-   不会把整个侧栏顶出屏幕。250px = logo 46 + 菜单 ~120 + 券商键 ~40 + 各层 padding。 */
-.side-log {
-  margin-top: 8px;
-  padding: 6px 4px 2px;
-  border-top: 1px dashed var(--co-border-soft);
-  flex: 0 0 auto;
-  min-height: 0;
-  max-height: calc(100vh - 250px);
-  overflow-y: auto;
-}
-.side-log-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 5px;
-  font-size: 10px;
-  line-height: 1.5;
-  padding: 1px 0;
-}
-.side-log-time {
-  color: var(--co-text-3);
-  flex-shrink: 0;
-  /* [AI-2026-10-12 重做 统一字体/表头] 侧栏日志时间统一引用 mono 字体 token */
-  font-family: var(--co-font-mono);
-  font-size: 9px;
-  padding-top: 1px;
-}
-.side-log-msg { color: var(--co-text-2); word-break: break-all; text-align: left; }
-.side-log-msg.error { color: var(--co-up); font-weight: 600; }
-.side-log-msg.warning { color: var(--co-warn); }
-.side-log-msg.success { color: var(--co-down); font-weight: 600; }
-.side-log-empty { font-size: 10px; color: var(--co-text-3); text-align: center; padding: 6px 0; }
+.logo { height: 44px; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.logo-text { font-size: 17px; font-weight: 800; white-space: nowrap; background: linear-gradient(120deg, #24596f, #16786a); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+.top-menu { flex: 0 1 auto; }
+.top-right { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.src-lamp { white-space: nowrap; font-size: 12px; font-weight: 700; cursor: default; }
+.src-lamp.on { color: var(--co-down); }
+.src-lamp.off { color: var(--co-warn); }
 :deep(.n-menu-item-content--selected) { background-color: var(--primary-light) !important; }
 :deep(.n-menu-item-content--selected .n-menu-item-content-header a) { color: var(--primary-color) !important; }
 :deep(.n-menu-item) { height: 32px !important; }
