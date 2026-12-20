@@ -3136,9 +3136,11 @@ class DailyUpdater(BaseApp):
         self.step5c_sync_vps_etf_nav()
         self.step7_fetch_extra_calibrations()
         self.step8_fetch_sina_futures_from_vps()
-        # [2026-11-22 统一规则] 场内份额对套利无影响，暂停直采（216 只 @3s 撞深交所）。
-        #   代码保留：未来迁移到腾讯云 VPS 后再启用。
-        # self.step9_fetch_jsl_shares_from_vps()
+        # [2026-12-20 东哥拍板] 恢复场内份额采集：VPS 每天 02:00 跑 shares_LOFETF.py
+        #   （实测 12-18/12-19 均产出 766 行、0 failed），份额数据一直在 VPS 上，
+        #   只是 11-22 把本调用注释后 8000 不再去拉。step9 是 VPS-first（读 shares_{date}.json），
+        #   不撞交易所；仅 VPS 断供时才报警留空，本地直采段早已不可达。恢复安全。
+        self.step9_fetch_jsl_shares_from_vps()
         self._step10_calculate_static_valuation()
         self.step11_simple_static_valuation(recent_days=5)
         self.step12_futures_static_valuation(recent_days=5)
@@ -3174,12 +3176,16 @@ class DailyUpdater(BaseApp):
         #   没有对应权重可用；东哥定「周六可以把 woody step1 一起跑」。
         #   安全性：step1 有双闸（woody_lof_batch / woody_vps_ingested）幂等，重复跑不会重复写；
         #   周六 VPS 09:20 文件已产出，优先走 VPS 通道，失败才回落直连 API/爬虫。
-        self.logger.info("🛰️ [周末轻量补拉] step1(woody因子) + step4(LOF净值) + step5(美股/指数) + step5b(指数) + step5c(ETF净值) + 静态重算...")
+        # [2026-12-20 东哥拍板] 周末补拉补入 step9(场内份额)：VPS 周六 02:00 产出周五份额
+        #   （shares_周五.json，实测 12-19 产 12-18 的 766 行），此前周末分支漏了 step9，
+        #   导致周五份额要等下周一工作日流水线才入 8000 库，看板份额空到周一。
+        self.logger.info("🛰️ [周末轻量补拉] step1(woody因子) + step4(LOF净值) + step5(美股/指数) + step5b(指数) + step5c(ETF净值) + step9(场内份额) + 静态重算...")
         for name, fn in (("step1", self.step1_and_2_fetch_woody_api),
                          ("step4", self.step4_fetch_lof_market),
                          ("step5", lambda: self.step5_fetch_usa_market_data(weekend_mode=True)),
                          ("step5b", self.step5b_sync_vps_index_data),
-                         ("step5c", self.step5c_sync_vps_etf_nav)):
+                         ("step5c", self.step5c_sync_vps_etf_nav),
+                         ("step9", self.step9_fetch_jsl_shares_from_vps)):
             try:
                 fn()
             except Exception as _e:
