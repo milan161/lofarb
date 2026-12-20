@@ -2296,18 +2296,20 @@ class DailyUpdater(BaseApp):
             self.logger.error(f"  ❌ [直采] AG0/M0 当日结算价直采异常: {e}（不影响主流程）")
 
     def step9_fetch_jsl_shares_from_vps(self):
-        """步骤九：场内份额采集（**交易所直采**，2026-09-28 起；不再读东京 VPS）。
+        """步骤九：场内份额采集（**VPS-first**，2026-10-11 东哥铁律；函数名保留）。
 
-        背景：原实现从东京 VPS 拉 `shares_*.json` 入库；VPS 份额通道自 09-22 起半死
-        （ETF 0 只、LOF 停 09-18），且其源本就是「交易所官方 + 东财派生」。
-        现改为**复用 ETFarb 的份额直采模块**（`core/share_direct_fetcher.collect`），
-        单一真源、不再维护 arbTest 本地副本：
-          · 深 LOF 16xxxx / 深 ETF 159xxx → 深交所官方 scsj_fund_jjgm（带日期窗）
-          · 沪 LOF 501/502/506            → 上交所官方 LOFGMTJ（逐日全量）
-          · 沪 ETF 51/52/56/58            → 腾讯 qt.gtimg.cn 派生（交易所不公布）
-        采集范围 = `lof_config.yaml` 的 `funds[].code`。
+        现行链路：东京 VPS 每天 02:00 跑 shares_LOFETF.py 产出 shares_{date}.json，
+        本函数经 SFTP 拉回并写入 unified_fund_history.shares：
+          · 深 LOF 16xxxx / 深 ETF 159xxx → 深交所官方 scsj_fund_jjgm（带日期窗，VPS 端）
+          · 沪 LOF 501/502/506            → 上交所官方 LOFGMTJ（逐日全量，VPS 端）
+          · 沪 ETF 51/52/56/58            → 腾讯 qt.gtimg.cn 派生（交易所不公布，VPS 端）
+        覆盖不全 / VPS 断供 → `_vps_missing_alert()` 报警 + 留空，**不回退本地直采**
+        （本机不每天开机）。下方 `share_direct_fetcher` 直采段在 return 之后，是历史死代码。
+
+        [2026-12-20] 恢复本步骤在工作日流水线与周末补拉中的调度调用：11-22 把调用注释后
+        VPS 一直在采、8000 不再拉取；详见 docs/100_10 §12.8。
         """
-        self.logger.info("=== 步骤九：场内份额采集（交易所直采）===")
+        self.logger.info("=== 步骤九：场内份额采集（东京 VPS-first）===")
         today_str = datetime.now().strftime('%Y-%m-%d')
 
         # 防刷：今日已直采过则跳过（避免每次启动重复抓交易所）
