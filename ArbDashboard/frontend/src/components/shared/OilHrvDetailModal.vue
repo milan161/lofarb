@@ -48,7 +48,7 @@
       <!-- 基础数据条：β/基准日/基准静态估值 对所有合约相同，只显示一次 -->
       <div style="font-size: 12px; color: #4a5f52; background: #f8f4ec; border-radius: 4px; padding: 6px 10px; margin-bottom: 8px;">
         <span style="font-weight: bold; color: #1f3b2a;">基础数据：</span>
-        <span title="仓位系数 β = 季报有效权重和；hrv_leg 口径下每手MCL份数按 hrv_leg_pos_pct 算" style="cursor: help; border-bottom: 1px dotted #8f9d90;">仓位系数 β</span> <b>{{ valuation?.hrv_leg_pos_pct != null ? (valuation.hrv_leg_pos_pct * 100).toFixed(2) + '%' : (firstContract?.valid_weight_sum != null ? (firstContract.valid_weight_sum * 100).toFixed(2) + '%' : '-') }}</b>
+        <span title="仓位系数 β = 季报有效权重和；后端 hrv_leg_pos_pct 已是百分数（95.21 = 95.21%）" style="cursor: help; border-bottom: 1px dotted #8f9d90;">仓位系数 β</span> <b>{{ valuation?.hrv_leg_pos_pct != null ? Number(valuation.hrv_leg_pos_pct).toFixed(2) + '%' : (firstContract?.valid_weight_sum != null ? (firstContract.valid_weight_sum * 100).toFixed(2) + '%' : '-') }}</b>
         　｜　基准日 <b>{{ firstContract?.base_date || firstContract?.freeze_trade_date || '-' }}</b>
         　｜　基准静态估值 <b>{{ firstContract?.base_nav != null ? Number(firstContract.base_nav).toFixed(4) : '-' }}</b>
       </div>
@@ -137,7 +137,7 @@
       </div>
 
       <div style="font-size: 11px; color: #8f9d90; margin-bottom: 10px;">
-        顶部 A 口径份数公式 = 100桶 × CL实时价 × 汇率 ÷ (hrv_leg × hrv_leg_pos_pct)，用于显示与信号；下方 B 口径表格公式 = 100桶 × CL实时价 × 中间价(usd_cny_mid) ÷ (单月估值 × β)。标「本月对冲」的那一行 = 你实际空 MCL2702 能对冲到的尺；其他月份行只作对照。Brent 同月行与对应 WTI 行 CL 价/估值相同（同月跨品种对冲），仅对冲用途不同。
+        顶部 A 口径份数公式 = 100桶 × CL实时价 × 汇率 ÷ (hrv_leg × β)，β = hrv_leg_pos_pct ÷ 100（后端返回百分数），用于显示与信号；下方 B 口径表格公式 = 100桶 × CL实时价 × 中间价(usd_cny_mid) ÷ (单月估值 × β)。标「本月对冲」的那一行 = 你实际空 MCL2702 能对冲到的尺；其他月份行只作对照。Brent 同月行与对应 WTI 行 CL 价/估值相同（同月跨品种对冲），仅对冲用途不同。
       </div>
 
       <!-- CL / BZ 冻结价（ARM 采样，分母）矩阵 -->
@@ -448,7 +448,8 @@ const mixedPremium = computed(() => mixedPremiumOf(mixedValuation.value, firstCo
 const legProdC = computed(() => cData(hedgeMonth.value || frontMonth.value))
 const legPerLot = computed<number | null>(() => {
   const hrv = Number(valuation.value?.hrv_leg) || 0
-  const beta = Number(valuation.value?.hrv_leg_pos_pct) || 0
+  // hrv_leg_pos_pct 是百分数（95.21 = 95.21%），公式 β 必须转小数 0.9521
+  const beta = (Number(valuation.value?.hrv_leg_pos_pct) || 0) / 100
   const cl = Number(legProdC.value?.cl_now) || 0
   const fx = Number(legProdC.value?.fx_now) || Number(legProdC.value?.fx_point) || 0
   return hrv > 0 && beta > 0 && cl > 0 && fx > 0
