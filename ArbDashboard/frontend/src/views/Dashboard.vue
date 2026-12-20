@@ -1,31 +1,9 @@
 <template>
   <div class="dashboard">
     <n-grid :cols="24" :x-gap="10" :y-gap="10">
-      <!-- 时钟+汇率（引擎状态已移到侧边栏） -->
-      <n-gi :span="8">
-        <n-card size="small" :bordered="false" class="stat-card" content-style="padding: 4px 10px;">
-          <div style="display: flex; flex-direction: column; gap: 2px; padding: 2px 0;">
-            <div style="display: flex; align-items: baseline; gap: 12px; white-space: nowrap;">
-              <span style="font-weight: 600; font-size: 14px;">{{ currentDate }} <span class="time">{{ currentTime }}</span></span>
-              <span style="color: #6b7d70; font-size: 12px;">USD/CNY</span>
-              <span style="font-weight: bold; font-size: 13px;">{{ rates.usd_cny_mid || '-' }}</span>
-              <span :class="['rate-change', rates.usd_change >= 0 ? 'up' : 'down']" style="font-size: 11px;">{{ formatChange(rates.usd_change) }}</span>
-            </div>
-            <div style="display: flex; align-items: baseline; gap: 12px; white-space: nowrap; font-size: 12px;">
-              <span style="color: #6b7d70; width: 86px; display: inline-block;">HKD/CNY</span>
-              <span style="font-weight: bold; margin-right: 2px;">{{ rates.hkd_cny_mid || '-' }}</span>
-              <span :class="['rate-change', rates.hkd_change >= 0 ? 'up' : 'down']" style="font-size: 11px; margin-right: 8px;">{{ formatChange(rates.hkd_change) }}</span>
-              <span style="color: #6b7d70;">JPY/CNY</span>
-              <span style="font-weight: bold; margin-right: 2px;">{{ rates.jpy_cny_mid || '-' }}</span>
-              <span :class="['rate-change', rates.jpy_change >= 0 ? 'up' : 'down']" style="font-size: 11px;">{{ formatChange(rates.jpy_change) }}</span>
-            </div>
-          </div>
-        </n-card>
-      </n-gi>
-
+      <!-- [2026-12-20 东哥定] 时钟+汇率已移到顶栏空白处（MainLayout），本卡删除，概览条扩为全宽 24 -->
       <!-- [AI-2026-10-06] 环球市场概览条（自有实现）：商品+期货，只显示最新价+涨跌幅，无"收盘/行情/行情时间"冗余 -->
-      <!-- [AI-2026-10-06 二轮] 日志卡移至侧栏（东哥定调），概览条扩为全宽 16；过期指示器/手动刷新随迁到本卡 -->
-      <n-gi :span="16">
+      <n-gi :span="24">
         <n-card size="small" :bordered="false" class="stat-card ov-card" content-style="padding: 4px 10px; position: relative;">
           <!-- [AI-2026-10-06 五轮] 手动刷新按钮删除：数据本就自动轮询，按钮冗余（东哥确认"死的"） -->
           <div v-if="dashboardMeta.stale || dashboardMeta.error" style="position: absolute; left: 8px; top: 4px; z-index: 10;">
@@ -74,14 +52,14 @@
             <!-- [2026-12-15 东哥要求] 富途正常态提示：后端 /api/system/warnings 的 futu_ok，
                  只在真连上且无取价故障时给；独立于 warnings（那是降级登记簿且被 slice(0,2) 截）。 -->
             <span v-if="futuOk" class="degrade-chip dch-ok" :title="futuOk.text">{{ futuOk.short }}</span>
-            <!-- [2026-12-15 东哥拍板] 机会雷达：弹出「我的自选」成交额/新增份额榜，发现交易量大、申购多的套利机会。 -->
-            <n-button size="small" class="radar-btn" @click="showRadarModal = true"
-                      title="查看我的自选：成交额 / 新增份额排行（发现交易活跃、份额净增的套利机会）">
-              机会雷达
-            </n-button>
-            <!-- [2026-12-07 东哥拍板] TAB行数据源自解释：美股ETF实时行情来源，省得每次怀疑"是不是IB没给价"。
-                 三选一按真实供价源（GLD 的 source）显示：来自盈透 / 来自富途 / 暂无；字体加大加黑便于识别。 -->
+            <!-- [2026-12-20 东哥定] TAB行数据源自解释：与顶栏状态灯同款纯文字（12px/700），不再加大加黑。 -->
             <span class="quote-source-hint" :title="`当前美股 ETF 实时行情来源：${quoteSourceText}（IB 优先，无价自动切富途，富途需 OpenD 在线）`">{{ quoteSourceText }}</span>
+            <!-- [2026-12-20 东哥定] 「机会雷达」改名「成交额排行」；去掉 n-button 傻乎乎的字号/配色，
+                 改成与顶栏状态灯一致的纯文字可点样式（12px/700），位置与「美股行情」互换后靠右。 -->
+            <span class="radar-btn" @click="showRadarModal = true"
+                  title="查看我的自选：成交额 / 新增份额排行（发现交易活跃、份额净增的套利机会）">
+              成交额排行
+            </span>
           </div>
 
           <!-- [2026-12-06 东哥拍板] 实时估值空白自解释：整列同时为空时给一行总说明，
@@ -292,14 +270,13 @@ const rowProps = (row: any) => {
 const fetchData = async (isSilent = false) => {
   if (!isSilent && filteredTableData.value.length === 0) loading.value = true
   try {
-    // [AI-2026-07-07] fetchRates 加入 fetchData，确保汇率随定时刷新自动更新（原来只在 onMounted 取一次）
+    // [2026-12-20] fetchRates/时钟已搬到 MainLayout 顶栏，本页不再取汇率
     // [AI-2026-10-06] fetchGlobalOverview 加入：环球市场概览随定时刷新更新（后端 60s 缓存）
     await Promise.all([
       fundStore.fetchDashboard(isSilent),
       fundStore.fetchUsQuoteSource(),
       marketStore.fetchOverview(),
       appStore.fetchSystemStatus(),
-      fetchRates(),
       fetchGlobalOverview()
     ])
   } catch (err) { console.error('获取数据失败', err) } finally { loading.value = false }
@@ -317,58 +294,13 @@ watch(currentTab, () => {
   setupRefreshTimer()
 })
 
-// [交换位置] 时钟 + 汇率：从侧边栏移入 Dashboard
-const currentDate = ref('')
-const currentTime = ref('')
-const rates = ref({
-  usd_cny_mid: '',
-  hkd_cny_mid: '',
-  jpy_cny_mid: '',
-  usd_change: 0,
-  hkd_change: 0,
-  jpy_change: 0
-})
-let clockTimer: any = null
-
-const updateTime = () => {
-  const now = new Date()
-  currentDate.value = now.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
-  currentTime.value = now.toLocaleTimeString('zh-CN', { hour12: false })
-}
-
-const formatChange = (val: number) => {
-  if (val === undefined || val === null) return '-'
-  const sign = val >= 0 ? '+' : ''
-  return `${sign}${val.toFixed(2)}%`
-}
-
-const fetchRates = async () => {
-  try {
-    const res = await fetch('/api/market/overview')
-    const data = await res.json()
-    if (data.status === 'ok') {
-      rates.value.usd_cny_mid = data.data?.rates?.usd_cny_mid || '-'
-      rates.value.hkd_cny_mid = data.data?.rates?.hkd_cny_mid || '-'
-      rates.value.jpy_cny_mid = data.data?.rates?.jpy_cny_mid || '-'
-      rates.value.usd_change = data.data?.usd_change || 0
-      rates.value.hkd_change = data.data?.hkd_change || 0
-      rates.value.jpy_change = data.data?.jpy_change || 0
-    }
-  } catch (e) {
-    console.error('获取汇率失败', e)
-  }
-}
-
+// [2026-12-20 东哥定] 时钟 + 汇率整块移到 MainLayout 顶栏（全局常驻），本页删除。
 onMounted(() => {
   // [AI-2026-06-28] 取消重置 TAB，由 fundStore 从 localStorage 恢复上次浏览的 TAB
   // [AI-2026-07-09] 拉取数据库动态分类，生成主看板 TAB
   fundStore.fetchCategories()
   fetchData()
   setupRefreshTimer()
-  // [交换位置] 时钟 + 汇率
-  updateTime()
-  fetchRates()
-  clockTimer = setInterval(updateTime, 1000)
   // [2026-12-07 东哥要求] 降级提示：进页取一次 + 每 30s 刷一次
   fetchWarnings()
   warnTimer = setInterval(fetchWarnings, WARN_POLL_MS)
@@ -376,7 +308,6 @@ onMounted(() => {
 })
 onUnmounted(() => {
   if (refreshTimer) clearInterval(refreshTimer)
-  if (clockTimer) clearInterval(clockTimer)
   if (warnTimer) clearInterval(warnTimer)
   // [AI-2026-10-10] 主看板移除原油持仓口径小字/表头T-2净值改名：onUnmounted 内原油轮询清除已删
 })
@@ -1044,8 +975,8 @@ const tableScrollX = computed(() => {
   border-bottom: 1px solid #e2dac7;
   background: #fefdfa;
 }
-/* [2026-12-07 东哥拍板] TAB行右侧数据源说明：加大加黑、醒目、不换行 */
-.quote-source-hint { font-size: 14px; font-weight: 700; color: #1f2937; white-space: nowrap; flex-shrink: 0; margin-left: 14px; }
+/* [2026-12-20 东哥定] TAB行右侧数据源说明：与顶栏状态灯同款纯文字（12px/700），不再加大加黑 */
+.quote-source-hint { font-size: 12px; font-weight: 700; color: var(--co-text-2, #1f2937); white-space: nowrap; flex-shrink: 0; margin-left: 14px; }
 /* [2026-12-07 东哥要求] 主看板右上角降级提示 chip：warning 橙 / error 红 / info 灰绿，
    字号压到 12px 不抢 TAB 视线；鼠标悬停出后端给的完整说明。 */
 .degrade-chips { display: flex; align-items: center; gap: 6px; flex-shrink: 0; margin-left: 12px; }
@@ -1058,8 +989,9 @@ const tableScrollX = computed(() => {
 .dch-info { background: #eef3f0; color: #4b6355; border-color: #cfdbd5; }
 .dch-ok { background: #e8f5ec; color: #166534; border-color: #b6e0c2; }
 .dch-more { background: #f5f5f4; color: #6b7280; border-color: #e5e7eb; }
-/* [2026-12-15 东哥拍板] TAB 行「机会雷达」按键：紧邻搜索框左侧，不抢 TAB 视线 */
-.radar-btn { margin-left: 10px; flex-shrink: 0; font-size: 12px; }
+/* [2026-12-20 东哥定] 「成交额排行」：与顶栏状态灯同款纯文字（12px/700），可点，靠右 */
+.radar-btn { margin-left: 14px; flex-shrink: 0; font-size: 12px; font-weight: 700; color: var(--primary-color, #16786a); cursor: pointer; white-space: nowrap; }
+.radar-btn:hover { text-decoration: underline; }
 /* [2026-12-06] 实时估值整列空白时的总说明条：浅灰、不抢眼，但一眼能看出「休市 ≠ 故障」 */
 .rt-closed-hint {
   display: flex;
@@ -1086,13 +1018,14 @@ const tableScrollX = computed(() => {
 /* [AI-2026-10-06 二轮] 日志卡已移至侧栏（MainLayout），相关样式随之删除 */
 /* [AI-2026-10-06] 环球市场概览条：清淡风（涨红/跌绿统一走 --co-up/--co-down token） */
 .ov-card { overflow: hidden; border: 1px solid #e2dac7; }
-/* [AI-2026-10-06 四轮·东哥定调] 去掉嵌套底盒，商品/期货直接平铺在卡内（与左侧汇率卡同构），节约纵向空间 */
+/* [2026-12-20 东哥定] 商品/期货六项数据排成一行：概览卡已扩为全宽(span=24)，
+   两组横向并排、各占一半，六项同处一行，给主看板表格腾出纵向空间。 */
 .ov-strip {
-  display: flex; flex-direction: column; gap: 8px;
+  display: flex; flex-direction: row; align-items: center; gap: 18px;
 }
-.ov-group { display: flex; align-items: center; gap: 10px; }
+.ov-group { display: flex; align-items: center; gap: 10px; flex: 1 1 0; min-width: 0; }
 .ov-glabel { font-size: 12px; color: #1f3b2a; width: 32px; flex-shrink: 0; font-weight: 800; }
-.ov-items { display: flex; flex: 1; justify-content: space-around; gap: 6px; }
+.ov-items { display: flex; flex: 1; justify-content: space-around; gap: 6px; min-width: 0; }
 .ov-item { display: flex; align-items: baseline; gap: 5px; white-space: nowrap; }
 .ov-name { font-size: 12px; color: #6b7d70; }
 /* [AI-2026-10-08 东哥需求] 名称后跟合约代码小字（GC/ES/NQ/NK…），悬停显示新浪原始代码（hf_GC） */
@@ -1315,19 +1248,7 @@ const tableScrollX = computed(() => {
    （实时估值列其实早已取消点击，只剩静态估值列可点）。
    ⇒ 三列底色 + 表头底色一并删除，回到 naive-ui 默认斑马纹。 */
 
-/* [交换位置] 时钟 + 汇率样式 */
-.date { font-size: 11px; color: #7b8f80; }
-/* [AI-2026-10-12 重做 字体统一token] 裸 monospace → var(--co-font-mono) */
-.time { font-size: 14px; font-weight: bold; color: #2f6f8f; font-family: var(--co-font-mono); }
-.exchange-rates { margin-top: 15px; padding: 12px; background: #fbf8f1; border-radius: 8px; border: 1px solid #e2dac7; }
-.rate-group { display: flex; flex-direction: column; }
-.rate-label { font-size: 11px; color: #6b7d70; margin-bottom: 4px; white-space: nowrap; font-weight: 500; }
-.rate-row { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
-/* [AI-2026-10-12 重做 字体统一token] Inter+系统默认旧栈 → var(--co-font-sans) */
-.rate-value { font-size: 16px; font-weight: 800; color: #1f3b2a; font-family: var(--co-font-sans); }
-.rate-change { font-size: 12px; font-weight: 700; }
-.rate-change.up { color: var(--co-up); }
-.rate-change.down { color: var(--co-down); }
+/* [2026-12-20] 时钟+汇率样式已随卡片搬到 MainLayout 顶栏，此处一并清除 */
 </style>
 
 <!-- [AI-2026-08-04] freeze-badge / frozen-cell 必须在 <style scoped> 外

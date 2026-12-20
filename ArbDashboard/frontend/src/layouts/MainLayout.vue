@@ -14,6 +14,17 @@
         :theme-overrides="menuThemeOverrides"
         class="top-menu"
       />
+      <!-- [2026-12-20 东哥定] 时钟 + 三个汇率中间价放到顶栏空白处（原看板汇率卡已删）。
+           汇率随 fetchRates 定时刷新，时钟每秒走；涨红跌绿沿用 --co-up/--co-down token。 -->
+      <div class="top-rates">
+        <span class="rate-clock">{{ currentDate }} <b>{{ currentTime }}</b></span>
+        <span class="rate-item">USD/CNY <b>{{ rates.usd_cny_mid || '-' }}</b>
+          <i :class="rates.usd_change >= 0 ? 'up' : 'down'">{{ formatChange(rates.usd_change) }}</i></span>
+        <span class="rate-item">HKD/CNY <b>{{ rates.hkd_cny_mid || '-' }}</b>
+          <i :class="rates.hkd_change >= 0 ? 'up' : 'down'">{{ formatChange(rates.hkd_change) }}</i></span>
+        <span class="rate-item">JPY/CNY <b>{{ rates.jpy_cny_mid || '-' }}</b>
+          <i :class="rates.jpy_change >= 0 ? 'up' : 'down'">{{ formatChange(rates.jpy_change) }}</i></span>
+      </div>
       <div class="top-right">
         <div v-if="showDataAlert" class="nav-alert-bar">
           <n-icon size="14" color="#a9790f"><AlertTriangle /></n-icon>
@@ -52,7 +63,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, h, onMounted, watch } from 'vue'
+import { ref, h, onMounted, onUnmounted, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import {
@@ -100,6 +111,40 @@ const { hasIb, hasFutu } = storeToRefs(marketStore)
 
 // [2026-12-20 东哥定] 侧栏「系统日志」卡片已删除：milestones 轮询与过滤逻辑一并移除。
 
+// [2026-12-20 东哥定] 时钟 + 三个汇率中间价：整块从 Dashboard 搬来，顶栏全局常驻。
+const currentDate = ref('')
+const currentTime = ref('')
+const rates = ref({
+  usd_cny_mid: '', hkd_cny_mid: '', jpy_cny_mid: '',
+  usd_change: 0, hkd_change: 0, jpy_change: 0
+})
+let clockTimer: any = null
+let ratesTimer: any = null
+
+const updateTime = () => {
+  const now = new Date()
+  currentDate.value = now.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+  currentTime.value = now.toLocaleTimeString('zh-CN', { hour12: false })
+}
+const formatChange = (val: number) => {
+  if (val === undefined || val === null) return '-'
+  return `${val >= 0 ? '+' : ''}${val.toFixed(2)}%`
+}
+const fetchRates = async () => {
+  try {
+    const res = await fetch('/api/market/overview')
+    const data = await res.json()
+    if (data.status === 'ok') {
+      rates.value.usd_cny_mid = data.data?.rates?.usd_cny_mid || '-'
+      rates.value.hkd_cny_mid = data.data?.rates?.hkd_cny_mid || '-'
+      rates.value.jpy_cny_mid = data.data?.rates?.jpy_cny_mid || '-'
+      rates.value.usd_change = data.data?.usd_change || 0
+      rates.value.hkd_change = data.data?.hkd_change || 0
+      rates.value.jpy_change = data.data?.jpy_change || 0
+    }
+  } catch (e) { /* 汇率取失败保留上次值 */ }
+}
+
 const fetchNavAlert = async () => {
   try {
     const res = await fetch('/api/system/nav-status')
@@ -131,6 +176,15 @@ onMounted(() => {
   // [AI-2026-07-15] 定期刷新数据源连接状态，避免 IB/富途退出后标签仍显示绿色
   marketStore.fetchOverview()
   setInterval(() => marketStore.fetchOverview(), 30000)
+  // [2026-12-20] 顶栏时钟 + 汇率：时钟每秒走，汇率 30s 刷一次
+  updateTime()
+  clockTimer = setInterval(updateTime, 1000)
+  fetchRates()
+  ratesTimer = setInterval(fetchRates, 30000)
+})
+onUnmounted(() => {
+  if (clockTimer) clearInterval(clockTimer)
+  if (ratesTimer) clearInterval(ratesTimer)
 })
 
 const menuOptions = [
@@ -169,7 +223,17 @@ const menuOptions = [
 .logo { height: 44px; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .logo-text { font-size: 17px; font-weight: 800; white-space: nowrap; background: linear-gradient(120deg, #24596f, #16786a); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
 .top-menu { flex: 0 1 auto; }
-.top-right { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* [2026-12-20 东哥定] 顶栏空白处放时钟 + 三汇率：紧凑、不换行、小屏可整体隐藏 */
+.top-rates { display: flex; align-items: center; justify-content: flex-start; gap: 14px; margin-left: 16px; font-size: 12px; white-space: nowrap; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.rate-clock { color: var(--co-text-3); font-family: var(--co-font-mono); }
+.rate-clock b { color: var(--co-text-2); font-weight: 700; margin-left: 2px; }
+.rate-item { color: var(--co-text-3); }
+.rate-item b { color: var(--co-text-1, var(--co-text-2)); font-weight: 700; margin: 0 3px; font-variant-numeric: tabular-nums; }
+.rate-item i { font-style: normal; font-weight: 700; }
+.rate-item i.up { color: var(--co-up); }
+.rate-item i.down { color: var(--co-down); }
+@media (max-width: 1280px) { .top-rates { display: none; } }
+.top-right { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; flex: 0 0 auto; }
 .src-lamp { white-space: nowrap; font-size: 12px; font-weight: 700; cursor: default; }
 .src-lamp.on { color: var(--co-down); }
 .src-lamp.off { color: var(--co-warn); }
