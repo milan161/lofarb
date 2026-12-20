@@ -186,7 +186,7 @@ class DatabaseManager:
                 if 'duplicate column' not in str(e).lower():
                     silent_failures.note('arbcore.database.db_manager.init_db', e)
 
-            # [AI-2026-12-03 东哥拍板·除息治本] 成分 ETF 分红表 —— DB 唯一权威（300_6 §10.5 路径 B）。
+            # [AI-2026-12-03 东哥拍板·除息治本] 成分 ETF 分红表 —— DB 唯一权威（300_2 §4）。
             # OILK 每月首个交易日除息，usa_etf_daily_prices.price 是不复权真实收盘，
             # HSV 计算层按 (P(d)+D)/P(prev)-1 加回分红；**真实行情价绝不改写**。
             # 数据源：ProShares 官网 api/distributionsummary?fund=OILK&year=YYYY（人工/脚本灌入）。
