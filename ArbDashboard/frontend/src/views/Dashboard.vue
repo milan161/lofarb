@@ -561,7 +561,26 @@ const allColumns: DataTableColumns<any> = [
       title: '换手率', key: 'turnover_rate', width: 66, align: 'center',
       render(row: any) { return h('span', { class: 'num-cell muted' }, formatTurnoverRate(row.turnover_rate)) }
   },
-  // [2026-12-20 东哥定] 主看板删除「指数价 / 指数涨跌 / 指数名称」三列（界面冗余，数据仍在后端供其它页用）。
+  {
+    title: '指数价', key: 'index_close', width: 80, align: 'center',
+    render(row: any) { return h('span', { class: 'num-cell muted' }, formatIndexPrice(row.index_close)) }
+  },
+  {
+    title: '指数涨跌', key: 'index_pct', width: 66, align: 'center',
+    render(row: any) {
+      if (!row.index_pct) return '-'
+      return h('span', { class: 'num-cell compact', style: { color: priceColor(Number(row.index_pct)) } }, formatPercent(Number(row.index_pct), 2))
+    }
+  },
+  {
+    // [AI-2026-10-12 重做 指数名称左对齐] align center→left（宽度 80 不变）
+    title: '指数名称', key: 'index_name', width: 80, align: 'left',
+    render(row: any) {
+      const name = row.idx_name || row.related_index || '-'
+      return h('span', { class: 'num-cell muted', style: 'font-size: 11px;' }, name)
+    }
+  },
+
   {
     title: '申购', key: 'purchase_status', width: 56, align: 'center',
     render(row: any) {
@@ -886,8 +905,9 @@ const columns = computed<DataTableColumns<any>>(() => {
     )
   }
 
-  const hideIndexTabs = ['黄金原油', 'QDII欧美', '商品']
-  if (hideIndexTabs.includes(currentTab.value)) {
+  // [2026-12-20 东哥定] 只在「我的自选」TAB 隐藏「指数价/指数涨跌/指数名称」三列；
+  //   其它 TAB（黄金原油/QDII欧美/QDII日本/商品）保留这三列。related_index 非实体列，一并滤掉无害。
+  if (currentTab.value === '自选') {
     return cols.filter(c => c.key !== 'related_index' && c.key !== 'index_close' && c.key !== 'index_pct' && c.key !== 'index_name')
   }
 
