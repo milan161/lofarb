@@ -189,14 +189,20 @@ class MarketDataService:
         #   不再要求手点 5173 侧栏按钮。每次重连前先探客户端端口，没起就 5s 后再探，
         #   避免客户端未启动时反复跑 reconnect()（内部 3 次试连 + sleep）刷屏。
         _is_cloud_mode = os.environ.get('ARB_DASHBOARD_MODE', '0') == '1'
+        # 🔴 2026-12-20 实测纠正：8001/LOFTrader 通过 sys.path 复用本文件，它的 IBReader 是
+        #   **下单侧**（clientId=1，受 trading_session_gate 09:15-15:05 约束）。若这里也开
+        #   行情守护，收盘/周末会与 8001 的 auto_connect_loop「主动断开」打架 → 每秒重连刷屏。
+        #   start.bat / runback.bat 都设 LOFT_ENABLE_TRADING_SERVICE=1，用它区分 8001；
+        #   8000 不设该变量，仍照常本地自动连接行情源。
+        _is_trader_process = os.environ.get('LOFT_ENABLE_TRADING_SERVICE', '0') == '1'
         if self.futu_reader is not None:
             threading.Thread(target=self._futu_autoconnect_loop, daemon=True,
                              name='futu-autoconnect').start()
             logger.info("富途 OpenD 自动连接守护线程已启动（本地/云端，断线自愈）")
-        if self.ib_reader is not None:
+        if self.ib_reader is not None and not _is_trader_process:
             threading.Thread(target=self._ib_autoconnect_loop, daemon=True,
                              name='ib-autoconnect').start()
-            logger.info("IB Gateway 自动连接守护线程已启动（本地/云端，断线自愈）")
+            logger.info("IB Gateway 自动连接守护线程已启动（本地/云端行情侧，断线自愈）")
 
         # [2026-11-30 东哥拍板] GIFT Nifty 延迟流采集守护（仅本机，独立 clientId=92）：
         #   🔴 绝不在主看板 clientId=2 的连接上设 type3——会把 XOP/GLD/USO 夜盘免费实时盘口全降级。

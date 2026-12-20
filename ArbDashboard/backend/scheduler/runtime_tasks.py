@@ -171,7 +171,7 @@ async def lifespan(app: FastAPI):
                 #       2026-06-10 的 6 只），权威早已迁至 yaml ib_core_symbols；
                 #   ② 篮子 SQL 把列名写成 symbol（库实为 underlying_symbol）→ 恒抛异常被 except 吞掉。
                 #   两者叠加 ⇒ 云端长期只订到 6 只，缺 SLV/XBI/VGT/XLY/KWEB，IB 真出问题切不过去。
-                if os.environ.get('ARBget_container().dashboard_mode', '0') == '1':
+                if os.environ.get('ARB_DASHBOARD_MODE', '0') == '1':
                     try:
                         import sqlite3
                         _con = sqlite3.connect(get_container().root_db_path)
@@ -197,7 +197,7 @@ async def lifespan(app: FastAPI):
             system_status.add_milestone("INFO", "💡 启动门禁 /startup 检查客户端与数据；IB/富途/银河QMT 起好后程序自动连接")
 
             # [2026-12-20] 云端一次性主动重连IB保留（本地由守护线程探端口自动连，不再手点侧栏按钮）。
-            if os.environ.get('ARBget_container().dashboard_mode', '0') == '1':
+            if os.environ.get('ARB_DASHBOARD_MODE', '0') == '1':
                 try:
                     if get_container().market_data_service.ib_reader:
                         success, msg = get_container().market_data_service.ib_reader.reconnect()
