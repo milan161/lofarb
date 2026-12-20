@@ -39,26 +39,24 @@
       </div>
 
       <div class="sidebar-footer">
-      <!-- [2026-11-24 东哥定] 只保留 IB / 富途 两个真行情源按键。
-           通达信/银河QMT/国金QMT 三个按钮已删：
-             - 银河QMT：连老 8888 Socket（早断）、不供行情，纯废按钮，点必报错；
-             - 国金QMT/通达信：本地启动不实例化、优先级排腾讯/新浪之后从不供主看板行情；
-               下单侧早已交 8001（自己的 channel_status + 上下两排按键/指示）。
-           8001 的通达信自愈不再等这里的绿灯（见 LOFTrader channel_router.py）。 -->
+      <!-- [2026-12-20 东哥拍板] IB / 富途 侧栏按键已删除（改为只读状态灯）。
+           启动门禁 /startup 负责要求 IB Gateway / 富途 OpenD 先运行；
+           8000 的行情守护线程现在本地/云端都常驻，探到客户端端口就自动连接、断线自愈。
+           Ctrl+C 后直接跑 runback.py 重启 8001 也一样自动连，不需要再手点这里。 -->
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 4px;">
           <n-tag :type="hasIb ? 'success' : 'warning'" size="small" round
-            :style="{ fontWeight: 'bold', cursor: 'pointer', width: '100%', justifyContent: 'center' }"
-            @click="reconnectIB()">
+            :style="{ fontWeight: 'bold', width: '100%', justifyContent: 'center' }"
+            :title="hasIb ? 'IB 行情已连接（自动守护）' : 'IB Gateway 未连接：请先启动客户端，程序会自动连'">
             <template #icon><n-icon><Zap /></n-icon></template>
             IB
           </n-tag>
-           <n-tag :type="hasFutu ? 'success' : 'warning'" size="small" round
-              :style="{ fontWeight: 'bold', cursor: 'pointer', width: '100%', justifyContent: 'center' }"
-              @click="reconnectFutu()">
-              <template #icon><n-icon><Zap /></n-icon></template>
-              富途
-           </n-tag>
-         </div>
+          <n-tag :type="hasFutu ? 'success' : 'warning'" size="small" round
+            :style="{ fontWeight: 'bold', width: '100%', justifyContent: 'center' }"
+            :title="hasFutu ? '富途行情已连接（自动守护）' : '富途 OpenD 未连接：请先启动客户端，程序会自动连'">
+            <template #icon><n-icon><Zap /></n-icon></template>
+            富途
+          </n-tag>
+        </div>
          <!-- [AI-2026-10-06 二轮·东哥定调] 系统里程碑日志从主看板顶部移到侧栏按钮下方（券商"待连接"提示文字删除） -->
          <div v-if="!collapsed" class="side-log">
            <div v-for="(m, i) in sidebarMilestones" :key="i" class="side-log-item">
@@ -104,9 +102,7 @@ import {
   NMenu, 
   NAvatar, 
   NIcon,
-  NText,
-  NTag,
-  useMessage
+  NTag
 } from 'naive-ui'
 import {
   AlertTriangle,
@@ -137,7 +133,6 @@ const showDataAlert = ref(false)
 const navAlertText = ref('')
 const ibQuoteAlert = ref(false)
 
-const message = useMessage()
 const appStore = useAppStore()
 const marketStore = useMarketStore()
 
@@ -146,46 +141,9 @@ const { hasIb, hasFutu, hasFutuNoData } = storeToRefs(marketStore)
 
 
 
-// ===== Reconnect 引擎状态 =====
-const refreshStatus = () => marketStore.fetchOverview()
-
-const reconnectIB = async () => {
-  appStore.reconnectingIB = true
-  try {
-    const data = await appStore.reconnectIB()
-    if (data.status === 'ok') {
-      message.success('IB 重连成功！')
-      refreshStatus()
-    } else {
-      message.error('IB 重连失败，请确保 TWS 已运行。')
-    }
-  } catch (e: any) {
-    message.error('重连请求失败: ' + e.message)
-  } finally {
-    appStore.reconnectingIB = false
-  }
-}
-
-const reconnectEngine = async (sourceLabel: string, reconnectFn: () => Promise<any>) => {
-  try {
-    const data = await reconnectFn()
-    if (data.status === 'ok') {
-      message.success(`${sourceLabel} 重连成功！`)
-      refreshStatus()
-    } else if (data.status === 'pending') {
-      // [AI-2026-08-20] 异步重连：后端立即返回 pending，连接结果经状态栏轮询体现
-      message.info(`${sourceLabel} ${data.message || '重连中，请稍候'}`)
-      refreshStatus()
-    } else {
-      message.warning(`${sourceLabel} 重连未就绪: ${data.message}`)
-    }
-  } catch (e: any) {
-    message.error(`${sourceLabel} 重连异常: ${e.message}`)
-  }
-}
-
-// [2026-11-24] 只留富途：通达信/银河QMT/国金QMT 重连函数随按钮一并删除。
-const reconnectFutu = () => reconnectEngine('富途', () => marketStore.reconnectFutu())
+// [2026-12-20] IB/富途 侧栏按键已删，重连函数一并移除：
+//   行情连接由 market_data_service 的守护线程自动完成（探到客户端端口就连、断线自愈），
+//   状态由下方 marketStore.fetchOverview() 每 30s 轮询；客户端没起时看 /startup 门禁页。
 
 // [AI-2026-10-06 二轮] 侧栏系统日志：读 appStore.milestones（本组件 onMounted 自行轮询，不依赖 Dashboard 页）。
 // 过滤券商"请点击左侧…"/"如需实时行情"提示（东哥定调删除的废话）。

@@ -183,18 +183,20 @@ class MarketDataService:
         # 原实现只在启动时 reconnect 一次，OpenD 若晚起/重启/掉线就永久 disabled，无人可点按钮 → 看板实时源全废。
         # 改为常驻守护线程：巡检 disabled/connected，掉线即重连（重连前顺带清富途熔断），失败指数退避。
         # 必须放在熔断器状态字典初始化之后（守护线程会调用 _circuit_reset）。
-        # [AI-2026-08-20 东哥口径] 自动连接守护【仅云端（ARB_DASHBOARD_MODE=1）启用】；
-        # 本地模式恢复 V10.0 手动语义：用户点击侧边"富途/IB"按键才连接，读到数据按键才变绿，
-        # 启动绝不自动尝试连接任何客户端（防"启动即握手/探测"状态混乱）。
+        # [2026-12-20 东哥拍板] 启动门禁 /startup 已取代"手点侧栏按钮"：
+        #   门禁负责要求 IB Gateway / 富途 OpenD 必须先起来；本守护只负责"程序自动连上 +
+        #   断线自愈"。因此本地模式（含 Ctrl+C 后直接跑 runback.py 的场景）也常驻这两个守护，
+        #   不再要求手点 5173 侧栏按钮。每次重连前先探客户端端口，没起就 5s 后再探，
+        #   避免客户端未启动时反复跑 reconnect()（内部 3 次试连 + sleep）刷屏。
         _is_cloud_mode = os.environ.get('ARB_DASHBOARD_MODE', '0') == '1'
-        if _is_cloud_mode and self.futu_reader is not None:
+        if self.futu_reader is not None:
             threading.Thread(target=self._futu_autoconnect_loop, daemon=True,
                              name='futu-autoconnect').start()
-            logger.info("富途 OpenD 自动连接守护线程已启动（云端，断线自愈）")
-        if _is_cloud_mode and self.ib_reader is not None:
+            logger.info("富途 OpenD 自动连接守护线程已启动（本地/云端，断线自愈）")
+        if self.ib_reader is not None:
             threading.Thread(target=self._ib_autoconnect_loop, daemon=True,
                              name='ib-autoconnect').start()
-            logger.info("IB Gateway 自动连接守护线程已启动（云端，断线自愈）")
+            logger.info("IB Gateway 自动连接守护线程已启动（本地/云端，断线自愈）")
 
         # [2026-11-30 东哥拍板] GIFT Nifty 延迟流采集守护（仅本机，独立 clientId=92）：
         #   🔴 绝不在主看板 clientId=2 的连接上设 type3——会把 XOP/GLD/USO 夜盘免费实时盘口全降级。
@@ -277,6 +279,32 @@ class MarketDataService:
         except Exception as e:
             logger.warning(f"[富途] 自动播种订阅失败: {e}")
 
+    # [2026-12-20] 本地模式自动连接前的客户端探活：只探端口，不起连接、不写数据。
+    QUOTE_CLIENT_PROBE_INTERVAL = 5  # 客户端没起来时的重探间隔（秒）
+
+    @staticmethod
+    def _quote_client_alive(source: str) -> bool:
+        """IB Gateway / 富途 OpenD 的进程端口是否在听（0.3s 超时）。
+
+        与 /startup 门禁同一判据（IB 4001 / 富途 11111），但这里不缓存：
+        守护线程 5s 一次，探到客户端起来即可立刻重连。
+        """
+        if source == "IB":
+            try:
+                from services import ib_mcl_quote as _mcl
+                host = getattr(_mcl, "HOST", "127.0.0.1")
+                port = int(getattr(_mcl, "PORT", 4001))
+            except Exception:
+                host, port = "127.0.0.1", 4001
+        else:
+            host = os.environ.get("FUTU_HOST", "127.0.0.1")
+            port = int(os.environ.get("FUTU_PORT", "11111"))
+        try:
+            with socket.create_connection((host, port), timeout=0.3):
+                return True
+        except Exception:
+            return False
+
     def _futu_autoconnect_loop(self):
         """常驻守护：保证无人值守环境下富途 OpenD 始终在线且有盘口。
 
@@ -311,6 +339,10 @@ class MarketDataService:
                     time.sleep(self.FUTU_AUTOCONNECT_OK_INTERVAL)
                     continue
 
+                # [2026-12-20] 客户端没起来就只探端口，不跑 reconnect（3 试连 + sleep）刷屏
+                if not self._quote_client_alive("富途"):
+                    time.sleep(self.QUOTE_CLIENT_PROBE_INTERVAL)
+                    continue
                 self._circuit_reset('富途')
                 ok, msg = reader.reconnect()
                 if ok:
@@ -392,6 +424,10 @@ class MarketDataService:
                     time.sleep(self.FUTU_AUTOCONNECT_OK_INTERVAL)
                     continue
 
+                # [2026-12-20] Gateway 没起来时只探端口，不跑 reconnect 刷屏
+                if not self._quote_client_alive("IB"):
+                    time.sleep(self.QUOTE_CLIENT_PROBE_INTERVAL)
+                    continue
                 self._circuit_reset('IB')
                 ok, msg = reader.reconnect()
                 if ok:

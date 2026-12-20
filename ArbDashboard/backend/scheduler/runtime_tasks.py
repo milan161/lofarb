@@ -192,11 +192,11 @@ async def lifespan(app: FastAPI):
             await asyncio.sleep(2)
             _print_data_source_banners()
             
-            # [V10.0] 启动完成提示：引导用户手动连接需要的券商客户端
-            system_status.add_milestone("INFO", "💡 如需实时行情，请点击对应按钮连接券商客户端")
-            
-            # [AI-2026-08-20 东哥口径] 本地模式启动绝不自动连接 IB（恢复 V10.0 手动语义：
-            # 用户点击侧边 IB 按键才连接；云端 ARBget_container().dashboard_mode=1 由 market_data_service 守护线程负责自动连接）。
+            # [2026-12-20 东哥拍板] 启动门禁 /startup 已取代手点券商按钮：客户端先起，
+            # market_data_service 的 IB/富途守护线程本地/云端都常驻，自动连接 + 断线自愈。
+            system_status.add_milestone("INFO", "💡 启动门禁 /startup 检查客户端与数据；IB/富途/银河QMT 起好后程序自动连接")
+
+            # [2026-12-20] 云端一次性主动重连IB保留（本地由守护线程探端口自动连，不再手点侧栏按钮）。
             if os.environ.get('ARBget_container().dashboard_mode', '0') == '1':
                 try:
                     if get_container().market_data_service.ib_reader:

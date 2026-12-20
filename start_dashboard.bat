@@ -97,7 +97,11 @@ set "OPS_PY=%SCRIPT_DIR%\..\deploy\ops_daily.py"
 if not exist "%OPS_PY%" (
   echo   [WARN] not found: %OPS_PY%  [skipped]
 ) else (
-  "%PY%" "%OPS_PY%" --quiet
+  :: [2026-12-20] --quiet already writes every detail to logs\ops_daily.log; the bare
+  ::   "系统找不到指定的驱动器" line on the console is Windows child-process noise
+  ::   (ssh/PATH probing), not a step failure -- this run still exited 0 with all 4 checks OK.
+  ::   Silence the console copy only; the exit code below still drives WARN/OK.
+  "%PY%" "%OPS_PY%" --quiet 2>nul
   :: errorlevel is "greater or equal", so test in DESCENDING order: 3 -> 2 -> 1.
   :: ops_daily exits 0 all good / 3 advisory / 2 high severity / 1 script error.
   if errorlevel 3 (
