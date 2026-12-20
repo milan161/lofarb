@@ -161,3 +161,37 @@ def read_snapshot(db, date_str: str):
         logger.warning(f"[1500快照] {date_str} rows_json 解析失败: {e}")
         return row[0], {}
     return row[0], rows
+
+
+def read_latest_snapshot(db, before_date: str = None):
+    """[2026-12-20 东哥定] 读最近一条快照 → (date_str, captured_at, rows_dict)。
+
+    用于周末/节假日：主看板要显示「实时估值+冻」而不是「休」，冻结值取最近
+    一个交易日 15:00 真实拍下的看板估值（真实历史数据，非臆造兜底）。
+    before_date 给定时只取 < 该日期的快照（避免误取"今天"尚未完成的快照）。
+    无快照返回 (None, None, {})。
+    """
+    if db is None:
+        return None, None, {}
+    try:
+        conn = db._get_conn()
+        try:
+            sql = f"SELECT date, captured_at, rows_json FROM {TABLE}"
+            params = ()
+            if before_date:
+                sql += " WHERE date < ?"
+                params = (before_date,)
+            sql += " ORDER BY date DESC LIMIT 1"
+            row = conn.execute(sql, params).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return None, None, {}
+    if not row:
+        return None, None, {}
+    try:
+        rows = json.loads(row[2] or '{}')
+    except Exception as e:
+        logger.warning(f"[1500快照] {row[0]} rows_json 解析失败: {e}")
+        return row[0], row[1], {}
+    return row[0], row[1], rows

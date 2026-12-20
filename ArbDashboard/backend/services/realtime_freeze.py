@@ -21,7 +21,7 @@
 import logging
 from datetime import datetime
 
-from services.dashboard_1500_snapshot import read_snapshot
+from services.dashboard_1500_snapshot import read_snapshot, read_latest_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -63,12 +63,42 @@ def apply_post_close_valuation(result: list, db=None) -> None:
 
     就地修改 result；异常只 warning，绝不影响看板其它列。
     """
-    if datetime.now().hour < 15:
-        return
+    now = datetime.now()
     if not result or db is None:
         return
+
+    # [2026-12-20 东哥定] 非交易日（周末/节假日）全天显示「实时估值+冻」而非「休」：
+    #   冻结值取最近一个交易日 15:00 真实拍下的看板估值（真实历史数据、可回看，
+    #   与 §5.1 被禁的"缓存旧值兜底"本质不同）。冻结日写进 note，杜绝误当今日值。
+    #   交易日盘中仍严格 hour<15 不冻，绝不用旧值冒充实时。
     try:
-        today = datetime.now().strftime('%Y-%m-%d')
+        from arbcore.utils import is_a_share_trading_day as _is_td
+        _a_closed = not _is_td(now.date())
+    except Exception:
+        _a_closed = False  # 日历不可用 → 退回原口径（按 hour 判断）
+
+    if _a_closed:
+        today = now.strftime('%Y-%m-%d')
+        try:
+            snap_date, captured_at, by_code = read_latest_snapshot(db, before_date=today)
+        except Exception as exc:
+            logger.warning("[盘后冻结] 非交易日读最近快照失败（保留原值）: %s", exc)
+            return
+        if not by_code:
+            logger.info("[盘后冻结] 非交易日无历史15:00快照 → 全部不冻（fail-closed）")
+            return
+        _freeze_note = (
+            f"非交易日显示最近交易日 {snap_date} 15:00 的看板实时估值（拍于 {captured_at}），"
+            f"非今日实时值，开市后自动恢复实时估值。"
+        )
+        _apply_frozen(result, by_code, _freeze_note, tag='非交易日')
+        return
+
+    # --- 交易日：仅盘后（≥15:00）冻结当日 15:00 看板快照（原逻辑不动） ---
+    if now.hour < 15:
+        return
+    try:
+        today = now.strftime('%Y-%m-%d')
         captured_at, by_code = read_snapshot(db, today)
     except Exception as exc:
         logger.warning("[盘后冻结] 读取当日15:00看板快照失败（本轮不冻结，保留原值）: %s", exc)
@@ -76,7 +106,15 @@ def apply_post_close_valuation(result: list, db=None) -> None:
     if not by_code:
         logger.info("[盘后冻结] 当日无15:00看板快照 → 全部不冻（fail-closed，不臆造）")
         return
+    _freeze_note = (
+        f"实时估值已冻结于当日 15:00 看板显示值（拍于 {captured_at}），"
+        f"15:00 后不再随盘中行情变化。"
+    )
+    _apply_frozen(result, by_code, _freeze_note, tag='盘后')
 
+
+def _apply_frozen(result: list, by_code: dict, note: str, tag: str = '盘后') -> None:
+    """把快照里的 rt_val 就地冻结到 result 并打 rt_frozen 标记（两分支共用）。"""
     frozen = 0
     for item in result:
         code = str(item.get('fund_code') or '')
@@ -89,10 +127,11 @@ def apply_post_close_valuation(result: list, db=None) -> None:
                 continue
             item['rt_val'] = round(_rt, 4)
             item['rt_frozen'] = True
-            item['rt_frozen_note'] = (
-                f"实时估值已冻结于当日 15:00 看板显示值（拍于 {captured_at}），"
-                f"15:00 后不再随盘中行情变化。"
-            )
+            item['rt_frozen_note'] = note
+            # [2026-12-20] 冻结成功 → 状态从 a_closed 升为 frozen：
+            #   避免主看板顶部仍显示「休市」说明条、与表格里的「冻」值自相矛盾。
+            item['rt_status'] = 'frozen'
+            item['rt_status_text'] = '冻结估值'
             # 对冲腿 15:00 看板盘口（供展示/排障，不参与估值）
             for _key in ('etf_bid1', 'etf_ask1'):
                 _v = snap.get(_key)
@@ -103,7 +142,7 @@ def apply_post_close_valuation(result: list, db=None) -> None:
             logger.debug("[盘后冻结] %s 快照字段异常，跳过: %s", code, exc)
             continue
     if frozen:
-        logger.info("[盘后冻结] %d 只基金 rt_val 已冻结到当日15:00看板显示值", frozen)
+        logger.info("[盘后冻结] %s: %d 只基金 rt_val 已冻结到15:00看板显示值", tag, frozen)
 
 
 def apply_post_close_premium_from_official_close(result: list) -> None:
