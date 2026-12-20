@@ -22,9 +22,9 @@
 
     <div v-if="valuation" style="font-size: 13px;">
       <div style="font-size: 13px; font-weight: bold; margin: 4px 0 6px;">实时估值 · 溢价 · 反算对比（全 CL 合约同屏）</div>
-      <!-- [2026-12-20 东哥定] 生产主口径置顶：下方全合约表是 A/B 诊断，不是下单分母 -->
+      <!-- [2026-12-20 东哥定] 估值真值口径置顶：下方全合约表是 A/B 对照，展示的是实盘对冲口径/单月对照 -->
       <div v-if="valuation?.hrv_leg" style="font-size: 12px; color: #0f5132; background: #e8f7f0; border-left: 3px solid #16786a; padding: 6px 10px; margin-bottom: 8px;">
-        生产主口径 <b>hrv_leg（逐腿真实月 + Brent 腿 BZ）</b>＝
+        估值真值口径（A 口径）<b>hrv_leg（逐腿真实月 + Brent 腿 BZ）</b>＝
         <b style="font-size: 14px;">{{ Number(valuation.hrv_leg).toFixed(4) }}</b>
         　｜　实时持仓溢价 <b :style="{ color: premiumColor(valuation.hrv_leg_premium, '#0f5132') }">{{ pctText(valuation.hrv_leg_premium, 3) }}</b>
         　｜　累计贡献 <b>{{ pctText(valuation.hrv_leg_change_pct, 2) }}</b>
@@ -87,10 +87,10 @@
           <tr>
             <th>对冲合约</th>
             <th>CL 实时成交价</th>
-            <th>单月诊断估值</th>
-            <th>单月诊断溢价</th>
-            <th>单月诊断每手份数</th>
-            <th>{{ mclLots }}手诊断份数</th>
+            <th>B口径估值（单月）</th>
+            <th>B口径折溢价</th>
+            <th>B口径每手份数</th>
+            <th>{{ mclLots }}手B口径份数</th>
           </tr>
         </thead>
         <tbody>
@@ -127,9 +127,9 @@
       <!-- 混合估值（WTI 动态加权） -->
       <div v-if="hedgeExposure?.hedge_plan && mixedValuation != null" style="background: #ecfeff; border: 1px solid #9fc9d3; border-radius: 6px; padding: 10px 12px; margin-bottom: 8px;">
         <div style="font-size: 13px; font-weight: bold; color: #16786a;">
-          单月混合诊断估值（WTI {{ hedgeExposure.hedge_plan.months.join('+') }} 按 {{ hedgeExposure.hedge_plan.weights.join('/') }} 动态加权）＝
+          B口径混合估值（WTI {{ hedgeExposure.hedge_plan.months.join('+') }} 按 {{ hedgeExposure.hedge_plan.weights.join('/') }} 动态加权）＝
           <span style="font-size: 15px;">{{ mixedValuation.toFixed(4) }}</span>
-          <span style="margin-left: 14px;" :style="{ color: premiumColor(mixedPremium, '#1f3b2a') }">对应单月诊断溢价 {{ pctText(mixedPremium, 3) }}</span>
+          <span style="margin-left: 14px;" :style="{ color: premiumColor(mixedPremium, '#1f3b2a') }">对应 B 口径折溢价 {{ pctText(mixedPremium, 3) }}</span>
         </div>
         <div style="font-size: 11px; color: #6b7d70; margin-top: 4px;">
           把 WTI 内部 {{ hedgeExposure.hedge_plan.months.join('/') }} 比例还原，抹平「单月估值 vs 基金真实混合持仓」的基差残余（Brent 部分微扰可忽略）。与进阶对冲方案 68/32 在 2611/2612 两合约分仓配对即根治 WTI 基差残余（"两"指两个合约月、非2手；实盘整手约束下精确配比难落地，当前单月对冲仅作更接近真值的参考）。
@@ -137,7 +137,7 @@
       </div>
 
       <div style="font-size: 11px; color: #8f9d90; margin-bottom: 10px;">
-        生产公式（顶部主口径行）：每手份数 = 100桶 × CL实时价 × 汇率 ÷ (hrv_leg × hrv_leg_pos_pct)；下方表格公式 = 100桶 × CL实时价 × 中间价(usd_cny_mid) ÷ (单月诊断估值 × β)，只作 A/B 对照，不用于下单。Brent 同月行与对应 WTI 行 CL 价/估值相同（同月跨品种对冲），仅对冲用途不同。
+        顶部 A 口径份数公式 = 100桶 × CL实时价 × 汇率 ÷ (hrv_leg × hrv_leg_pos_pct)，用于显示与信号；下方 B 口径表格公式 = 100桶 × CL实时价 × 中间价(usd_cny_mid) ÷ (单月估值 × β)。标「本月对冲」的那一行 = 你实际空 MCL2702 能对冲到的尺；其他月份行只作对照。Brent 同月行与对应 WTI 行 CL 价/估值相同（同月跨品种对冲），仅对冲用途不同。
       </div>
 
       <!-- CL / BZ 冻结价（ARM 采样，分母）矩阵 -->
@@ -272,12 +272,12 @@
   >
     <div style="font-size: 13px;">
       <div v-if="compareLoading" style="color: #6b7d70; padding: 8px 0;">加载三基金实时数据…</div>
-      <div v-if="!compareLoading" style="font-size: 11px; color: #b45309; margin-bottom: 6px;">按 CL {{ compareContract }} 单月全腿假设的 A/B 诊断表；生产估值/下单分母是 hrv_leg（逐腿真实月+BZ），本表不用于下单。</div>
+      <div v-if="!compareLoading" style="font-size: 11px; color: #b45309; margin-bottom: 6px;">按 CL {{ compareContract }} 单月全腿假设的 B 口径对照表；A 口径估值真值 = hrv_leg（逐腿真实月+BZ）。本表回答「若只按这个月对冲会是多少」，不替代 A 口径显示与信号。</div>
       <NTable v-else :single-line="false" size="small">
         <thead>
           <tr>
-            <th>基金</th><th>β(仓位)</th><th>单月诊断估值</th><th>单月诊断溢价</th>
-            <th>实时LOF/ETF现价</th><th>单月诊断每手份数</th><th>赎回费</th><th>净折溢价</th>
+            <th>基金</th><th>β(仓位)</th><th>B口径估值（单月）</th><th>B口径折溢价</th>
+            <th>实时LOF/ETF现价</th><th>B口径每手份数</th><th>赎回费</th><th>净折溢价</th>
           </tr>
         </thead>
         <tbody>
@@ -442,7 +442,8 @@ const modalPriceSeg = computed(() => modalPriceSegOf(firstContract.value))
 const mixedValuation = computed(() => mixedValuationOf(hedgeExposure.value, cData))
 const mixedPremium = computed(() => mixedPremiumOf(mixedValuation.value, firstContract.value?.lof_price ?? null))
 
-// [2026-12-20 东哥定] 生产每手份数 = hrv_leg × β，与 SmartTrade / futures_open_plan / SmartMonitor 同源。
+// [2026-12-20 东哥定] A 口径份数 = hrv_leg × β，与 SmartTrade / futures_open_plan / SmartMonitor 同源；
+// 真正空 MCL2702 能对冲到的尺是 B 口径（本月对冲行），两者差额即 basis。
 // 下方全合约表仍按单月全腿假设反算，只作 A/B 诊断，不用于下单。
 const legProdC = computed(() => cData(hedgeMonth.value || frontMonth.value))
 const legPerLot = computed<number | null>(() => {
