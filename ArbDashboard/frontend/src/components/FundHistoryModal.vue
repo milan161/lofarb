@@ -65,10 +65,22 @@
              数据源 = useValuationCalculator.holdingRows（valuation_meta 现成字段，含 realtime_quotes），
              表格 = 共享组件 RtHoldingTable，与「实时估值」页那张表**同一个组件**（格式/配色永不走偏）。
              [AI-2026-10-12 重做] hint 分子「实时价」→「实时成交价」（旧 dist 逐字，与组件默认一致）。 -->
+        <!-- [AI-2026-12-22 东哥拍板] 成分 ETF 除息补偿提示（162411/XOP 等 woody 单 ETF 基金） -->
+        <n-alert
+          v-if="divBanner"
+          :type="divBanner.type"
+          :show-icon="true"
+          :bordered="false"
+          class="hd-div-alert"
+        >
+          <b>{{ divBanner.title }}</b>
+          <span class="hd-div-body">{{ divBanner.body }}</span>
+        </n-alert>
+
         <RtHoldingTable
           :rows="rtHoldingRows"
           title="woody实时估值"
-          hint="盘中涨跌 = 实时成交价 ÷ T-1收盘 − 1 · 估值影响 = 占比 × 盘中涨跌"
+          :hint="rtHoldingHint"
           show-empty
         />
 
@@ -126,7 +138,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onUnmounted, h } from 'vue'
 import { storeToRefs } from 'pinia'
-import { NModal, NTabs, NTabPane, NDataTable, NPagination, NButton, NCollapse, NCollapseItem, useMessage } from 'naive-ui'
+import { NModal, NTabs, NTabPane, NDataTable, NPagination, NButton, NCollapse, NCollapseItem, NAlert, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
@@ -248,6 +260,33 @@ const rtHoldingRows = computed<any[]>(() => {
     vc.fetchValuationMeta()
   }
   return vc.holdingRows.value as any[]
+})
+// [AI-2026-12-22] 除息提示 + 公式说明随补偿状态自动切换（真实价不动，仅计算层加回 D）
+const divActive = computed(() => vc.dividendCompensation.value)
+const divRecent = computed(() => vc.recentDividends.value)
+const rtHoldingHint = computed(() => divActive.value.length
+  ? '盘中涨跌 = (实时成交价 + 分红D) ÷ T-1收盘 − 1 · 估值影响 = 占比 × 盘中涨跌'
+  : '盘中涨跌 = 实时成交价 ÷ T-1收盘 − 1 · 估值影响 = 占比 × 盘中涨跌')
+const divBanner = computed(() => {
+  if (divActive.value.length) {
+    const items = divActive.value.map((d: any) =>
+      `${d.symbol} ${d.ex_date} 除息 $${Number(d.amount).toFixed(6)}`).join('；')
+    return {
+      type: 'warning',
+      title: '成分 ETF 除息补偿中 · 真实收盘价未改写',
+      body: ` ${items}。盘中涨跌按 (实时成交价 + D) ÷ T-1收盘 − 1 计算（估值端加回 D）；基准日滚过除息日后自动停止补偿。`,
+    }
+  }
+  if (divRecent.value.length) {
+    const items = divRecent.value.slice(0, 2).map((d: any) =>
+      `${d.symbol} ${d.ex_date} $${Number(d.amount).toFixed(6)}`).join('；')
+    return {
+      type: 'info',
+      title: '成分 ETF 近期除息已入表',
+      body: ` ${items}。基准日已滚过除息日，T-1收盘与实时价同为除息后价，当前无需补偿。`,
+    }
+  }
+  return null
 })
 
 // [AI-2026-10-12 重做] 估值算法公式三元分支（旧 dist 逐字）：商品(或 valuation_method=futures) / QDII日本 / 其他。
@@ -722,6 +761,8 @@ const reconcileStaticValHandler = async () => {
   color: var(--co-text); font-weight: 700; font-variant-numeric: tabular-nums;
   background: var(--co-accent-soft); padding: 1px 7px; border-radius: 5px; margin-left: 2px;
 }
+.hd-div-alert { margin: 0 0 8px; padding: 7px 12px; border-radius: 6px; font-size: 12px; }
+.hd-div-body { margin-left: 8px; opacity: 0.85; }
 .hd-algo {
   margin-top: 12px; background: var(--co-surface-2); border: 1px solid var(--co-border);
   border-radius: var(--co-radius); padding: 7px 12px;

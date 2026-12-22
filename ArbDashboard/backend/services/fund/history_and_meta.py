@@ -620,6 +620,37 @@ class HistoryAndMetaMixin:
             return pd.read_sql_query(query, conn, params=(fund_code, fund_code)).to_dict(orient='records')
         finally: conn.close()
 
+    @staticmethod
+    def _fund_dividend_compensation(conn, symbols, base_date: str):
+        """[2026-12-22 东哥拍板] woody 估值法成分 ETF 除息补偿（162411/XOP 等单 ETF 基金）。
+
+        只在「基准日 < 除息日 <= 今天」时生效：除息日当天（或官方净值滞后导致基准日仍停在
+        除息前）实时价已除息、T-1 收盘仍含息，必须在计算层把实时价加回 D：
+            盘中涨跌 = (实时成交价 + D) ÷ T-1收盘 − 1
+        真实价 usa_etf_daily_prices.price / netvalue 一个字节不改；
+        基准日滚到除息日当天或之后自动停止补偿。返回 (active, recent)。
+        """
+        syms = sorted({str(s or '').lstrip('^') for s in (symbols or []) if s})
+        if not syms:
+            return [], []
+        in_clause = ",".join("?" for _ in syms)
+        rows = conn.execute(
+            f"SELECT symbol, ex_date, amount, currency, source FROM etf_dividends "
+            f"WHERE symbol IN ({in_clause}) AND ex_date >= ? "
+            f"ORDER BY ex_date DESC",
+            (*syms, (datetime.now() - timedelta(days=45)).strftime("%Y-%m-%d"))
+        ).fetchall()
+        today = datetime.now().strftime("%Y-%m-%d")
+        active, recent = [], []
+        for sym, ex, amt, ccy, src in rows:
+            item = {"symbol": sym, "ex_date": ex, "amount": float(amt),
+                    "currency": ccy or "USD", "source": src,
+                    "method": "add_to_rt"}
+            recent.append(item)
+            if base_date and base_date < ex <= today:
+                active.append(item)
+        return active, recent
+
     def get_valuation_meta(self, code: str) -> dict:
         """
         估值元数据（深度分析页用）
@@ -815,6 +846,7 @@ class HistoryAndMetaMixin:
 
             # 获取 T-1 基准估值日数据
             t1_data = {}
+            div_active, div_recent = [], []
             try:
                 cursor = conn.cursor()
                 # [AI-2026-10-15 东哥定调 · 清账] 净值只认官方净值 h.nav，去掉 COALESCE(h.nav, f.nav)；
@@ -911,6 +943,9 @@ class HistoryAndMetaMixin:
                             "pct_change": pct_change
                         })
                     t1_data["etfs_info"] = etf_prices
+                    # [2026-12-22] 除息补偿：仅当基准日 < 除息日 <= 今天（如 12-21 的 XOP）
+                    div_active, div_recent = self._fund_dividend_compensation(
+                        cursor, [it.get('symbol') for it in portfolio], t1_data.get('date'))
 
                     # 如果 T-1 的静态估值为 0，则利用 T-2 的基准数据和 T-1 的 ETF 收盘价进行动态推演
                     if t1_data["static_val"] <= 0 and base_data and calculator:
@@ -1001,6 +1036,8 @@ class HistoryAndMetaMixin:
                 "realtime_quotes": realtime_quotes,
                 "future_quote": future_quote,
                 "holding_names": _holding_names,
+                "dividend_compensation": div_active,
+                "recent_dividends": div_recent,
                 **bond_extra
             }
             _valuation_meta_cache.set(code, result)

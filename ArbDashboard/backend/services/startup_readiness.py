@@ -13,7 +13,8 @@ pre-flight，改由本模块自动探测。
 ────────────────────────
 * 必须项（红，不通过默认不让进）：
     - 客户端：IB Gateway / 富途 OpenD / 银河QMT 必须已运行（程序自动后台检测）
-    - 数据：T-1 hsv（三原油）、CL 冻结价（估值分母）、今日 woody 因子、今日人民币中间价
+    - 数据：T-1 hsv（三原油）、CL 冻结价（估值分母）、今日 woody 因子、今日人民币中间价、
+      [AI-2026-12-21] 从ARM同步分钟采样行情（提示项，只看是否已补历史分钟、不展开基金细节）
 * 提示项（黄，不拦）：通达信（只用于 162411 套利，不要求每天开）、LOFTrader(8001)。
 * 非交易日（周末/节假日）：顶部标「今日非交易日」；今日 woody / 今日中间价不要求（跳过）；
   最近交易日的 hsv / 冻结价照常展示。
@@ -273,6 +274,25 @@ def _check_fx_today(db_path: str, today: str, trading_day: bool) -> Dict[str, An
                      hint, blocking=True)
 
 
+
+# [AI-2026-12-21 东哥定] 启动门禁「数据」组新增：从 ARM 同步分钟采样行情（只看是否同步）。
+def _check_arm_intraday_synced(db_path: str, expected: Optional[str]) -> Dict[str, Any]:
+    label = "从ARM同步分钟采样行情"
+    hint = ("本次启动 [1.2/3] 会自动从 ARM 逐只补最近 120 交易日分钟历史；"
+            "若本机仍落后，请重启 8000 走启动门禁，或手动运行 deploy/sync_arm_intraday_startup.py。")
+    try:
+        rows = _query(db_path, "SELECT MAX(date), COUNT(DISTINCT fund_code) FROM fund_intraday_quotes")
+        latest = (rows[0][0] if rows else None)
+        n_funds = (rows[0][1] or 0) if rows else 0
+        ok = bool(latest and expected and str(latest) >= str(expected))
+        detail = (f"已同步 · 最新分钟日={latest}（覆盖 {n_funds} 只）" if ok
+                  else f"未同步到应有日 {expected or '?'} · 本机最新={latest or '无'}")
+        return _item("arm_intraday_synced", "数据", label, "advisory", ok, detail,
+                     "" if ok else hint, blocking=False)
+    except Exception as e:  # noqa: BLE001
+        return _item("arm_intraday_synced", "数据", label, "advisory", False,
+                     f"查库失败: {e}", hint, blocking=False)
+
 def collect(container=None, now: Optional[datetime] = None,
             db_path: Optional[str] = None,
             probes: Optional[Dict[str, bool]] = None) -> Dict[str, Any]:
@@ -337,6 +357,7 @@ def collect(container=None, now: Optional[datetime] = None,
     items.append(_check_cl_freeze(db_path, expected, trading_day))
     items.append(_check_woody_today(db_path, today, trading_day))
     items.append(_check_fx_today(db_path, today, trading_day))
+    items.append(_check_arm_intraday_synced(db_path, expected))
 
     # ── 其他（提示，不拦）──
     items.append(_item(

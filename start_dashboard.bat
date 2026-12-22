@@ -36,6 +36,14 @@ set "https_proxy="
 set "ALL_PROXY="
 set "all_proxy="
 
+:: [AI-2026-12-21] VPS history gate: only pull VPS json files from the last 4 days.
+::   Root cause: step5b scanned all 151 cached index files every startup and logged ~112
+::   "stale, skip write" WARNINGs, while only the 5 files dated 12-21 were genuinely new.
+::   Why 4 not 2: futures/fx/woody latest VPS files are dated 12-17 (4 days old); a 2-day
+::   gate would drop them and falsely trigger "no data today" alerts. 4 keeps every source's
+::   latest file. See docs/100_7 section 7.18.7 (decided 2026-11-22, never enabled locally).
+set "VPS_SYNC_MAX_AGE_DAYS=4"
+
 :: [AI-2026-10-06] Single source of truth = _shared/arb_master.db (same DB as ETFarb). Set it
 :: explicitly so _resolve_db_path cannot land on an empty LOFarb/database/ copy -- that was the
 :: root cause of the 2026-10-06 "all categories lost" incident.
@@ -77,6 +85,24 @@ if not exist "%HEALTH_PY%" (
     echo   [WARN] retry later: .venv\Scripts\python.exe ..\deploy\local_health_check.py --apply --fallback
   ) else (
     echo   [OK] local DB matches ARM.
+  )
+)
+echo.
+
+:: [AI-2026-12-21] Startup backfill of ARM intraday history for sampled funds (last 120 trading days, INSERT missing dates only).
+::   local_health_check's 9 tables exclude fund_intraday_quotes, and ensure_history_ready's FLAG
+::   skips ARM on trading days => 6 Nasdaq/S&P funds stuck at 12-18 locally. Backfill once here; no intraday sync.
+::   ARM data is read-only, no ARM file changes; failures only WARN, never block startup.
+echo [1.2/3] Sync ARM intraday history (all sampled funds, last 120 trading days)...
+set "SYNC_INTRADAY_PY=%SCRIPT_DIR%\..\deploy\sync_arm_intraday_startup.py"
+if not exist "%SYNC_INTRADAY_PY%" (
+  echo   [WARN] not found: %SYNC_INTRADAY_PY%  [skipped]
+) else (
+  "%PY%" "%SYNC_INTRADAY_PY%"
+  if errorlevel 1 (
+    echo   [WARN] intraday history sync had failures - see log above.
+  ) else (
+    echo   [OK] intraday history sync done.
   )
 )
 echo.

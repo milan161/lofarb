@@ -286,8 +286,11 @@ class IntradaySamplerService:
                 "ORDER BY h.date DESC LIMIT 1", (code,)).fetchone()
             jpy_spot = conn.execute(
                 "SELECT jpy_cny_spot FROM exchange_rate WHERE jpy_cny_spot>0 ORDER BY date DESC LIMIT 1").fetchone()
+            # [2026-12-21 东哥定] NK 基准必须 ≤ 基准净值日(t1[0]=h.date)，不能裸取最新——
+            #   否则期货表基准日之后的结算会被算进以 T 日为基准的估值(重复计算涨幅)。
             nk_base = conn.execute(
-                "SELECT settle_price FROM futures_daily WHERE symbol='NK' AND settle_price>0 ORDER BY date DESC LIMIT 1").fetchone()
+                "SELECT settle_price FROM futures_daily WHERE symbol='NK' AND settle_price>0 "
+                "AND date<=? ORDER BY date DESC LIMIT 1", (t1[0],)).fetchone()
             pos_row = conn.execute(
                 "SELECT pos_ratio FROM unified_fund_list WHERE fund_code=?", (code,)).fetchone()
         finally:

@@ -1801,7 +1801,15 @@ class DailyUpdater(BaseApp):
                 f"✅ [VPS] 美股/指数日线批量落库 {len(vps_usa)} 份文件: "
                 f"usa={n_usa} 行, index={n_index} 行, 丢弃 <{MIN_MARKET_DATE} 历史 {dropped_old} 行"
             )
-            if self._vps_coverage_ok('usa_prices', vps_usa_covered, set(symbols), target_date):
+            # [AI-2026-12-21 东哥拍板] 覆盖率分母按「美股链路实际负责的标的」收敛，根治 48/69 假缺口：
+            #   usa_prices VPS 采集器只产美股/美指 ETF（实测 48 只 == symbol_master market='US' 48 只）。
+            #   旧分母 set(symbols)=69 混入了 HK(5)/JP(3)/LONDON(5)/CH(1)/SYNTHETIC(7) 共 21 只——
+            #   这些标的有各自链路（港股/日股/伦敦直采、合成标的估值产出），本就不走美股 VPS 日线，
+            #   拿它们当分母 ⇒ 恒报「48/69 覆盖不全」假缺口（告警写入后虽自动 resolve，仍污染日志）。
+            #   ⚠️ 只收窄覆盖率分母，不动 symbols 本身（下方本地兜底循环仍用它）；DB 权威缺失时
+            #   退化回 set(symbols)，保证不因口径收紧而漏报真缺口。
+            usa_expected = {s for s, (m, a) in sym_meta.items() if m == 'US'} or set(symbols)
+            if self._vps_coverage_ok('usa_prices', vps_usa_covered, usa_expected, target_date):
                 self.logger.info(f"✅ [VPS] 美股/指数日线 {target_date} 已全覆盖 {len(vps_usa_covered)} 只，跳过本地")
             # [AI-2026-10-11 东哥铁律] 部分覆盖 / 断供 → 报警 + 留空，不再本地兜底
             return
@@ -3228,6 +3236,16 @@ class DailyUpdater(BaseApp):
                                  f"static从ARM拉回={r['holding_static'].get('updated')} 行")
             else:
                 self.logger.warning(f"⚠️ [step13] 原油数据同步异常: {r}")
+            # [2026-12-22 东哥拍板] ARM 09:35 timer 同步分红表+留痕，本机日更拉回（失败不中断）
+            try:
+                dr = svc.pull_etf_dividends_from_arm()
+                if dr.get("status") == "ok":
+                    self.logger.info(f"✅ [step13] 分红表从ARM拉回: "
+                                     f"dividends={dr.get('dividends')} logs={dr.get('logs')}")
+                else:
+                    self.logger.warning(f"⚠️ [step13] 分红表拉回异常: {dr}")
+            except Exception as e:
+                self.logger.warning(f"⚠️ [step13] 分红表拉回失败(不中断流水线): {e}")
         except Exception as e:
             self.logger.warning(f"⚠️ [step13] 原油数据同步失败(不中断流水线): {e}")
 

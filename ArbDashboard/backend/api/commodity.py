@@ -99,39 +99,18 @@ def _oil_mixed_valuation(contracts: dict, hedge_plan: dict,
                          d: dict | None = None) -> dict | None:
     """混合估值（WTI 动态加权）：V_mix = Σ(weights[i]% × months[i].hrv)。
 
-    [2026-12-12 东哥拍板 S3] 优先用后端 `hrv_leg`（逐腿**真实合约月**加权，含 Brent 分月），
-    它是新增的生产主口径；`hrv_leg` 缺失（基金无穿透配置/快照过期）时才退回旧的
-    「按 hedge_plan 两个月加权」算法。返回结构保持兼容，另加 source 便于前端区分。
+    [2026-12-22 东哥定] H5 估值 = HRV-leg，折溢价 = hrv_leg_premium，与本机 8000
+    「持仓穿透 → 基金详情」同源同值。hrv_leg 缺失时返回 None（fail-closed），
+    不再退回旧的「按 hedge_plan 两月加权」算法，避免 H5 与详情口径分叉。
     """
-    if d and d.get("hrv_leg"):
-        mix = {"hrv": round(float(d["hrv_leg"]), 4), "source": "leg_month",
-               "stale": bool(d.get("hrv_leg_stale")),
-               "missing": d.get("hrv_leg_missing"),
-               "legs": d.get("hrv_leg_legs")}
-        if d.get("hrv_leg_premium") is not None:
-            mix["realtime_premium"] = d["hrv_leg_premium"]
-        return mix
-    if not hedge_plan or not hedge_plan.get("months") or not hedge_plan.get("weights"):
+    if not d or not d.get("hrv_leg"):
         return None
-    months, weights = hedge_plan["months"], hedge_plan["weights"]
-    if len(months) != len(weights):
-        return None
-    nav_sum, ok_all = 0.0, True
-    for m, w in zip(months, weights):
-        c = (contracts or {}).get(m) or {}
-        nav = c.get("hrv")
-        if nav is None:
-            ok_all = False
-            break
-        nav_sum += (w / 100.0) * nav
-    if not ok_all or nav_sum <= 0:
-        return None
-    lof_price = next(
-        (c.get("lof_price") for c in (contracts or {}).values()
-         if isinstance(c, dict) and c.get("lof_price")), None)
-    mix = {"months": months, "weights": weights, "hrv": round(nav_sum, 4)}
-    if lof_price:
-        mix["realtime_premium"] = round(lof_price / nav_sum - 1, 6)
+    mix = {"hrv": d["hrv_leg"], "source": "leg_month",
+           "stale": bool(d.get("hrv_leg_stale")),
+           "missing": d.get("hrv_leg_missing"),
+           "legs": d.get("hrv_leg_legs")}
+    if d.get("hrv_leg_premium") is not None:
+        mix["realtime_premium"] = d["hrv_leg_premium"]
     return mix
 
 
@@ -151,15 +130,17 @@ def _collect_oil_rt_funds():
     若改回 async def 直接调用，这段阻塞会压在单 worker 事件循环上，期间**所有接口全部无响应**
     （9-30 实测：主看板轮询 + 持仓静态估值全部排队，watchdog 卡顿 91→151→211s 单调递增
     直至死锁）。FastAPI 对非 async 端点自动丢线程池 ⇒ 一行治好。
-    [AI-2026-11-12 东哥拍板 A] 三基金统一注入 cl_fetcher=_cl_fetch_cached：同合约只抓一次、
-    10s TTL 内跨请求复用，固定成本由 6 次抓取（≈3.3s）降为 2 次（≈1.1s）/ 缓存命中 0 次。
+    [2026-12-22 东哥定] 复用 /api/fund/{code}/holding-realtime 的 _oil_holding_rt_display：
+    与基金详情共用 5s 展示缓存 + 10s CL 单飞取价，保证 H5 的 hrv_leg 与 hrv_leg_premium
+    和本机持仓穿透详情页逐字节同源（先前各自抓 LOF 现价会错开一档 0.001 ⇒ 0.05pp 差）。
     """
+    from api.fund import _oil_holding_rt_display
     names = _oil_fund_names(OIL_RT_FUNDS)  # [AI-2026-09-24] 名称读 DB 权威表
     funds = []
     overall_ok = True
     for code in OIL_RT_FUNDS:
         try:
-            d = get_container().holding_service.get_realtime_valuation(code, cl_fetcher=_cl_fetch_cached)
+            d = _oil_holding_rt_display(code)
             if d.get("status") == "ok":
                 contracts = _simplify_oil_contracts(d.get("contracts", {}))
                 hedge_plan = _fund_hedge_plan(code)
@@ -581,4 +562,76 @@ def calc_commodity_rt_val(code: str = Query(..., description="商品期货基金
 def calc_ag0_rt_val(code: str = Query(..., description="兼容旧前端：商品期货基金代码")):
     """兼容别名：旧前端仍请求此路径；新前端走 /api/funds/commodity_rt_val。"""
     return _calc_commodity_rt_val(code)
+
+
+def _dividend_affected_funds(conn, symbol: str):
+    """分红事件影响的 LOF 基金：季报持仓 ∪ 篮子权重 ∪ 单 ETF trade_etf（DB 权威）。"""
+    aff = set()
+    for sql in (
+        "SELECT DISTINCT fund_code FROM fund_report_holdings WHERE symbol=?",
+        "SELECT DISTINCT fund_code FROM fund_basket_weights WHERE underlying_symbol=?",
+        "SELECT DISTINCT fund_code FROM unified_fund_list WHERE trade_etf=?",
+    ):
+        try:
+            for (fc,) in conn.execute(sql, (symbol,)):
+                aff.add(str(fc))
+        except Exception:
+            pass
+    return sorted(aff)
+
+
+@router.get("/api/dividends/status")
+def get_dividend_status(days: int = Query(45, ge=1, le=365)):
+    """[2026-12-22 东哥拍板] 成分 ETF 分红事件 + 同步健康状态（持仓穿透入口页横幅数据源）。
+
+    数据源：etf_dividends（官方逐笔入表）+ etf_dividend_sync_log（ARM 09:35 timer 留痕）。
+    红档：同步器超 24h 未跑 / 全部官方源失败 / 疑似除息待核；绿档：近 30 天已入表分红。
+    """
+    try:
+        conn = get_container().holding_service._get_conn()
+        try:
+            cutoff = (datetime.now() - __import__("datetime").timedelta(days=days)).strftime("%Y-%m-%d")
+            recent = []
+            for sym, ex, amt, ccy, src in conn.execute(
+                "SELECT symbol, ex_date, amount, currency, source FROM etf_dividends "
+                "WHERE ex_date>=? ORDER BY ex_date DESC, symbol", (cutoff,)
+            ):
+                recent.append({"symbol": sym, "ex_date": ex, "amount": amt,
+                               "currency": ccy or "USD", "source": src,
+                               "funds": _dividend_affected_funds(conn, sym)})
+            log = None
+            try:
+                row = conn.execute(
+                    "SELECT run_at, host, status, official_rows, changed, source_errors, "
+                    "suspects_pending, detail FROM etf_dividend_sync_log ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    log = {
+                        "run_at": row[0], "host": row[1], "status": row[2],
+                        "official_rows": row[3], "changed": row[4],
+                        "source_errors": json.loads(row[5]) if row[5] else [],
+                        "suspects_pending": json.loads(row[6]) if row[6] else [],
+                        "detail": row[7],
+                    }
+            except Exception:
+                pass
+        finally:
+            conn.close()
+
+        stale_hours = None
+        if log and log.get("run_at"):
+            try:
+                stale_hours = round((datetime.now() -
+                                     datetime.strptime(log["run_at"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600, 1)
+            except Exception:
+                pass
+        bad = (log is None) or (log.get("status") == "error") or \
+              (stale_hours is not None and stale_hours > 26)
+        alert_level = "error" if bad else (
+            "warn" if (log.get("suspects_pending") or log.get("source_errors") or stale_hours is None) else "info")
+        return {"status": "ok", "recent": recent, "sync": log,
+                "stale_hours": stale_hours, "alert_level": alert_level}
+    except Exception as e:
+        logger.error(f"/api/dividends/status 异常: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 

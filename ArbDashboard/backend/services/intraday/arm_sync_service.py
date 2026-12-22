@@ -277,6 +277,130 @@ def sync_missing_history_dates(fund_codes=None):
         return {'status': 'error', 'message': str(e)}
 
 
+def _arm_dates_by_fund(fund_codes):
+    """[2026-12-22 重构] 一次 ssh 查回「每只基金各自」在 ARM 端有分钟数据的历史日期。
+
+    与 _arm_history_dates（全局日期并集）的本质区别：
+    - 全局并集：只要有任意基金某日有数据，该日就算存在 → 对只采了几天的基金，会算出几十个
+      假缺失日（其实 ARM 端该基金那些日根本没数据）→ 日志虚报「补 46 日」、且 ssh 白拉。
+    - 本函数：GROUP BY fund_code，返回 {code: [该基金自己的日期…]}，缺失判断只用基金自己的日期。
+
+    排除今天（date < today），与 _arm_history_dates 同规。返回 dict[str, list[str]]（升序）。"""
+    today = datetime.now().strftime('%Y-%m-%d')
+    codes_arg = ','.join(fund_codes)
+    remote = (
+        "python3 -c '"
+        "import sys,sqlite3;"
+        'codes="' + codes_arg + '".split(",");'
+        'c=sqlite3.connect("' + ARM_REMOTE_DB + '");'
+        'ph=",".join("?"*len(codes));'
+        'q="SELECT fund_code,date FROM fund_intraday_quotes WHERE date<? AND fund_code IN ("+ph+") GROUP BY fund_code,date ORDER BY fund_code,date";'
+        'w=sys.stdout.write;'
+        '[w(r[0]+","+r[1]+chr(10)) for r in c.execute(q,["' + today + '"]+codes)]'
+        "'"
+    )
+    proc = subprocess.run(['ssh', 'arm', remote], capture_output=True, text=True, timeout=_SSH_TIMEOUT)
+    if proc.returncode != 0:
+        raise RuntimeError(f'ARM 查分基金历史日期失败: {proc.stderr.strip()[:200]}')
+    out = {}
+    for line in proc.stdout.splitlines():
+        if ',' not in line:
+            continue
+        code, date = line.rsplit(',', 1)
+        out.setdefault(code.strip(), []).append(date.strip())
+    for code in out:
+        out[code].sort()
+    return out
+
+
+def sync_funds_recent_days(fund_codes, days):
+    """[2026-12-22 东哥定 B 方案] 批量版：一次 ssh 查分基金日期 → 各按自己日期算缺失 →
+    一次 ssh 拉回全部基金的所有缺失日 → 分开 INSERT OR IGNORE。
+
+    语义与单基金版完全一致（排除今天、幂等、不删不覆盖），但：
+    - ssh 从「24 只 × 2 次 ≈ 48 次」降到「固定 2 次」；
+    - 缺失判断用各基金自己的 ARM 日期，不再虚报「补 46 日」。
+
+    返回 dict(code -> {status, updated, dates, message})，另含 '_summary' 汇总。失败不抛异常。"""
+    codes = list(dict.fromkeys(fund_codes or ARM_SYNC_FUNDS))  # 去重保序
+    days = max(1, min(int(days or 1), 120))
+    res = {c: {'status': 'ok', 'updated': 0, 'dates': [], 'message': ''} for c in codes}
+    try:
+        arm_by_fund = _arm_dates_by_fund(codes)          # ssh #1：每基金自己的 ARM 日期
+        local_by_fund = {}
+        conn = sqlite3.connect(LOCAL_DB)
+        try:
+            ph = ','.join('?' * len(codes))
+            for code, date in conn.execute(
+                f'SELECT fund_code, date FROM fund_intraday_quotes WHERE fund_code IN ({ph})', codes):
+                local_by_fund.setdefault(code, set()).add(date)
+        finally:
+            conn.close()
+
+        all_missing = []                                   # 所有基金缺失日期的并集（去重保序）
+        missing_seen = set()
+        for code in codes:
+            recent = arm_by_fund.get(code, [])[-days:]     # 该基金最近 N 个「自己的」交易日
+            local = local_by_fund.get(code, set())
+            miss = [d for d in recent if d not in local]
+            res[code]['dates'] = miss
+            for d in miss:
+                if d not in missing_seen:
+                    missing_seen.add(d)
+                    all_missing.append(d)
+            if not miss:
+                res[code]['message'] = '本基金最近日期无缺失'
+
+        if not all_missing:
+            res['_summary'] = {'funds': len(codes), 'ssh': 1, 'rows': 0, 'missing_days': 0}
+            return res
+
+        rows = _fetch_from_arm_multi(codes, all_missing)    # ssh #2：一次拉回全部基金全部缺失日
+        if not rows:
+            for code in codes:
+                if res[code]['dates']:
+                    res[code]['message'] = 'ARM 缺失日期无数据'
+            res['_summary'] = {'funds': len(codes), 'ssh': 2, 'rows': 0, 'missing_days': len(all_missing)}
+            return res
+
+        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        conn = sqlite3.connect(LOCAL_DB)
+        cur = conn.cursor()
+        ins = 0
+        try:
+            for row in rows:
+                # [2026-12-22 修复] _fetch_from_arm_multi(codes, all_missing) 会交叉拉回
+                # 「非缺口基金 × 缺口日期」的行（如 161226×12-18 本就有）。fund_intraday_quotes
+                # 无唯一约束，INSERT OR IGNORE 挡不住 → 重复写入。只写 (code,date) 真正缺的配对。
+                if row[0] not in res or row[1] not in res[row[0]]['dates']:
+                    continue
+                cur.execute('''
+                    INSERT OR IGNORE INTO fund_intraday_quotes
+                    (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
+                     lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val,
+                     woody_val, woody_open_premium, woody_close_premium, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (*row, now))
+                n = max(0, cur.rowcount)
+                ins += n
+                if row[0] in res:
+                    res[row[0]]['updated'] += n
+            conn.commit()
+        finally:
+            conn.close()
+        for code in codes:
+            if res[code]['dates']:
+                res[code]['message'] = f'本基金补 {len(res[code]["dates"])} 日 {res[code]["updated"]} 条'
+        res['_summary'] = {'funds': len(codes), 'ssh': 2, 'rows': ins, 'missing_days': len(all_missing)}
+        return res
+    except Exception as e:
+        for code in codes:
+            res[code]['status'] = 'error'
+            res[code]['message'] = str(e)
+        res['_summary'] = {'funds': len(codes), 'ssh': '?', 'rows': 0, 'error': str(e)}
+        return res
+
+
 def sync_fund_recent_days(fund_code, days):
     """[2026-12-10 东哥定] 曲线「N 日视图」专用：按【单基金】补最近 N 个交易日缺失的分钟点。
 
@@ -286,42 +410,17 @@ def sync_fund_recent_days(fund_code, days):
     一次 ssh 拉回缺失日期，INSERT OR IGNORE 幂等、不删本机已有行、不覆盖。
     今天的点由现有单日按需同步负责（本函数查询窗口排除今天，与 _arm_history_dates 同规）。
 
-    返回 dict(status, updated, dates, message)，失败不抛异常。"""
+    返回 dict(status, updated, dates, message)，失败不抛异常。
+
+    [2026-12-22 B 重构] 内部改调批量版 sync_funds_recent_days([code], days)：
+    - 缺失判断从「全局日期并集」改为「该基金自己的 ARM 日期」，不再虚报补 N 日；
+    - 保持本函数签名与返回 dict 格式不变，兼容 dashboard_aggregator.py 曲线视图调用。"""
     try:
-        days = max(1, min(int(days or 1), 120))   # [2026-12-10] 放开到 120，配合曲线「全部」档有多少画多少
-        arm_dates = _arm_history_dates()          # 升序、不含今天（全局日期，够用）
-        recent = arm_dates[-days:]
-        if not recent:
-            return {'status': 'ok', 'updated': 0, 'dates': [], 'message': 'ARM 无历史日期'}
-        conn = sqlite3.connect(LOCAL_DB)
-        try:
-            local = {r[0] for r in conn.execute(
-                'SELECT DISTINCT date FROM fund_intraday_quotes WHERE fund_code=?', (fund_code,))}
-        finally:
-            conn.close()
-        missing = [d for d in recent if d not in local]
-        if not missing:
-            return {'status': 'ok', 'updated': 0, 'dates': [], 'message': '本基金最近日期无缺失'}
-        rows = _fetch_from_arm_multi([fund_code], missing)
-        if not rows:
-            return {'status': 'ok', 'updated': 0, 'dates': missing, 'message': 'ARM 缺失日期无数据'}
-        conn = sqlite3.connect(LOCAL_DB)
-        cur = conn.cursor()
-        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        updated = 0
-        for row in rows:
-            cur.execute('''
-                INSERT OR IGNORE INTO fund_intraday_quotes
-                (fund_code, date, time, price, rt_val, premium, open_premium, close_premium,
-                 lof_bid1, lof_ask1, etf_bid1, etf_ask1, off_val,
-                 woody_val, woody_open_premium, woody_close_premium, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (*row, now))
-            updated += max(0, cur.rowcount)
-        conn.commit()
-        conn.close()
-        return {'status': 'ok', 'updated': updated, 'dates': missing,
-                'message': f'本基金补 {len(missing)} 日 {updated} 条'}
+        code = str(fund_code)
+        res = sync_funds_recent_days([code], days)
+        out = res.get(code) or {'status': 'error', 'message': '批量同步未返回该基金结果'}
+        # 去掉批量版私有键，保持返回 only status/updated/dates/message
+        return {k: out.get(k) for k in ('status', 'updated', 'dates', 'message')}
     except Exception as e:
         return {'status': 'error', 'message': str(e)}
 

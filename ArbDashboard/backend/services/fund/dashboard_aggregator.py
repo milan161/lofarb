@@ -1201,10 +1201,24 @@ class DashboardAggregatorMixin:
                         valid_series = metrics_df.dropna(subset=[col])
                         metrics[col] = float(valid_series.iloc[0][col]) if not valid_series.empty else 0.0
 
+                    # [AI-2026-12-21 东哥定] 份额/新增/换手率只认 A股交易日行：
+                    #   周末补拉会把周五份额写进 12-19/12-20 等周六日行，主看板原取「最新非空」
+                    #   会算出 +24/+55/+508 的假新增（513880 尤甚）。这里先过滤非交易日行。
+                    from arbcore.utils.market_calendar import is_trading_day as _cal_td
+                    def _is_td_row(x):
+                        try:
+                            return _cal_td('A_SHARE', datetime.strptime(str(x)[:10], '%Y-%m-%d').date())
+                        except Exception:
+                            return False
+                    _sa_all = metrics_df.dropna(subset=['shares']).copy()
+                    _sa_all = _sa_all[_sa_all['date'].apply(_is_td_row)].sort_values('date', ascending=False)
+                    if not _sa_all.empty:
+                        metrics['shares'] = float(_sa_all.iloc[0]['shares'])
+
                     # [AI-2026-08-06] 修复：新增份额必须基于【相邻交易日】差值；
                     # 若前一日份额缺失(如 VPS 当日漏采)，则显式留空(None)，禁止跨日兜底造出假差值(如 8-6减8-4)
-                    if 'shares' in metrics_df.columns and len(metrics_df) >= 2:
-                        _sa = metrics_df.dropna(subset=['shares']).sort_values('date')
+                    if 'shares' in metrics_df.columns and len(_sa_all) >= 2:
+                        _sa = _sa_all.sort_values('date')
                         if len(_sa) >= 2:
                             _prev = _sa['shares'].shift(1)
                             _gap = (pd.to_datetime(_sa['date']) - pd.to_datetime(_sa['date'].shift(1))).dt.days
@@ -1405,9 +1419,12 @@ class DashboardAggregatorMixin:
                                 base_date = t1_row[0]
                                 nav_base = float(t1_row[1])
                                 fx_base = float(t1_row[2])
-                                # [AI-2026-07-23] NK 基准结算价：取最新数据（futures_daily 可能缺失历史 NK 数据）
+                                # [2026-12-21 东哥定] NK 基准结算价必须 ≤ 估值基准日(base_date)，
+                                #   不能裸取"最新一条"——否则期货表出现基准日之后的结算时，把 T 日涨幅
+                                #   重复算进以 T 日为基准的估值(12-18 缺数据退到 12-17 坏值 58130 同坑)。
                                 nk_base_row = conn.execute(
-                                    "SELECT settle_price FROM futures_daily WHERE symbol='NK' AND settle_price > 0 ORDER BY date DESC LIMIT 1"
+                                    "SELECT settle_price FROM futures_daily WHERE symbol='NK' AND settle_price > 0 "
+                                    "AND date<=? ORDER BY date DESC LIMIT 1", (base_date,)
                                 ).fetchone()
                                 nk_base = float(nk_base_row[0]) if nk_base_row else 0.0
                                 # 当前 JPY/CNY 在岸价（实时估值用对在岸价，不用中间价）

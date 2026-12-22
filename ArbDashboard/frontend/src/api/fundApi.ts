@@ -209,3 +209,8 @@ export function getRealtimeCalc(params: {
 }) {
   return client.get('/api/funds/realtime_calc', { params })
 }
+
+/** [2026-12-22 东哥拍板] 成分 ETF 分红事件 + 同步器健康状态（持仓穿透入口页横幅） */
+export function getDividendStatus(days = 45) {
+  return client.get('/api/dividends/status', { params: { days } })
+}

@@ -42,6 +42,7 @@ def _make_db(expected_date="2026-12-17", hsv_date="2026-12-17", freeze_date="202
         CREATE TABLE futures_freeze_prices (trade_date TEXT, point TEXT, symbol TEXT, price REAL);
         CREATE TABLE fund_daily_factors (date TEXT, fund_code TEXT);
         CREATE TABLE exchange_rate (date TEXT, usd_cny_mid REAL);
+        CREATE TABLE fund_intraday_quotes (fund_code TEXT, date TEXT, time TEXT);
         """
     )
     con.executemany("INSERT INTO unified_fund_list VALUES (?,?)",
@@ -61,6 +62,8 @@ def _make_db(expected_date="2026-12-17", hsv_date="2026-12-17", freeze_date="202
         con.execute("INSERT INTO fund_daily_factors VALUES (?,?)", (today, "160723"))
     if fx_today:
         con.execute("INSERT INTO exchange_rate VALUES (?,?)", (today, 7.1234))
+    con.execute("INSERT INTO fund_intraday_quotes VALUES (?,?,?)",
+                ("159866", expected_date, "09:30"))  # [AI-2026-12-21] 分钟历史已同步
     con.commit()
     con.close()
     return path, near
@@ -84,9 +87,11 @@ class TestStartupReadiness(unittest.TestCase):
             self.assertEqual(data["expected_hsv_date"], "2026-12-17")
             items = self._items(data)
             for k in ("oil_hsv", "cl_freeze", "woody_today", "fx_today",
-                      "client_ib", "client_futu", "client_galaxy"):
+                      "arm_intraday_synced", "client_ib", "client_futu", "client_galaxy"):
                 self.assertTrue(items[k]["ok"], k)
                 self.assertFalse(items[k]["blocking"], k)
+            self.assertEqual(items["arm_intraday_synced"]["level"], "advisory")
+            self.assertIn("已同步", items["arm_intraday_synced"]["detail"])
         finally:
             os.unlink(path)
 

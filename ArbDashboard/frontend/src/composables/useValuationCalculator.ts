@@ -197,6 +197,13 @@ export function useValuationCalculator() {
     for (const info of t1.etfs_info || []) {
       if (info && info.symbol) t1Map[info.symbol] = info
     }
+    // [AI-2026-12-22 东哥拍板] 成分 ETF 除息补偿（162411/XOP 等）：
+    // 仅当基准日 < 除息日 <= 今天时后端带出 active 补偿；计算层把实时成交价加回 D，
+    // 盘中涨跌 = (实时成交价 + D) ÷ T-1收盘 − 1；真实价一个字节不改。
+    const divMap: Record<string, { amount: number; ex_date: string; source?: string }> = {}
+    for (const d of (meta.value.dividend_compensation || []) as any[]) {
+      if (d && d.symbol) divMap[String(d.symbol).replace(/^\^/, '')] = d
+    }
     const vp = cfg.valuation_portfolio
     const portfolio: any[] = vp && vp.length > 0 ? vp : cfg.hedging_portfolio || []
     const rows: HoldingRow[] = []
@@ -219,8 +226,11 @@ export function useValuationCalculator() {
       const quote = rq[raw] || rq[clean] || rq[display] || null
       const rt = quote && quote.price && Number(quote.price) > 0 ? Number(quote.price) : null
       // [AI-2026-10-12 重做] 分子文案对齐旧 dist：实时价 → 实时成交价（缺数仍为 null，显示 '-'，不兜底）
-      // 盘中涨跌 = 实时成交价 ÷ T-1收盘 − 1（行情源缺数时为 null，显示 '-'）
-      const rtChg = rt !== null && t1p !== null ? (rt / t1p - 1) * 100 : null
+      // [AI-2026-12-22] 除息日补偿：实时成交价加回 D，避免把 ETF 除息跳空算成 LOF 溢价
+      // 盘中涨跌 = (实时成交价 + D) ÷ T-1收盘 − 1（行情源缺数时为 null，显示 '-'）
+      const div = divMap[clean] || divMap[display] || divMap[raw]
+      const divAmt = div ? Number(div.amount) || 0 : 0
+      const rtChg = rt !== null && t1p !== null ? ((rt + divAmt) / t1p - 1) * 100 : null
       // 估值影响 = 占比 × 盘中涨跌（对该基金净值贡献的百分点）
       const impact = rtChg !== null ? (Number(item.weight) * rtChg) / 100 : null
       rows.push({
@@ -640,6 +650,8 @@ export function useValuationCalculator() {
     positionRatio,
     uniqueValuationSymbols,
     holdingRows,
+    dividendCompensation: computed(() => (meta.value?.dividend_compensation || []) as any[]),
+    recentDividends: computed(() => (meta.value?.recent_dividends || []) as any[]),
     foreignSource,
     localDepthSource,
     rateHeaderName,
