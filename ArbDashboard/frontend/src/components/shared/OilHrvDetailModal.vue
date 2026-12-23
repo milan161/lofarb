@@ -137,7 +137,7 @@
       </div>
 
       <div style="font-size: 11px; color: #8f9d90; margin-bottom: 10px;">
-        顶部 A 口径份数公式 = 100桶 × CL实时价 × 汇率 ÷ (hrv_leg × β)，β = hrv_leg_pos_pct ÷ 100（后端返回百分数），用于显示与信号；下方 B 口径表格公式 = 100桶 × CL实时价 × 中间价(usd_cny_mid) ÷ (单月估值 × β)。标「本月对冲」的那一行 = 你实际空 MCL2702 能对冲到的尺；其他月份行只作对照。Brent 同月行与对应 WTI 行 CL 价/估值相同（同月跨品种对冲），仅对冲用途不同。
+        顶部 A 口径份数公式 = 100桶 × CL实时价 × 汇率 ÷ (hrv_leg × β)，β = hrv_leg_pos_pct ÷ 100（后端返回百分数），用于显示与信号；下方 B 口径表格公式 = 100桶 × CL实时价 × 中间价(usd_cny_mid) ÷ (单月估值 × β)。标「本月对冲」的那一行 = 你实际空本月 MCL 合约能对冲到的尺；其他月份行只作对照。Brent 同月行与对应 WTI 行 CL 价/估值相同（同月跨品种对冲），仅对冲用途不同。
       </div>
 
       <!-- CL / BZ 冻结价（ARM 采样，分母）矩阵 -->
@@ -443,7 +443,7 @@ const mixedValuation = computed(() => mixedValuationOf(hedgeExposure.value, cDat
 const mixedPremium = computed(() => mixedPremiumOf(mixedValuation.value, firstContract.value?.lof_price ?? null))
 
 // [2026-12-20 东哥定] A 口径份数 = hrv_leg × β，与 SmartTrade / futures_open_plan / SmartMonitor 同源；
-// 真正空 MCL2702 能对冲到的尺是 B 口径（本月对冲行），两者差额即 basis。
+// 真正空本月 MCL 合约能对冲到的尺是 B 口径（本月对冲行），两者差额即 basis。
 // 下方全合约表仍按单月全腿假设反算，只作 A/B 诊断，不用于下单。
 const legProdC = computed(() => cData(hedgeMonth.value || frontMonth.value))
 const legPerLot = computed<number | null>(() => {
