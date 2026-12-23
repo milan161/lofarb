@@ -19,6 +19,8 @@ from services.runtime_helpers import (
     holding_kind_of_fund as _holding_kind_of_fund,
 )
 from core.arm_proxy import arm_api_via_ssh as _arm_api_via_ssh, is_arm as _is_arm
+# 涉密：原油 HRV 估值封装在 holding_valuation/（.gitignore 忽略，不进开源仓）
+from holding_valuation.hedge_rt_val import calc_hedge_rt_val
 
 logger = logging.getLogger("ArbTest")
 router = APIRouter()
@@ -65,9 +67,54 @@ def _oil_holding_rt_display(code: str) -> dict:
         hit = _oil_hr_cache.get(code)
         if hit and now - hit[0] < _OIL_HR_TTL_S:
             return dict(hit[1])
-    data = get_container().holding_service.get_realtime_valuation(
-        code, cl_fetcher=_cl_fetch_display)
+    hs = get_container().holding_service
+    data = hs.get_realtime_valuation(code, cl_fetcher=_cl_fetch_display)
     if isinstance(data, dict) and data.get("status") in ("ok", "partial"):
+        # [2026-12-23 东哥拍板·路线2] 原油三只主展示切纯单月 CL 实盘对冲估值；
+        #   hrv_leg 一族原样保留，仅供 8000 基金详情卡片「HRV逐腿参考」列。
+        if code in OIL_RT_FUNDS:
+            try:
+                hr = calc_hedge_rt_val(hs, code, contract=data.get("selected_contract"))
+                if hr.get("status") == "ok":
+                    sm = hr["selected_contract"]
+                    data["hedge_rt_safe"] = hr["safe"]
+                    data["hedge_rt_peg"] = hr["peg"]
+                    data["hedge_rt_last"] = hr["last"]
+                    data["hedge_rt_selected_contract"] = sm
+                    data["hedge_rt_cl_bid"] = hr["cl_bid"]
+                    data["hedge_rt_cl_ask"] = hr["cl_ask"]
+                    base_nav = data.get("base_nav")
+                    if base_nav and hr["safe"] > 0:
+                        data["hedge_rt_change"] = hr["safe"] / float(base_nav) - 1.0
+                    lof_bid = lof_ask = None
+                    mds = getattr(hs, "market_data_service", None)
+                    if mds:
+                        q = mds.get_realtime_quote(code) or {}
+
+                        def _lv(v):
+                            if isinstance(v, (list, tuple)) and v:
+                                try:
+                                    return float(v[0]) if v[0] not in (None, "", "-") else 0.0
+                                except (TypeError, ValueError):
+                                    return 0.0
+                            try:
+                                return float(v) if v else 0.0
+                            except (TypeError, ValueError):
+                                return 0.0
+
+                        lof_bid, lof_ask = _lv(q.get("bid")) or None, _lv(q.get("ask")) or None
+                    c_sel = (data.get("contracts") or {}).get(sm) or {}
+                    lof_price = c_sel.get("lof_price") or data.get("lof_price")
+                    lof_bid = lof_bid or lof_price
+                    lof_ask = lof_ask or lof_price
+                    if lof_ask and lof_ask > 0:
+                        data["hedge_rt_open_premium"] = round((lof_ask / hr["safe"] - 1) * 100, 3)
+                    if lof_bid and lof_bid > 0:
+                        data["hedge_rt_close_premium"] = round((lof_bid / hr["peg"] - 1) * 100, 3)
+                    if lof_price and lof_price > 0:
+                        data["hedge_rt_premium"] = round((lof_price / hr["safe"] - 1) * 100, 3)
+            except Exception as e:
+                logger.warning(f"[{code}] hedge_rt 展示估值附加失败（保留 hrv_leg 参考）: {e}")
         with _oil_hr_lock:
             if len(_oil_hr_cache) > 16:
                 _oil_hr_cache.clear()
