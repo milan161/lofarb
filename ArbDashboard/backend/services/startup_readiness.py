@@ -293,6 +293,79 @@ def _check_arm_intraday_synced(db_path: str, expected: Optional[str]) -> Dict[st
         return _item("arm_intraday_synced", "数据", label, "advisory", False,
                      f"查库失败: {e}", hint, blocking=False)
 
+# [2026-12-24 东哥定] 启动门禁重点显示：HRV vs 官方NAV 日误差自动校验。
+#   规则与 8001 /api/arb_radar/hrv_nav_check 一致：oil_hrv_daily 最近两个连续有 NAV 的
+#   交易日，若 HRV@CL 或 HRV@CL+BZ 的 |误差| 都 > 0.5% ⇒ 告警（advisory 不拦进入，但顶部红条）。
+#   连续 = 两行日历间隔 ≤ 4 天；只看最新连续段，不报旧闻；单日超限在 detail 里标出但不告警。
+def _check_hrv_nav_error(db_path: str, trading_day: bool) -> Dict[str, Any]:
+    label = "HRV vs 官方NAV 日误差（连续2天>±0.5%）"
+    threshold, consecutive, max_gap = 0.5, 2, 4
+    codes = _oil_fund_codes(db_path)
+    names = {"501018": "南方原油", "160723": "嘉实原油", "161129": "易方达原油"}
+    hint = ("HRV 连续 2 天偏离官方 NAV 超 ±0.5%：先核对估值口径与篮子（8000 持仓穿透 "
+            "HSV/HRV 误差表），开新仓前把折价安全垫留足或暂缓；不要直接改公式。")
+    try:
+        from datetime import date as _date
+
+        def _gap(d_new, d_old):
+            try:
+                return (_date.fromisoformat(str(d_new)) - _date.fromisoformat(str(d_old))).days
+            except Exception:
+                return None
+
+        breached_any: List[str] = []
+        details: List[str] = []
+        single_any = False
+        for code in codes:
+            rows = _query(
+                db_path,
+                "SELECT date, hrv_err_pct, hrv_bz_err_pct FROM oil_hrv_daily "
+                "WHERE fund_code=? AND (hrv_err_pct IS NOT NULL OR hrv_bz_err_pct IS NOT NULL) "
+                "ORDER BY date DESC LIMIT 12", (code,))
+            rows = [{"date": r[0], "hrv_err_pct": r[1], "hrv_bz_err_pct": r[2]} for r in rows]
+            fund_breach = []
+            for key, mlabel in (("hrv_err_pct", "HRV@CL"), ("hrv_bz_err_pct", "HRV@CL+BZ")):
+                pts = [(str(r["date"]), float(r[key])) for r in rows if r.get(key) is not None]
+                streak, prev_d = [], None
+                for d, v in pts:
+                    if abs(v) <= threshold:
+                        break
+                    if prev_d is not None:
+                        g = _gap(prev_d, d)
+                        if g is None or g > max_gap:
+                            break
+                    streak.append((d, v))
+                    prev_d = d
+                if len(streak) >= consecutive:
+                    ds = "、".join(f"{d[5:]} {v:+.2f}%" for d, v in streak[:consecutive])
+                    fund_breach.append(f"{mlabel} 连续{consecutive}天超±{threshold}%：{ds}")
+            nm = names.get(code, code)
+            if fund_breach:
+                breached_any.append(f"{code} {nm}")
+                details.append(f"{code} {nm}：" + "；".join(fund_breach))
+            elif rows:
+                r0 = rows[0]
+                e0 = r0.get("hrv_err_pct")
+                b0 = r0.get("hrv_bz_err_pct")
+                fmt = lambda x: "—" if x is None else f"{float(x):+.2f}%"
+                line = f"{code} 最新 {str(r0['date'])[5:]} HRV@CL {fmt(e0)} / BZ {fmt(b0)}"
+                if e0 is not None and abs(float(e0)) > threshold:
+                    line += "（单日超限，未连续2天）"
+                    single_any = True
+                details.append(line)
+        if breached_any:
+            return _item("hrv_nav_err", "数据", label, "advisory", False,
+                         "；".join(details), hint, blocking=False)
+        # 单日超限不触发告警（规则需连续2天），但门禁给黄灯提醒而不是绿灯通过
+        return _item("hrv_nav_err", "数据", label, "advisory", None if single_any else True,
+                     "；".join(details) if details else "oil_hrv_daily 暂无有 NAV 的误差行",
+                     "单日超限未达连续2天，留意明日是否继续偏离" if single_any else "",
+                     blocking=False)
+    except Exception as e:  # noqa: BLE001
+        return _item("hrv_nav_err", "数据", label, "advisory", None,
+                     f"查库失败: {e}", hint, blocking=False)
+
+
 def collect(container=None, now: Optional[datetime] = None,
             db_path: Optional[str] = None,
             probes: Optional[Dict[str, bool]] = None) -> Dict[str, Any]:
@@ -358,6 +431,7 @@ def collect(container=None, now: Optional[datetime] = None,
     items.append(_check_woody_today(db_path, today, trading_day))
     items.append(_check_fx_today(db_path, today, trading_day))
     items.append(_check_arm_intraday_synced(db_path, expected))
+    items.append(_check_hrv_nav_error(db_path, trading_day))
 
     # ── 其他（提示，不拦）──
     items.append(_item(

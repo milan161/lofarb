@@ -20,6 +20,13 @@
         后端 8000 尚未响应（{{ error }}）—— 正在自动重试…（若刚开机，请等后端窗口启动完成）
       </div>
 
+      <!-- [2026-12-24 东哥定] HRV vs 官方NAV 日误差预警：连续 2 天超 ±0.5% 顶部重点显示 -->
+      <div v-if="hrvAlertItem" class="banner hrv-alert">
+        <div style="font-weight:700;margin-bottom:2px;">⚠️ HRV 估值偏差预警：连续 2 天 |HRV/NAV−1| &gt; 0.5%</div>
+        <div>{{ hrvAlertItem.detail }}</div>
+        <div v-if="hrvAlertItem.hint" style="margin-top:3px;">{{ hrvAlertItem.hint }}</div>
+      </div>
+
       <!-- 检查项分组 -->
       <div v-for="g in groups" :key="g.name" class="group">
         <div class="group-title">{{ g.name }}</div>
@@ -158,6 +165,9 @@ const groups = computed(() => {
   if (rest.length) out.push({ name: '其他', items: rest })
   return out
 })
+
+const hrvAlertItem = computed(() =>
+  (data.value?.items || []).find((it) => it.key === 'hrv_nav_err' && it.ok === false) || null)
 
 const badgeText = computed(() => {
   if (!data.value) return '连接中'
@@ -372,6 +382,14 @@ onBeforeUnmount(() => {
   background: var(--co-up-soft);
   color: var(--co-up);
   border: 1px solid var(--co-up);
+}
+/* [2026-12-24 东哥定] HRV vs 官方NAV 日误差预警：门禁顶部重点显示（红条） */
+.banner.hrv-alert {
+  background: #fff7ed;
+  color: #b91c1c;
+  border: 1px solid #fdba74;
+  border-left: 4px solid #dc2626;
+  font-size: 12.5px;
 }
 .group {
   margin-top: 14px;
