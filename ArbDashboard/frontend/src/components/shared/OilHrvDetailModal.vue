@@ -81,6 +81,51 @@
         <b>CL {{ frontMonth }}</b> 无任何腿持有、到期即滚，只作曲线锚点与对照。
       </div>
 
+      <!-- [2026-12-24 东哥定] 估值篮子逐腿（hrv_leg_legs）从 8001 雷达首页卡片移入本弹窗（8001 雷达「核对」传 show-legs） -->
+      <template v-if="showLegs">
+        <div style="font-size: 13px; font-weight: bold; margin: 8px 0 4px;">
+          估值篮子逐腿（8000 穿透 hrv_leg_legs · 实时）
+          <span style="font-size: 11px; font-weight: normal; color: #8f9d90;"> · 基准价 = 基准日冻结价（{{ hedgeMonth || '对冲月' }} 腿取 1130 冻点），现价 = 实时价；随本弹窗每 20 秒刷新</span>
+        </div>
+        <div v-if="legs.length" style="overflow-x: auto;">
+          <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 6px;">
+            <thead>
+              <tr style="background: #eff6ff; color: #1e40af; font-size: 12px;">
+                <th style="padding: 7px 8px; text-align: left; white-space: nowrap;">腿</th>
+                <th style="padding: 7px 8px; text-align: right; white-space: nowrap;">月</th>
+                <th style="padding: 7px 8px; text-align: center; white-space: nowrap;">源</th>
+                <th style="padding: 7px 8px; text-align: center; white-space: nowrap;">价格源</th>
+                <th style="padding: 7px 8px; text-align: right; white-space: nowrap;">基准价</th>
+                <th style="padding: 7px 8px; text-align: right; white-space: nowrap;">现价</th>
+                <th style="padding: 7px 8px; text-align: right; white-space: nowrap;">涨跌</th>
+                <th style="padding: 7px 8px; text-align: right; white-space: nowrap;" title="该腿在所属 ETF 内的持仓占比（share）">权重</th>
+                <th style="padding: 7px 8px; text-align: center; white-space: nowrap;">状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(l, i) in legs" :key="i" style="border-bottom: 1px solid #eff6ff;">
+                <td style="padding: 6px 8px; font-family: var(--co-font-mono, monospace); font-weight: bold; color: #1e40af; white-space: nowrap;">{{ l.symbol }}</td>
+                <td style="padding: 6px 8px; text-align: right; font-family: var(--co-font-mono, monospace); white-space: nowrap;">{{ l.month }}</td>
+                <td style="padding: 6px 8px; text-align: center; font-family: var(--co-font-mono, monospace); white-space: nowrap;">{{ l.src }}</td>
+                <td style="padding: 6px 8px; text-align: center; font-family: var(--co-font-mono, monospace); white-space: nowrap;">{{ l.price_src }}</td>
+                <td style="padding: 6px 8px; text-align: right; font-family: var(--co-font-mono, monospace); white-space: nowrap;">{{ l.base_price != null ? Number(l.base_price).toFixed(3) : '-' }}</td>
+                <td style="padding: 6px 8px; text-align: right; font-family: var(--co-font-mono, monospace); white-space: nowrap;">{{ l.now_price != null ? Number(l.now_price).toFixed(3) : '-' }}</td>
+                <td style="padding: 6px 8px; text-align: right; font-family: var(--co-font-mono, monospace); font-weight: bold; white-space: nowrap;"
+                    :style="{ color: l.chg_pct == null ? '#64748b' : (Number(l.chg_pct) >= 0 ? '#dc2626' : '#16a34a') }">
+                  {{ l.chg_pct == null ? '-' : ((Number(l.chg_pct) >= 0 ? '+' : '') + Number(l.chg_pct).toFixed(2) + '%') }}
+                </td>
+                <td style="padding: 6px 8px; text-align: right; font-family: var(--co-font-mono, monospace); white-space: nowrap;">{{ l.share != null ? Number(l.share).toFixed(2) : '-' }}</td>
+                <td style="padding: 6px 8px; text-align: center; font-family: var(--co-font-mono, monospace); color: #64748b; white-space: nowrap;">{{ l.status }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else style="font-size: 12px; color: #94a3b8; margin-bottom: 8px;">该基金暂无逐腿篮子（hrv_leg_legs 未就绪）</div>
+        <div style="font-size: 11px; color: #8f9d90; line-height: 1.7; margin-bottom: 10px;">
+          读法：V 是整只基金一篮子资产加权估值（上面这些腿加权），H 只是对冲合约 {{ hedgeMonth || '本月合约' }} 一个价格。油价波动时各腿跌幅不同（Brent 腿、WTI 多个月份各有涨跌），加总 V 的涨跌 ≠ H 的涨跌，差额就是「V−H 基差」（H 的误差，与套利直接相关）；「BZ−CL 误差」= Brent 腿涨跌 − 同月 WTI 腿涨跌。
+        </div>
+      </template>
+
       <!-- 全合约对比表 -->
       <NTable :single-line="false" size="small" style="margin-bottom: 8px;">
         <thead>
@@ -342,7 +387,9 @@ const props = withDefaults(defineProps<{
   showSyncAction?: boolean
   /** 8000=true 显示「底层 ETF 穿透」两表；8001=false */
   showPenetration?: boolean
-}>(), { showSyncAction: false, showPenetration: false })
+  /** 8001 雷达「核对」=true 显示「估值篮子逐腿 hrv_leg_legs」表；默认 false */
+  showLegs?: boolean
+}>(), { showSyncAction: false, showPenetration: false, showLegs: false })
 
 const emit = defineEmits<{
   (e: 'update:show', v: boolean): void
@@ -432,6 +479,11 @@ const hedgeMonthWeight = computed<number | null>(() => {
 const frontMonth = computed<string>(() => contractKeys.value[0] || '')
 const cData = (k: string): HrvContract | null => cDataOf(valuation.value, isIndia.value, k)
 const firstContract = computed(() => firstContractOf(valuation.value, isIndia.value))
+// [2026-12-24 东哥定] 估值篮子逐腿（仅 showLegs 时渲染）
+const legs = computed<any[]>(() => {
+  const arr = valuation.value?.hrv_leg_legs
+  return Array.isArray(arr) ? arr : []
+})
 // [2026-12-06 东哥需求] BZ（Brent 近月连续）冻点：后端按基准日取，三只原油基金篮子均含
 // Brent 腿（BNO/BRNT/BRNG）故恒显示该列；无数据显 -，不代填 CL。印度基金不显示。
 const bzPoints = computed(() => firstContract.value?.bz_freeze_points || null)
