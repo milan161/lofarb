@@ -277,7 +277,7 @@ def sync_missing_history_dates(fund_codes=None):
         return {'status': 'error', 'message': str(e)}
 
 
-def _arm_dates_by_fund(fund_codes):
+def _arm_dates_by_fund(fund_codes, include_today=False):
     """[2026-12-22 重构] 一次 ssh 查回「每只基金各自」在 ARM 端有分钟数据的历史日期。
 
     与 _arm_history_dates（全局日期并集）的本质区别：
@@ -285,18 +285,24 @@ def _arm_dates_by_fund(fund_codes):
       假缺失日（其实 ARM 端该基金那些日根本没数据）→ 日志虚报「补 46 日」、且 ssh 白拉。
     - 本函数：GROUP BY fund_code，返回 {code: [该基金自己的日期…]}，缺失判断只用基金自己的日期。
 
-    排除今天（date < today），与 _arm_history_dates 同规。返回 dict[str, list[str]]（升序）。"""
+    默认排除今天（date < today），与 _arm_history_dates 同规；
+    include_today=True 仅供盘后手动同步按钮使用（[2026-12-24 东哥定] 当天数据也要提前拉回本机，
+    否则次日启动仍要补「昨天」⇒ 省不了开盘前 1-2 分钟）。
+    返回 dict[str, list[str]]（升序）。"""
     today = datetime.now().strftime('%Y-%m-%d')
     codes_arg = ','.join(fund_codes)
+    where = ('WHERE fund_code IN ("+ph+")' if include_today
+             else 'WHERE date<? AND fund_code IN ("+ph+")')
+    params = ('codes' if include_today else '["' + today + '"]+codes')
     remote = (
         "python3 -c '"
         "import sys,sqlite3;"
         'codes="' + codes_arg + '".split(",");'
         'c=sqlite3.connect("' + ARM_REMOTE_DB + '");'
         'ph=",".join("?"*len(codes));'
-        'q="SELECT fund_code,date FROM fund_intraday_quotes WHERE date<? AND fund_code IN ("+ph+") GROUP BY fund_code,date ORDER BY fund_code,date";'
+        'q="SELECT fund_code,date FROM fund_intraday_quotes ' + where + ' GROUP BY fund_code,date ORDER BY fund_code,date";'
         'w=sys.stdout.write;'
-        '[w(r[0]+","+r[1]+chr(10)) for r in c.execute(q,["' + today + '"]+codes)]'
+        '[w(r[0]+","+r[1]+chr(10)) for r in c.execute(q,' + params + ')]'
         "'"
     )
     proc = subprocess.run(['ssh', 'arm', remote], capture_output=True, text=True, timeout=_SSH_TIMEOUT)
@@ -313,20 +319,30 @@ def _arm_dates_by_fund(fund_codes):
     return out
 
 
-def sync_funds_recent_days(fund_codes, days):
+def sync_funds_recent_days(fund_codes, days, include_today=False, arm_by_fund=None):
     """[2026-12-22 东哥定 B 方案] 批量版：一次 ssh 查分基金日期 → 各按自己日期算缺失 →
     一次 ssh 拉回全部基金的所有缺失日 → 分开 INSERT OR IGNORE。
 
-    语义与单基金版完全一致（排除今天、幂等、不删不覆盖），但：
+    语义与单基金版完全一致（默认排除今天、幂等、不删不覆盖），但：
     - ssh 从「24 只 × 2 次 ≈ 48 次」降到「固定 2 次」；
     - 缺失判断用各基金自己的 ARM 日期，不再虚报「补 46 日」。
+
+    include_today=True 仅供盘后手动同步按钮（见 sync_arm_intraday_after_close）；
+    启动脚本 sync_arm_intraday_startup.py 保持默认 False，行为零变化。
+
+    arm_by_fund: 可选，复用 probe_arm_intraday() 已探测到的 ARM 日期字典，
+    跳过 ssh #1（[2026-12-24] 对齐 ETFarb「复用探测结果，不重复 SSH」）。
 
     返回 dict(code -> {status, updated, dates, message})，另含 '_summary' 汇总。失败不抛异常。"""
     codes = list(dict.fromkeys(fund_codes or ARM_SYNC_FUNDS))  # 去重保序
     days = max(1, min(int(days or 1), 120))
     res = {c: {'status': 'ok', 'updated': 0, 'dates': [], 'message': ''} for c in codes}
     try:
-        arm_by_fund = _arm_dates_by_fund(codes)          # ssh #1：每基金自己的 ARM 日期
+        if arm_by_fund is None:
+            arm_by_fund = _arm_dates_by_fund(codes, include_today=include_today)  # ssh #1：每基金自己的 ARM 日期
+            ssh_probe_n = 1
+        else:
+            ssh_probe_n = 0  # 复用弹窗第一步探测结果，不重复 ssh
         local_by_fund = {}
         conn = sqlite3.connect(LOCAL_DB)
         try:
@@ -352,7 +368,7 @@ def sync_funds_recent_days(fund_codes, days):
                 res[code]['message'] = '本基金最近日期无缺失'
 
         if not all_missing:
-            res['_summary'] = {'funds': len(codes), 'ssh': 1, 'rows': 0, 'missing_days': 0}
+            res['_summary'] = {'funds': len(codes), 'ssh': ssh_probe_n, 'rows': 0, 'missing_days': 0}
             return res
 
         rows = _fetch_from_arm_multi(codes, all_missing)    # ssh #2：一次拉回全部基金全部缺失日
@@ -360,7 +376,8 @@ def sync_funds_recent_days(fund_codes, days):
             for code in codes:
                 if res[code]['dates']:
                     res[code]['message'] = 'ARM 缺失日期无数据'
-            res['_summary'] = {'funds': len(codes), 'ssh': 2, 'rows': 0, 'missing_days': len(all_missing)}
+            res['_summary'] = {'funds': len(codes), 'ssh': ssh_probe_n + 1,
+                               'rows': 0, 'missing_days': len(all_missing)}
             return res
 
         now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -391,7 +408,8 @@ def sync_funds_recent_days(fund_codes, days):
         for code in codes:
             if res[code]['dates']:
                 res[code]['message'] = f'本基金补 {len(res[code]["dates"])} 日 {res[code]["updated"]} 条'
-        res['_summary'] = {'funds': len(codes), 'ssh': 2, 'rows': ins, 'missing_days': len(all_missing)}
+        res['_summary'] = {'funds': len(codes), 'ssh': ssh_probe_n + 1,
+                           'rows': ins, 'missing_days': len(all_missing)}
         return res
     except Exception as e:
         for code in codes:
@@ -399,6 +417,98 @@ def sync_funds_recent_days(fund_codes, days):
             res[code]['message'] = str(e)
         res['_summary'] = {'funds': len(codes), 'ssh': '?', 'rows': 0, 'error': str(e)}
         return res
+
+
+# [2026-12-24 东哥定] 弹窗第一步 SSH 探测结果短时缓存（复用探测结果，第二步不重复 SSH）。
+# 对齐 ETFarb broad_db_sync.py 的「probe 复用」口径；单次探测结果 180s 内有效。
+_probe_cache = {}
+_PROBE_TTL_SEC = 180
+
+
+def probe_arm_intraday():
+    """[2026-12-24 东哥定] 弹窗第一步：单次 SSH 探测 ARM 可达性 + 分钟采样日期。
+
+    绝不静默重试（单次 ssh 超时 _SSH_TIMEOUT=60s）：ssh 失败如实回报，
+    由用户决定是否再点「重试」（对齐 ETFarb 交互）。
+    成功时把每只基金的 ARM 日期字典缓存到 _probe_cache，供第二步复用、不重复 ssh。"""
+    t0 = time.monotonic()
+    try:
+        arm_by_fund = _arm_dates_by_fund(ARM_SYNC_FUNDS, include_today=True)
+    except Exception as e:  # noqa: BLE001
+        return {'ssh_ok': False, 'ms': int((time.monotonic() - t0) * 1000),
+                'remote': {}, 'probe_id': '', 'error': str(e)[:300]}
+    all_dates = [d for ds in arm_by_fund.values() for d in ds]
+    remote = {
+        'latest_date': max(all_dates) if all_dates else '—',
+        'funds': len(arm_by_fund),
+        'dates_total': len(set(all_dates)),
+    }
+    probe_id = __import__('uuid').uuid4().hex[:12]
+    now = time.monotonic()
+    for k in list(_probe_cache):
+        if now - _probe_cache[k]['ts'] > _PROBE_TTL_SEC:
+            _probe_cache.pop(k, None)
+    _probe_cache[probe_id] = {'ts': now, 'arm_by_fund': arm_by_fund, 'remote': remote}
+    return {'ssh_ok': True, 'ms': int((time.monotonic() - t0) * 1000),
+            'remote': remote, 'probe_id': probe_id, 'error': ''}
+
+
+def _local_intraday_summary():
+    """本地分钟采样的最新日期与覆盖基金数，供弹窗结论展示。"""
+    try:
+        conn = sqlite3.connect(LOCAL_DB)
+        try:
+            row = conn.execute(
+                'SELECT MAX(date), COUNT(DISTINCT fund_code) FROM fund_intraday_quotes'
+            ).fetchone()
+            return {'latest_date': row[0] or '—', 'funds': row[1] or 0}
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return {'latest_date': '—', 'funds': 0}
+
+
+def sync_arm_intraday_after_close(days=120, probe_id=None):
+    """[2026-12-24 东哥定] 弹窗第二步：把 ARM 最近 N 个交易日【含当天】分钟线补回本机。
+
+    probe_id 命中第一步探测缓存 ⇒ 复用 ARM 日期字典，跳过 ssh #1（仅拉缺口时 1 次 ssh）；
+    未命中则自行查一次。与启动期 sync_arm_intraday_startup.py 复用同一套差集实现，
+    唯一区别 include_today=True：盘后提前把当天拉回，次日启动 [1.2/3] 差集为空。
+
+    返回 dict(ok, synced, up_to_date, rows, missing_days, ssh, elapsed_sec, reason, remote, local)，
+    区分「已是最新 / 已更新 / 失败」三种结果，绝不抛异常。"""
+    t0 = time.monotonic()
+    try:
+        cached = _probe_cache.get(probe_id) if probe_id else None
+        if cached and time.monotonic() - cached['ts'] <= _PROBE_TTL_SEC:
+            arm_by_fund = cached['arm_by_fund']
+            remote = cached['remote']
+        else:
+            arm_by_fund = None
+            remote = None
+        res = sync_funds_recent_days(ARM_SYNC_FUNDS, days, include_today=True,
+                                     arm_by_fund=arm_by_fund)
+        s = res.get('_summary', {})
+        err = s.get('error')
+        rows = s.get('rows', 0)
+        missing_days = s.get('missing_days', 0)
+        local = _local_intraday_summary()
+        base = {
+            'ok': not bool(err), 'rows': rows, 'missing_days': missing_days,
+            'ssh': s.get('ssh', '?'), 'elapsed_sec': round(time.monotonic() - t0, 1),
+            'remote': remote or {}, 'local': local,
+        }
+        if err:
+            return {**base, 'synced': False, 'up_to_date': False, 'reason': str(err)}
+        if rows:
+            return {**base, 'synced': True, 'up_to_date': False,
+                    'reason': f'已补齐 {missing_days} 个缺失日、{rows} 条分钟线'}
+        return {**base, 'synced': False, 'up_to_date': True,
+                'reason': '本地已是最新，无需补数'}
+    except Exception as e:  # noqa: BLE001
+        return {'ok': False, 'synced': False, 'up_to_date': False, 'rows': 0,
+                'missing_days': 0, 'ssh': '?', 'elapsed_sec': round(time.monotonic() - t0, 1),
+                'reason': str(e), 'remote': {}, 'local': _local_intraday_summary()}
 
 
 def sync_fund_recent_days(fund_code, days):

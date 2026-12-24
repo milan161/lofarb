@@ -857,6 +857,15 @@ class IntradaySamplerService:
             time_str = now.strftime('%H:%M')
             # [2026-12-08] 幂等确保 woody 三列存在（本机+ARM 各自执行，不动公共建表）
             self._ensure_woody_cols()
+            # [2026-12-23 东哥拍板 B] 每分钟跳过汇总：此前 price<=0 / 各估值分支返回 None
+            # 全是静默 continue，12-22 富途重连断供后无任何日志能定位「哪几只、哪一分钟、
+            # 因何跳过」，只能事后反推分钟表。这里按原因收集本轮跳过清单，轮末打一行 INFO
+            # 汇总（有跳过才输出明细，全写入只打一行总量），日志可观测、不刷屏。
+            skips: dict[str, list[str]] = {}
+
+            def _skip(reason: str, code) -> None:
+                skips.setdefault(reason, []).append(str(code))
+
             conn = self.db._get_conn()
             try:
                 cursor = conn.cursor()
@@ -868,6 +877,7 @@ class IntradaySamplerService:
                     # [2026-08-24] 修复：LOF价格从lof_prices获取，不是current_etfs
                     price = self.lof_prices.get(code, {}).get('price', 0)
                     if price <= 0:
+                        _skip('LOF报价缺失', code)
                         continue
 
                     lof_ask = _scalar_level(self.lof_prices.get(code, {}).get('ask', 0))
@@ -879,21 +889,25 @@ class IntradaySamplerService:
                     if code in COMMODITY_CODES:
                         cm = self._sample_commodity(code, price, lof_bid, lof_ask)
                         if cm is None:
+                            _skip('商品估值不可用', code)
                             continue
                         rt_val, premium, open_premium, close_premium, etf_bid, etf_ask, off_val = cm
                     elif code in INDIA_CODES:
                         india = self._sample_india(code, price, lof_bid, lof_ask)
                         if india is None:
+                            _skip('印度HRV不可用', code)
                             continue
                         rt_val, premium, open_premium, close_premium, etf_bid, etf_ask, off_val = india
                     elif code in OIL_CODES:
                         oil = self._sample_oil(code, price, lof_bid, lof_ask)
                         if oil is None:
+                            _skip('原油HRV不可用', code)
                             continue
                         rt_val, premium, open_premium, close_premium, etf_bid, etf_ask = oil
                     elif code in JAPAN_NK_CODES:
                         jp = self._sample_japan(code, price, lof_bid, lof_ask)
                         if jp is None:
+                            _skip('日经估值不可用', code)
                             continue
                         rt_val, premium, open_premium, close_premium, etf_bid, etf_ask, off_val = jp
                     else:
@@ -902,6 +916,7 @@ class IntradaySamplerService:
                         current_fx = self.pick_fx(fund.get('rate_type'), fx_mid, fx_spot)
                         if current_fx is None:
                             logger.warning(f"[采样守卫] {code} 所需汇率缺失或为污染态，本分钟跳过")
+                            _skip('汇率缺失', code)
                             continue
                         # [AI-2026-09-22 第2步断源] 主标的改取 DB 篮子权重最大者（与计算口径一致）
                         portfolio = self._load_db_basket(code)
@@ -913,6 +928,7 @@ class IntradaySamplerService:
                         if _stale_syms:
                             logger.info(f"[采样] {code} 篮子成分 {','.join(_stale_syms)} "
                                         f"富途无报价（残档）→ 本分钟不落库（宁缺毋假）")
+                            _skip('篮子残档', code)
                             continue
                         # [2026-12-16 东哥拍板 C] 估值分母与砸单开/平**全部走实时盘口 bid/ask**，
                         #   不再用 ETF 成交价(last)当分母；且多腿基金**所有腿**都换盘口价，
@@ -936,6 +952,7 @@ class IntradaySamplerService:
                         # A 案：rt_val 分母 = 全腿 bid（与 open_premium 同源，消除 last 优先隐患）
                         res = self.calculator.calculate(fund, current_fx, etfs_bid)
                         if not (res and res.get('rt_val') and res['rt_val'] > 0):
+                            _skip('估值计算失败', code)
                             continue
                         rt_val = res['rt_val']
                         # [2026-12-16 东哥定] premium 列改①开仓砸单口径：分子用 LOF 卖一(ask)，
@@ -998,6 +1015,19 @@ class IntradaySamplerService:
                               lof_bid, lof_ask, etf_bid, etf_ask, off_val))
                     written += 1
                 conn.commit()
+                # [2026-12-23 东哥拍板 B] 每分钟跳过汇总：把静默 continue 变成一行可检索日志
+                skipped = sum(len(cs) for cs in skips.values())
+                if skipped:
+                    detail = "；".join(
+                        f"{reason} {len(cs)}只({','.join(cs[:6])}{'...' if len(cs) > 6 else ''})"
+                        for reason, cs in skips.items()
+                    )
+                    logger.info(
+                        f"📊 [采样汇总] {time_str} 写入 {written}/{len(funds_to_sample)} "
+                        f"跳过 {skipped}：{detail}"
+                    )
+                else:
+                    logger.info(f"📊 [采样汇总] {time_str} 写入 {written}/{len(funds_to_sample)}，无跳过")
                 # [A-守卫] 整轮写库守卫：有基金要采却 0 行 → 取价/估值全断，盲窗！
                 if len(funds_to_sample) > 0 and written == 0:
                     logger.warning(f"⚠️ [采样守卫] 本轮意图采样 {len(funds_to_sample)} 只基金但 0 行写入，疑似行情源/FX/估值链路静默失败")
