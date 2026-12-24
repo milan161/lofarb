@@ -30,7 +30,7 @@ import socket
 import sqlite3
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("ArbTest")
@@ -294,73 +294,160 @@ def _check_arm_intraday_synced(db_path: str, expected: Optional[str]) -> Dict[st
                      f"查库失败: {e}", hint, blocking=False)
 
 # [2026-12-24 东哥定] 启动门禁重点显示：HRV vs 官方NAV 日误差自动校验。
-#   规则与 8001 /api/arb_radar/hrv_nav_check 一致：oil_hrv_daily 最近两个连续有 NAV 的
-#   交易日，若 HRV@CL 或 HRV@CL+BZ 的 |误差| 都 > 0.5% ⇒ 告警（advisory 不拦进入，但顶部红条）。
-#   连续 = 两行日历间隔 ≤ 4 天；只看最新连续段，不报旧闻；单日超限在 detail 里标出但不告警。
-def _check_hrv_nav_error(db_path: str, trading_day: bool) -> Dict[str, Any]:
+#   🔴 口径 = 8000 持仓穿透表同一把尺：HRV@CL2702（hrv_hm_err_pct，实盘对冲月 B 口径）
+#      与 HRV@CL+BZ真实月（hrv_m_err_pct）。
+#   不要用 oil_hrv_daily.hrv_err_pct / hrv_bz_err_pct：那是旧「近月 CL」口径（CL2701 已过期），
+#   12-22 会显示 −2.53% 的假偏差（真实 HRV@CL2702 只有 +0.26%）。
+#   规则：最近两个连续有 NAV 的交易日（间隔 ≤4 天），任一列 |误差| 都 > 0.5% ⇒ 告警。
+_HRV_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_HRV_LOCK = threading.Lock()
+HRV_CACHE_TTL = 600.0
+HRV_THRESHOLD = 0.5
+HRV_CONSECUTIVE = 2
+HRV_MAX_GAP = 4
+HRV_METRICS = (("hrv_hm_err_pct", "HRV@CL2702"), ("hrv_m_err_pct", "HRV@CL+BZ真实月"))
+_HRV_NAMES = {"501018": "南方原油", "160723": "嘉实原油", "161129": "易方达原油"}
+
+
+def _hrv_breach(rows, key, threshold, consecutive, max_gap):
+    from datetime import date as _date
+    pts = [(str(r["date"]), float(r[key])) for r in rows
+           if r.get(key) is not None and r.get("date")]
+    out, prev_d = [], None
+    for d, v in pts:
+        if abs(v) <= threshold:
+            break
+        if prev_d is not None:
+            try:
+                gap = (_date.fromisoformat(prev_d) - _date.fromisoformat(d)).days
+            except Exception:
+                break
+            if gap > max_gap:
+                break
+        out.append((d, v))
+        prev_d = d
+    return out[:consecutive] if len(out) >= consecutive else []
+
+
+def collect_hrv_nav(container=None, db_path: Optional[str] = None,
+                    threshold: float = HRV_THRESHOLD,
+                    consecutive: int = HRV_CONSECUTIVE, force: bool = False) -> Dict[str, Any]:
+    """HRV vs 官方NAV 日误差校验（与 8000 持仓穿透表同源：holding_service 现算，10 分钟缓存）。
+
+    8001 /api/arb_radar/hrv_nav_check 代理本结果；启动门禁也调用本函数。
+    """
+    if not force:
+        with _HRV_LOCK:
+            if _HRV_CACHE["data"] and (time.time() - _HRV_CACHE["ts"]) < HRV_CACHE_TTL:
+                return _HRV_CACHE["data"]
+    with _HRV_LOCK:
+        if not force and _HRV_CACHE["data"] and (time.time() - _HRV_CACHE["ts"]) < HRV_CACHE_TTL:
+            return _HRV_CACHE["data"]
+        codes = _oil_fund_codes(db_path) if db_path else list(_OIL_CODES_FALLBACK)
+        start = (datetime.now().date() - timedelta(days=20)).isoformat()
+        hs = getattr(container, "holding_service", None) if container is not None else None
+        funds: List[Dict[str, Any]] = []
+        any_alert, single_any = False, False
+        for code in codes:
+            rows: List[Dict[str, Any]] = []
+            src = ""
+            if hs is not None:
+                try:
+                    data = hs.get_local_static_valuation_rows(code, start) or {}
+                    rows = [{"date": r.get("date"),
+                             "hrv_hm_err_pct": r.get("hrv_hm_err_pct"),
+                             "hrv_m_err_pct": r.get("hrv_m_err_pct")}
+                            for r in (data.get("rows") or [])
+                            if r.get("official_nav") is not None]
+                    src = "holding_service"
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("[hrv_nav_check] %s 现算失败: %s", code, e)
+            if not rows and db_path:
+                try:
+                    raw = _query(db_path,
+                                 "SELECT date, hrv_hm_err_pct FROM oil_hrv_daily "
+                                 "WHERE fund_code=? AND hrv_hm_err_pct IS NOT NULL "
+                                 "ORDER BY date DESC LIMIT 12", (code,))
+                    rows = [{"date": r[0], "hrv_hm_err_pct": r[1], "hrv_m_err_pct": None}
+                            for r in raw]
+                    src = src or "oil_hrv_daily"
+                except Exception:
+                    rows = []
+            rows.sort(key=lambda r: str(r.get("date") or ""), reverse=True)
+            name = _HRV_NAMES.get(code, code)
+            breached = []
+            for key, label in HRV_METRICS:
+                st = _hrv_breach(rows, key, threshold, consecutive, HRV_MAX_GAP)
+                if st:
+                    breached.append({"metric": label,
+                                     "days": [{"date": d, "err_pct": round(v, 4)} for d, v in st]})
+            latest = rows[0] if rows else None
+            prev = rows[1] if len(rows) > 1 else None
+            single = False
+            if latest and not breached:
+                for key, _ in HRV_METRICS:
+                    if latest.get(key) is not None and abs(float(latest[key])) > threshold:
+                        single = True
+            if breached:
+                any_alert = True
+                parts = []
+                for b in breached:
+                    ds = "、".join(f"{x['date'][5:]} {x['err_pct']:+.2f}%" for x in b["days"])
+                    parts.append(f"{b['metric']} 连续{len(b['days'])}天超±{threshold}%：{ds}")
+                detail = f"{code} {name}：" + "；".join(parts)
+            elif latest:
+                fmt = lambda x: "—" if x is None else f"{float(x):+.2f}%"
+                detail = (f"{code} 最新 {str(latest['date'])[5:]} "
+                          f"HRV@CL2702 {fmt(latest.get('hrv_hm_err_pct'))} / "
+                          f"CL+BZ真实月 {fmt(latest.get('hrv_m_err_pct'))}")
+                if prev:
+                    detail += (f"；前一日 {str(prev['date'])[5:]} "
+                               f"{fmt(prev.get('hrv_hm_err_pct'))} / {fmt(prev.get('hrv_m_err_pct'))}")
+                if single:
+                    detail += "（单日超限，未连续2天）"
+                    single_any = True
+            else:
+                detail = f"{code} 暂无有 NAV 的误差行（{src or '无数据'}）"
+            funds.append({
+                "code": code, "name": name, "alert": bool(breached),
+                "breached": breached, "single_day_breach": single, "source": src,
+                "detail": detail,
+                "latest": {
+                    "date": latest.get("date") if latest else None,
+                    "hrv_hm_err_pct": latest.get("hrv_hm_err_pct") if latest else None,
+                    "hrv_m_err_pct": latest.get("hrv_m_err_pct") if latest else None,
+                } if latest else None,
+            })
+        alerts = [f for f in funds if f["alert"]]
+        message = (("HRV vs 官方NAV 日误差预警：" + "；".join(f["detail"] for f in alerts))
+                   if alerts else f"三只原油 HRV 近两日误差未连续超 ±{threshold}%（正常）")
+        out = {
+            "alert": bool(alerts), "single_day_breach": single_any,
+            "threshold": threshold, "consecutive": consecutive,
+            "funds": funds, "message": message,
+            "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _HRV_CACHE["ts"] = time.time()
+        _HRV_CACHE["data"] = out
+        return out
+
+
+def _check_hrv_nav_error(db_path: str, trading_day: bool,
+                         container=None) -> Dict[str, Any]:
     label = "HRV vs 官方NAV 日误差（连续2天>±0.5%）"
-    threshold, consecutive, max_gap = 0.5, 2, 4
-    codes = _oil_fund_codes(db_path)
-    names = {"501018": "南方原油", "160723": "嘉实原油", "161129": "易方达原油"}
     hint = ("HRV 连续 2 天偏离官方 NAV 超 ±0.5%：先核对估值口径与篮子（8000 持仓穿透 "
             "HSV/HRV 误差表），开新仓前把折价安全垫留足或暂缓；不要直接改公式。")
     try:
-        from datetime import date as _date
-
-        def _gap(d_new, d_old):
-            try:
-                return (_date.fromisoformat(str(d_new)) - _date.fromisoformat(str(d_old))).days
-            except Exception:
-                return None
-
-        breached_any: List[str] = []
-        details: List[str] = []
-        single_any = False
-        for code in codes:
-            rows = _query(
-                db_path,
-                "SELECT date, hrv_err_pct, hrv_bz_err_pct FROM oil_hrv_daily "
-                "WHERE fund_code=? AND (hrv_err_pct IS NOT NULL OR hrv_bz_err_pct IS NOT NULL) "
-                "ORDER BY date DESC LIMIT 12", (code,))
-            rows = [{"date": r[0], "hrv_err_pct": r[1], "hrv_bz_err_pct": r[2]} for r in rows]
-            fund_breach = []
-            for key, mlabel in (("hrv_err_pct", "HRV@CL"), ("hrv_bz_err_pct", "HRV@CL+BZ")):
-                pts = [(str(r["date"]), float(r[key])) for r in rows if r.get(key) is not None]
-                streak, prev_d = [], None
-                for d, v in pts:
-                    if abs(v) <= threshold:
-                        break
-                    if prev_d is not None:
-                        g = _gap(prev_d, d)
-                        if g is None or g > max_gap:
-                            break
-                    streak.append((d, v))
-                    prev_d = d
-                if len(streak) >= consecutive:
-                    ds = "、".join(f"{d[5:]} {v:+.2f}%" for d, v in streak[:consecutive])
-                    fund_breach.append(f"{mlabel} 连续{consecutive}天超±{threshold}%：{ds}")
-            nm = names.get(code, code)
-            if fund_breach:
-                breached_any.append(f"{code} {nm}")
-                details.append(f"{code} {nm}：" + "；".join(fund_breach))
-            elif rows:
-                r0 = rows[0]
-                e0 = r0.get("hrv_err_pct")
-                b0 = r0.get("hrv_bz_err_pct")
-                fmt = lambda x: "—" if x is None else f"{float(x):+.2f}%"
-                line = f"{code} 最新 {str(r0['date'])[5:]} HRV@CL {fmt(e0)} / BZ {fmt(b0)}"
-                if e0 is not None and abs(float(e0)) > threshold:
-                    line += "（单日超限，未连续2天）"
-                    single_any = True
-                details.append(line)
-        if breached_any:
+        res = collect_hrv_nav(container=container, db_path=db_path)
+        details = "；".join(f["detail"] for f in res.get("funds") or [])
+        if res.get("alert"):
             return _item("hrv_nav_err", "数据", label, "advisory", False,
-                         "；".join(details), hint, blocking=False)
-        # 单日超限不触发告警（规则需连续2天），但门禁给黄灯提醒而不是绿灯通过
-        return _item("hrv_nav_err", "数据", label, "advisory", None if single_any else True,
-                     "；".join(details) if details else "oil_hrv_daily 暂无有 NAV 的误差行",
-                     "单日超限未达连续2天，留意明日是否继续偏离" if single_any else "",
-                     blocking=False)
+                         details, hint, blocking=False)
+        if res.get("single_day_breach"):
+            return _item("hrv_nav_err", "数据", label, "advisory", None,
+                         details, "单日超限未达连续2天，留意明日是否继续偏离", blocking=False)
+        return _item("hrv_nav_err", "数据", label, "advisory", True,
+                     details or "暂无有 NAV 的误差行", "", blocking=False)
     except Exception as e:  # noqa: BLE001
         return _item("hrv_nav_err", "数据", label, "advisory", None,
                      f"查库失败: {e}", hint, blocking=False)
@@ -431,7 +518,7 @@ def collect(container=None, now: Optional[datetime] = None,
     items.append(_check_woody_today(db_path, today, trading_day))
     items.append(_check_fx_today(db_path, today, trading_day))
     items.append(_check_arm_intraday_synced(db_path, expected))
-    items.append(_check_hrv_nav_error(db_path, trading_day))
+    items.append(_check_hrv_nav_error(db_path, trading_day, container))
 
     # ── 其他（提示，不拦）──
     items.append(_item(

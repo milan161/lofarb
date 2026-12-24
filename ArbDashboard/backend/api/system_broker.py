@@ -472,6 +472,18 @@ def get_startup_readiness():
         return {"status": "error", "message": str(e), "data": None}
 
 
+@router.get("/api/system/hrv-nav-check")
+def get_hrv_nav_check():
+    """[2026-12-24 东哥定] HRV vs 官方NAV 日误差校验（8000 持仓穿透表同源口径：
+    HRV@CL2702 / HRV@CL+BZ真实月；10 分钟缓存）。8001 右下角提醒与启动门禁共用。"""
+    try:
+        from services import startup_readiness
+        return {"status": "ok", "data": startup_readiness.collect_hrv_nav(get_container())}
+    except Exception as e:
+        logger.warning(f"hrv-nav-check 失败: {e}")
+        return {"status": "error", "message": str(e), "data": None}
+
+
 @router.post("/api/system/startup-action")
 async def startup_action(request: Request):
     """门禁页两个手动按钮：action = morning（重跑清晨刷新）| pull_arm（立即从 ARM 拉 hsv/冻结价）。"""
