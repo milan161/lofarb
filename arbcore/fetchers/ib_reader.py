@@ -260,6 +260,12 @@ class IBReader(EWrapper, EClient):
         if threading.excepthook is not _ib_thread_excepthook:
             _ORIG_THREAD_EXCEPTHOOK = threading.excepthook
             threading.excepthook = _ib_thread_excepthook
+        # [2026-12-25] 登记到统一退出清理：Ctrl+C/重启 8000 时强制断开，防 IB 残留连接
+        try:
+            from arbcore.utils.ib_conn_registry import register as _ib_reg
+            _ib_reg(self, "ib_reader")
+        except Exception:
+            pass
 
     # ══════════════════════════════════════════════════════════════════════
     # [2026-12-09 东哥定] 原 `is_us_night_session()` 一函数担两义，已拆开。

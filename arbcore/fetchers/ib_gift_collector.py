@@ -337,6 +337,13 @@ def connect_collector():
                 except Exception as e:
                     silent_failures.note('arbcore.fetchers.ib_gift_collector.connect_collector', e)
                 continue
+            # [2026-12-25] 登记统一退出清理：Ctrl+C 时 daemon 线程 finally 不一定跑，
+            #   进程退出/atexit/SIGINT 由 registry 兜底 disconnect，防 IB 残留连接。
+            try:
+                from arbcore.utils.ib_conn_registry import register as _ib_reg
+                _ib_reg(c, "gift_ib")
+            except Exception:
+                pass
             return c
         else:
             # 所有端口都试过且未遇 326 ⇒ 网关没开/其它故障，不再换号

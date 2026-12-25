@@ -317,6 +317,13 @@ class MCLQuoteService:
                 self._mode = None
                 subs = list(self._subs.keys())
                 self._subs.clear()      # 重连后 reqId 需重新发，先清
+            # [2026-12-25] 登记统一退出清理：Ctrl+C/重启时 registry 兜底断开，
+            #   与本模块 atexit.stop() 双保险，防 IB 残留连接占 clientId。
+            try:
+                from arbcore.utils.ib_conn_registry import register as _ib_reg
+                _ib_reg(c, "mcl_quote")
+            except Exception:
+                pass
             self._reconnect_interval = 2.0  # 连上立即复位退避，网络恢复后秒级重连
             c.reqMarketDataType(1)      # LIVE（只认实时，回落 type3 会被拒）
             for contract in subs:

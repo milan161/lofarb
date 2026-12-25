@@ -66,6 +66,12 @@ def _print_data_source_banners():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting ArbTest Backend lifespan...")
+    # [2026-12-25] Ctrl+C 第一下就全量断 IB（ib_reader/gift/mcl），防 Gateway 残留连接
+    try:
+        from arbcore.utils.ib_conn_registry import install_exit_handlers as _ib_exit_hooks
+        _ib_exit_hooks()
+    except Exception as e:
+        logger.debug("[ib-registry] 安装退出钩子失败（忽略）: %s", e)
     # [2026-11-28 东哥定] 刷新统一持仓穿透实时估值清单（DB holding_kind 分组）
     try:
         _refresh_holding_rt_funds()
@@ -616,6 +622,12 @@ async def lifespan(app: FastAPI):
     # [AI-2026-08-03] 各调度器已改为 asyncio 任务（随进程退出自动回收），无需显式 shutdown
     # [AI-2026-10-09] 原冻结调度器已随冻结机制整体取消（见上方 4.6 注释）
     logger.info("🛠️ Shutting down ArbTest Backend...")
+    # [2026-12-25] 先全量断开 IB（ib_reader/gift/mcl 统一登记），防 Ctrl+C 残留连接
+    try:
+        from arbcore.utils.ib_conn_registry import disconnect_all as _ib_disc_all
+        _ib_disc_all("lifespan-shutdown")
+    except Exception as e:
+        logger.debug("[ib-registry] lifespan 断开异常（忽略）: %s", e)
     await get_container().dashboard_snapshot_service.stop()
     # [AI-2026-10-09] 本地分时采样已移除，无 sampler_service 可 stop（分时由 ARM 采集 → arm_sync_service 同步）
     # [AI-2026-10-09] auto_trade_runner / signal_detector 两个恒 None 死变量已删（见上方 import 块注释）
