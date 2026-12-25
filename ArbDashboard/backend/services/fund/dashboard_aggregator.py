@@ -29,6 +29,7 @@ from services.fund.http_clients import (
     _SinaForceIPv4Adapter, _sina_session, _HOLDING_NAME_LOCK, _HOLDING_NAME_CACHE,
     _sanitize_json_floats, _scalar_level, _tencent_symbol_code, _fetch_holding_names,
     _EX_LABEL, _ZNB_EX, _rt_blank_reason, _fund_requires_futu, _normalize_empty_symbol,
+    holiday_closed_exchanges,
 )
 from services.fund.yaml_registry import (
     _CONFIG_YAML_PATH, _FUNDS_WITH_SPOT_RATE, _FUNDS_SUB_CATEGORY,
@@ -2300,6 +2301,17 @@ class DashboardAggregatorMixin:
                 _rt_ri = _normalize_empty_symbol(fund.get('related_index', '') if hasattr(fund, 'get') else '')
                 if _rt_ri:
                     _rt_syms.add(_rt_ri)
+                # [2026-12-25 东哥拍板] 交易所假日门禁（覆盖主看板全部路径）：
+                #   篮子逐成分门禁只守 1956 分支，trade_etf 备用源(2145)与欧系期货(2117)
+                #   无假日判据；境外法定假日全天休市时富途仍返回昨收盘口且 is_stale=False，
+                #   导致昨收价冒充今日实时估值。统一按估值依赖标的所属交易所判当日休市，
+                #   命中即清空 rt_val / 溢价，下方统一标 target_closed（与持仓穿透「休」同源）。
+                _holiday_labels = holiday_closed_exchanges(_rt_syms)
+                if _holiday_labels:
+                    fund_dict['rt_val'] = None
+                    fund_dict['rt_premium'] = None
+                    fund_dict['si_premium'] = None
+                    logger.debug(f"[{code}] 交易所假日门禁命中（{'/'.join(_holiday_labels)}休市），清空实时估值")
                 _rt_st, _rt_txt = _rt_blank_reason(
                     _rt_syms, bool(metrics.get('rt_val')),
                     futu_off=(fund_dict.get('rt_unavailable') == 'FUTU'),
@@ -2331,6 +2343,10 @@ class DashboardAggregatorMixin:
                     if _stale_hit:
                         fund_dict['rt_status'] = 'futu_stale'
                         fund_dict['rt_status_text'] = '报价污染'
+                # 假日门禁状态优先于「缺行情 / 报价污染」；仅「暂取消订阅」保留用户主动操作的原因
+                if _holiday_labels and not bool(fund.get('paused', 0)):
+                    fund_dict['rt_status'] = 'target_closed'
+                    fund_dict['rt_status_text'] = '/'.join(_holiday_labels) + '休市'
                 # [2026-12-06] 商品 TAB（161226/159985）非交易日按「最近已收盘交易日」出参考估值：
                 #   值是真值、日期不是今天 ⇒ 状态降级为 asof，前端标「旧」+「截至 MM-DD」，
                 #   绝不与今日实时值混淆（11-27 白银事故同源纪律）。

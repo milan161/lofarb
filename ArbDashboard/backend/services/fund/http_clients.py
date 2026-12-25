@@ -167,6 +167,42 @@ def _symbol_base(symbol) -> str:
     return s
 
 
+def holiday_closed_exchanges(symbols, today=None) -> list:
+    """[2026-12-25 东哥拍板] 交易所假日门禁：返回该基金估值依赖标的中今日休市的交易所标签。
+
+    背景：圣诞等境外法定假日全天休市时，富途 OpenD 仍返回昨收静态盘口且 is_stale=False，
+    会绕过篮子逐成分门禁（trade_etf 备用源 / 欧系期货分支无假日判据），用昨收价冒充实时估值。
+    本函数独立于 has_rt_val，供主看板聚合层在出值后统一门禁；A股自身开市不参与判定。
+    日历异常时返回空列表（fail-open，不因门禁误杀正常盘中估值）。
+    """
+    import datetime as _dt
+    d = today or _dt.date.today()
+    try:
+        from arbcore.utils import market_calendar as _cal
+    except Exception:
+        return []
+    closed = []
+    for s in (symbols or []):
+        if not s or str(s).strip() in ('', '-'):
+            continue
+        try:
+            base = _symbol_base(s)
+            ex = _ZNB_EX.get(base.lower()) or _cal.symbol_to_exchange(base)
+        except Exception:
+            continue
+        if not ex or ex == 'A_SHARE':
+            continue
+        try:
+            is_open = _cal.is_trading_day(ex, d)
+        except Exception:
+            continue
+        if not is_open:
+            lab = _EX_LABEL.get(ex, ex)
+            if lab not in closed:
+                closed.append(lab)
+    return closed
+
+
 def _rt_blank_reason(symbols, has_rt_val: bool, futu_off: bool = False):
     """返回 (status, text)：解释「实时估值为什么是空白」。见上方口径注释。
 
