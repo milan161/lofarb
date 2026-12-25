@@ -201,6 +201,8 @@ class IBReader(EWrapper, EClient):
         self.on_ib_fill = None        # [AI-2026-08-15] 成交回执回调槽(精确每笔部分成交)：on_ib_fill(orderId, symbol, side, shares, price)
         self.on_ib_order_done = None   # [AI-2026-08-15] 订单终态回调(全成/已撤)：on_ib_order_done(orderId, status)
         self.order_status = {}         # orderId -> {status, filled, remaining, avgFillPrice}
+        self.order_errors = {}         # orderId -> {code, msg, ts} (异步拒单留痕，治假成功)
+        self._order_ack_events = {}    # orderId -> threading.Event (可选短窗回执确认)
 
         # [AI-2026-08-15] 历史成交查询（reqExecutions）隔离区：与实时成交回执(reqId=-1)严格区分，
         # 历史回执只进 buffer 收集，绝不喂 on_ib_fill（避免错误触发 monitor 对冲）。
@@ -578,6 +580,21 @@ class IBReader(EWrapper, EClient):
         while self._stale_watchdog_running:
             time.sleep(30)
             try:
+                # [2026-12-25 修] 先消费 EReader 回调线程异步投递的断连/重连请求：
+                # 原实现包在 `if self.connected and isConnected() and is_a_share_session():` 内，
+                # 但 error(504/1100) 置位 _need_disconnect 前已将 self.connected 置 False，导致该分支永远不执行。
+                if getattr(self, '_need_disconnect', False):
+                    self._need_disconnect = False
+                    self.disconnect_from_ib()
+                    continue
+                if getattr(self, '_need_reconnect', False):
+                    self._need_reconnect = False
+                    try:
+                        ok, msg = self.reconnect()
+                        logger.info(f"[IB] 异步自愈重连结果: ok={ok} {msg}")
+                    except Exception as e:
+                        logger.warning(f"[IB] 异步自愈重连异常: {e}")
+                    continue
                 # [AI-2026-08-05] 情况B：连接彻底断了(非"连着无tick")。隔夜数据农场掉线后，
                 # self.connected 变 False，原逻辑直接 continue 跳过 → 需手动点IB按钮。
                 # 改为：夜盘时段 + 未连接 + 冷却已过 → 自动重连，实现"隔夜断连早上自愈"。
@@ -606,19 +623,6 @@ class IBReader(EWrapper, EClient):
                 # 订阅时间 fallback（last_tick_time 为空时 min() 会崩溃）。
                 if self.connected and self.isConnected() and self.is_a_share_session():
                     now_ts = time.time()
-                    # 先处理 EReader 回调线程异步投递的断连/重连请求
-                    if getattr(self, '_need_disconnect', False):
-                        self._need_disconnect = False
-                        self.disconnect_from_ib()
-                        continue
-                    if getattr(self, '_need_reconnect', False):
-                        self._need_reconnect = False
-                        try:
-                            ok, msg = self.reconnect()
-                            logger.info(f"[IB] 异步自愈重连结果: ok={ok} {msg}")
-                        except Exception as e:
-                            logger.warning(f"[IB] 异步自愈重连异常: {e}")
-                        continue
                     # 仅当「整条连接」全部标的都无 tick 才判陈旧（用 max，不用 min，防冷门标的误清全池）
                     if self.last_tick_time:
                         oldest_tick = max(self.last_tick_time.values())
@@ -900,6 +904,26 @@ class IBReader(EWrapper, EClient):
                 self.connection_ready = True
                 logger.info("[IB] 行情农场就绪信号(2104/2106)，解除订阅门禁")
             return
+        # [2026-12-25 治假成功] 若是本程序已发出订单的真实拒单/废单回执，记录并唤醒短窗确认等待
+        if reqId in getattr(self, 'placed_order_ids', set()) and errorCode in (110, 200, 201, 202, 203, 321, 399, 10268, 10375):
+            self.order_errors[int(reqId)] = {
+                'code': int(errorCode), 'msg': str(errorString), 'ts': time.time()
+            }
+            _cur_st = self.order_status.get(int(reqId)) or {}
+            if _cur_st.get('status') != 'Filled':
+                self.order_status[int(reqId)] = {
+                    'status': 'Rejected',
+                    'filled': _cur_st.get('filled', 0),
+                    'remaining': _cur_st.get('remaining', 0),
+                    'avgFillPrice': _cur_st.get('avgFillPrice', 0),
+                    'error_code': int(errorCode),
+                    'error_msg': str(errorString),
+                }
+            _ack_ev = getattr(self, '_order_ack_events', {}).get(int(reqId))
+            if _ack_ev is not None:
+                _ack_ev.set()
+            logger.critical(f"[IB] 🔴 订单被拒/报错 orderId={reqId} code={errorCode}: {errorString}")
+
         if errorCode in [200, 502, 2107, 2108, 2157, 2158, 10091, 10197, 10089, 10346]:
             return
             
@@ -1071,7 +1095,7 @@ class IBReader(EWrapper, EClient):
     def historicalDataEnd(self, reqId, start, end):
         if reqId in self.req_events: self.req_events[reqId].set()
 
-    def place_us_order(self, symbol, action, quantity, price):
+    def place_us_order(self, symbol, action, quantity, price, confirm_timeout: float = 0.0):
         """核心恢复：IB 盈透盘前夜盘下单指令发送"""
         if not self.isConnected():
             return False, "IB 未连接", None
@@ -1137,12 +1161,32 @@ class IBReader(EWrapper, EClient):
         order.eTradeOnly = False
         order.firmQuoteOnly = False
         
+        ack_ev = threading.Event() if confirm_timeout and confirm_timeout > 0 else None
         with self._order_id_lock:
             order_id = self.next_order_id
-            self.placeOrder(order_id, contract, order)
             self.placed_order_ids.add(order_id)
+            if ack_ev is not None:
+                self._order_ack_events[order_id] = ack_ev
+            self.placeOrder(order_id, contract, order)
             self.next_order_id += 1 # 内部自增以便连续下单
-        
+
+        # [2026-12-25 治假成功] 可选短窗回执确认（默认 0.0 兼容旧调用，传入 >0 时等待 Submitted/Filled 或拒单）
+        if ack_ev is not None:
+            try:
+                ack_ev.wait(timeout=float(confirm_timeout))
+            finally:
+                self._order_ack_events.pop(order_id, None)
+            err = self.order_errors.get(order_id)
+            if err:
+                return False, f"IB 拒单({err['code']}): {err['msg']}", order_id
+            st = self.order_status.get(order_id) or {}
+            status_str = str(st.get('status') or '')
+            if status_str in ('Rejected', 'Inactive', 'Cancelled', 'ApiCancelled'):
+                return False, f"IB 订单未生效({status_str}): {st.get('error_msg') or action + ' ' + symbol}", order_id
+            if status_str in ('Submitted', 'PreSubmitted', 'Filled'):
+                return True, f"IB 已受理({status_str}): {action} {quantity}股 {symbol} @ {price} (路由: {contract.exchange})", order_id
+            return True, f"指令已发送(待回执超时 {confirm_timeout}s，请核对 IB APP): {action} {quantity}股 {symbol} @ {price} (路由: {contract.exchange})", order_id
+
         return True, f"指令已发送: {action} {quantity}股 {symbol} @ {price} (路由: {contract.exchange})", order_id
 
     def cancel_all_orders(self):
@@ -1211,6 +1255,13 @@ class IBReader(EWrapper, EClient):
         返回 dict 或 None；None = 尚未收到任何回执（不是"未成交"，调用方必须 fail-closed）。"""
         try:
             return self.order_status.get(int(order_id))
+        except (TypeError, ValueError):
+            return None
+
+    def get_order_error(self, order_id):
+        """[2026-12-25] 查本程序某笔单的异步拒单错误（{code, msg, ts} 或 None）。"""
+        try:
+            return self.order_errors.get(int(order_id))
         except (TypeError, ValueError):
             return None
 
@@ -1342,6 +1393,10 @@ class IBReader(EWrapper, EClient):
                 'remaining': remaining, 'avgFillPrice': avgFillPrice
             }
             logger.info(f"[IBReader] orderStatus: orderId={orderId} status={status} filled={filled} remaining={remaining}")
+            if status in ('Submitted', 'PreSubmitted', 'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'):
+                _ack_ev = getattr(self, '_order_ack_events', {}).get(int(orderId))
+                if _ack_ev is not None:
+                    _ack_ev.set()
             if status in ('Filled', 'Cancelled', 'ApiCancelled'):
                 cb = getattr(self, 'on_ib_order_done', None)
                 if callable(cb):
