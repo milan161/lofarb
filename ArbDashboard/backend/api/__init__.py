@@ -10,6 +10,8 @@ from api.fund import router as fund_router
 from api.commodity import router as commodity_router
 from api.system_broker import router as system_broker_router
 from api.alerts import router as alerts_router
+from api.nifty_rt import router as nifty_rt_router
+from api.mcl_rt import router as mcl_rt_router
 
 
 def register_all_routers(app: FastAPI) -> None:
@@ -23,3 +25,5 @@ def register_all_routers(app: FastAPI) -> None:
     app.include_router(commodity_router)
     app.include_router(system_broker_router)
     app.include_router(alerts_router)
+    app.include_router(nifty_rt_router)
+    app.include_router(mcl_rt_router)

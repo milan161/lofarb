@@ -28,7 +28,15 @@
   · 只认 marketDataType ∈ (None, 1) + 实时 tickType 1=BID / 2=ASK / 4=LAST；
     服务端若回落到 type=3（延迟）则拒绝，绝不把延迟价当实时价。
   · placeOrder / globalCancel 覆盖成直接抛异常 —— 本模块没有任何下单路径。
-  · 不写库、不启停任何 IB 服务，只读行情。
+  · 不启停任何 IB 服务；除 `mcl_quotes` 分钟行（东哥 12-25 要求的分钟入库）外不写任何表。
+
+[2026-12-25 东哥定] 单连接 + 分钟入库 + 3s 快照（与 Nifty 采集器同构）
+--------------------------------
+  · 8000 持有唯一 MCL 常驻连接（96）；8001（LOFT_ENABLE_TRADING_SERVICE=1）不再自连，
+    get_levels/get_last/get_snapshot 改走 HTTP `/api/market/mcl/rt` 读 8000 内存快照，
+    失败照旧回退新浪 hf_CL（fail-closed 不变）。326 双进程抢号从此消失。
+  · 分钟入库：每分钟 1 行写 `mcl_quotes`（contract+分钟末，3s tick 不入库）。
+  · 3s 快照：get_snapshot(contract) 只读内存，供 8001 盘口表/曲线。
 
 调用方（8000 侧三处取价函数，全部"IB 优先、失败回退新浪"）：
   · holding_service._fetch_cl_realtime(contract)      → get_last(contract)
@@ -40,6 +48,8 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -71,6 +81,54 @@ DEFAULT_WAIT_SEC = 1.5      # 首次取价最多等 1.5s 拿 tick（[2026-12-25]
 # 本轮只接 MCL（NYMEX 实时；CL 同有权限但本轮未接白名单，仍走新浪；MGC/GC COMEX 无权限）
 # 要加 CL 属改交易参数，须东哥授权。
 REALTIME_ROOTS = {"MCL"}
+
+# [2026-12-25] 分钟入库（mcl_quotes）+ 跨进程快照
+SOURCE = "ib_live_rt1"
+_OWNER_DB_ENV = "ARB_MASTER_DB"
+
+
+def _resolve_db(explicit: str | None = None) -> str:
+    if explicit:
+        return explicit
+    env = os.environ.get(_OWNER_DB_ENV)
+    if env:
+        return env
+    return r"D:\Study\ARB\_shared\arb_master.db"
+
+
+def _is_trader_process() -> bool:
+    """8001（LOFTrader 交易进程）：不自连 MCL，取价走 8000 HTTP 快照（单连接归 8000）。"""
+    return os.environ.get('LOFT_ENABLE_TRADING_SERVICE', '0') == '1'
+
+
+def write_mcl_minute_row(db: str, contract: str, minute_key: str,
+                         last: float, bid: float, ask: float) -> int:
+    """分钟行入库（INSERT OR IGNORE，quote_ts_bj=分钟末 :00）。last 可为 0（盘口只有 bid/ask）。"""
+    if not ((last and last > 0) or (bid and bid > 0) or (ask and ask > 0)):
+        return 0
+    ts_bj = f"{minute_key}:00"
+    conn = sqlite3.connect(db, timeout=5)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS mcl_quotes ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, contract TEXT, quote_ts_bj TEXT, "
+            "last REAL, bid REAL, ask REAL, source TEXT, delayed INTEGER, fetched_at TEXT)")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcl_quote_ts "
+            "ON mcl_quotes(contract, quote_ts_bj)")
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO mcl_quotes "
+            "(contract, quote_ts_bj, last, bid, ask, source, delayed, fetched_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (contract, ts_bj,
+             last if (last and last > 0) else None,
+             bid if (bid and bid > 0) else None,
+             ask if (ask and ask > 0) else None,
+             SOURCE, 0, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
 
 
 # ── [2026-12-06 东哥定] 交易时段门控：休市/周末完全不碰 IB ──────────────────
@@ -212,6 +270,8 @@ class MCLQuoteService:
         self._started = False
         self._stop = threading.Event()
         self._daemon = None
+        self._min_bucket = {}   # contract -> [min_key, last, bid, ask]（分钟桶，12-25 分钟入库）
+        self._sealed = []       # 待落库封口桶 [(contract, min_key, last, bid, ask), ...]
         # [2026-12-06 降噪] 断线重连指数退避：2s→4→8→16→30s 上限。
         #   IB Gateway 未开时原实现每 2s 连一次、每 8s 刷一条"握手超时"warning，
         #   前端 20s 轮询 × 3 合约又各等 3s → 日志刷屏且取价慢。改退避后静默。
@@ -220,6 +280,8 @@ class MCLQuoteService:
 
     # ── 后台守护 ─────────────────────────────────────────────
     def start(self):
+        if _is_trader_process():
+            return   # 8001 客户端模式：绝不自连 MCL（单连接归 8000）
         with self._lock:
             if self._started:
                 return
@@ -243,6 +305,10 @@ class MCLQuoteService:
                 c.disconnect()
             except Exception:
                 pass
+        try:
+            self._flush_minutes()   # 退出前把已封口分钟桶尽量落库
+        except Exception:
+            pass
 
     def _guard(self):
         while not self._stop.is_set():
@@ -256,6 +322,10 @@ class MCLQuoteService:
                     self._connect()
             except Exception as e:
                 logger.debug("[mcl-quote] 守护重连异常: %s", e)
+            try:
+                self._flush_minutes()   # [2026-12-25] 分钟行落库（mcl_quotes）
+            except Exception as e:
+                logger.debug("[mcl-quote] 分钟行落库异常: %s", e)
             # [2026-12-06 降噪] 未连按退避间隔、连上转 2s 巡检；Event.wait 可被 stop 立即唤醒。
             delay = self._reconnect_interval if not self._connected() else 2.0
             self._stop.wait(delay)
@@ -364,6 +434,15 @@ class MCLQuoteService:
             else:
                 return
             d["ts"] = time.time()
+            # [2026-12-25] 分钟桶（分钟入库）：分钟切换时旧桶封口，由 _guard 落库
+            mk = datetime.now().strftime("%Y-%m-%d %H:%M")
+            b = self._min_bucket.get(contract)
+            if b is None or b[0] != mk:
+                if b is not None:
+                    self._sealed.append((contract, b[0], b[1], b[2], b[3]))
+                self._min_bucket[contract] = [mk, d["last"], d["bid"], d["ask"]]
+            else:
+                b[1], b[2], b[3] = d["last"], d["bid"], d["ask"]
 
     def _on_no_market(self, req_id):
         """[2026-12-25] IB 用 -1 明说"无盘口"（休市/节假日）：记标记供 get_levels 快速退新浪。"""
@@ -371,6 +450,21 @@ class MCLQuoteService:
             contract = next((k for k, v in self._subs.items() if v == req_id), None)
             if contract:
                 self._no_market[contract] = time.time()
+
+    def _flush_minutes(self):
+        """[2026-12-25] 把封口分钟桶写 mcl_quotes（每分钟 1 行，3s tick 不入库）。"""
+        with self._lock:
+            sealed = list(self._sealed)
+            self._sealed.clear()
+        if not sealed:
+            return
+        db = _resolve_db()
+        for contract, mk, last, bid, ask in sealed:
+            try:
+                write_mcl_minute_row(db, contract, mk, last, bid, ask)
+            except Exception as e:
+                if silent_failures:
+                    silent_failures.note('services.ib_mcl_quote._flush_minutes', e)
 
     def _subscribe(self, contract: str):
         c = self._client
@@ -467,16 +561,90 @@ class MCLQuoteService:
                 "errors": list(self._errors[-10:]),
             }
 
+    def snapshot(self, contract: str | None = None) -> dict:
+        """[2026-12-25] 3s 内存快照（/api/market/mcl/rt 用；不读库不写库）。"""
+        out = {"ok": False, "contract": contract, "last": None, "bid": None, "ask": None,
+               "ts": None, "age_sec": None, "mode": None, "connected": False,
+               "source": SOURCE, "reason": ""}
+        with self._lock:
+            out["connected"] = self._connected()
+            out["mode"] = self._mode
+            keys = [contract] if contract else list(self._levels.keys())
+            best = None
+            for k in keys:
+                d = self._levels.get(k)
+                if d and d.get("ts") and (best is None or d["ts"] > best[1]["ts"]):
+                    best = (k, d)
+        if not out["connected"]:
+            out["reason"] = "IB 未连接（网关未开或 8000 未连 MCL）"
+            return out
+        if contract and contract not in self._levels:
+            self._subscribe(contract)   # 订阅了等下一拍 tick
+        if not best or best[1]["last"] <= 0:
+            out["reason"] = "尚无 MCL 实时价（未订阅或未收到 tick）"
+            return out
+        k, d = best
+        age = max(0.0, time.time() - d["ts"])
+        out.update(contract=k, last=d["last"], bid=d["bid"], ask=d["ask"],
+                   ts=datetime.fromtimestamp(d["ts"]).strftime("%Y-%m-%d %H:%M:%S"),
+                   age_sec=round(age, 1))
+        if age > FRESH_SEC:
+            out["reason"] = f"报价过期 {out['age_sec']}s（> {int(FRESH_SEC)}s）"
+            return out
+        if self._mode not in (None, 1):
+            out["reason"] = f"非实时模式 marketDataType={self._mode}"
+            return out
+        out.update(ok=True, reason="")
+        return out
+
 
 _service = MCLQuoteService()
 
 
+def _http_snapshot(contract: str | None = None) -> dict:
+    """8001 客户端模式：读 8000 `/api/market/mcl/rt` 内存快照（单连接归 8000）。失败返回 ok=False。"""
+    import json as _json
+    import urllib.parse
+    import urllib.request
+    try:
+        q = f"?contract={urllib.parse.quote(str(contract))}" if contract else ""
+        req = urllib.request.Request(
+            f"http://127.0.0.1:8000/api/market/mcl/rt{q}",
+            headers={"User-Agent": "loftrader-mcl-client"})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            return _json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return {"ok": False, "reason": f"8000 MCL 快照不可达: {e}", "connected": False,
+                "contract": contract, "last": None, "bid": None, "ask": None,
+                "ts": None, "source": SOURCE}
+
+
+def _http_levels(contract: str, wait_sec: float):
+    """8001 客户端模式 get_levels：读 8000 快照，失败抛错让调用方回退新浪（fail-closed 不变）。"""
+    if not _mcl_market_open():
+        raise RuntimeError("IB MCL 休市（周末/维护窗），走新浪回退")
+    j = _http_snapshot(contract)
+    if not j.get("ok"):
+        raise RuntimeError(j.get("reason") or "8000 MCL 快照不可用")
+    return (float(j["last"]), float(j.get("bid") or 0), float(j.get("ask") or 0), str(j["ts"]))
+
+
 def get_levels(contract: str, wait_sec: float = DEFAULT_WAIT_SEC):
+    if _is_trader_process():
+        return _http_levels(contract, wait_sec)
     return _service.get_levels(contract, wait_sec)
 
 
 def get_last(contract: str, wait_sec: float = DEFAULT_WAIT_SEC):
-    return _service.get_last(contract, wait_sec)
+    last, _bid, _ask, ts = get_levels(contract, wait_sec)
+    return last, ts
+
+
+def get_snapshot(contract: str | None = None) -> dict:
+    """3s 快照（8000=本进程内存；8001=HTTP 透传 8000）。"""
+    if _is_trader_process():
+        return _http_snapshot(contract)
+    return _service.snapshot(contract)
 
 
 def status():
