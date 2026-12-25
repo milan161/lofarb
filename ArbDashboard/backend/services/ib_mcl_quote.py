@@ -339,6 +339,7 @@ class MCLQuoteService:
         self._min_bucket = {}   # contract -> [min_key, last, bid, ask]（分钟桶，12-25 分钟入库）
         self._sealed = []       # 待落库封口桶 [(contract, min_key, last, bid, ask), ...]
         self._last_arm_sync = 0.0   # [2026-12-25] ARM 新浪补缺同步节流（5 分钟）
+        self._arm_sync_inflight = False
         # [2026-12-06 降噪] 断线重连指数退避：2s→4→8→16→30s 上限。
         #   IB Gateway 未开时原实现每 2s 连一次、每 8s 刷一条"握手超时"warning，
         #   前端 20s 轮询 × 3 合约又各等 3s → 日志刷屏且取价慢。改退避后静默。
@@ -398,11 +399,20 @@ class MCLQuoteService:
             try:
                 _now = time.monotonic()
                 if (_now - self._last_arm_sync > 300.0
+                        and not self._arm_sync_inflight
                         and os.environ.get('ARB_DASHBOARD_MODE') != '1'):
                     self._last_arm_sync = _now
-                    ret = sync_mcl_quotes_from_arm(_resolve_db())
-                    if ret.get('filled'):
-                        logger.info("[mcl-quote] ARM 新浪补缺 %s 行", ret['filled'])
+                    self._arm_sync_inflight = True
+                    def _bg_sync_mcl():
+                        try:
+                            ret = sync_mcl_quotes_from_arm(_resolve_db())
+                            if ret.get('filled'):
+                                logger.info("[mcl-quote] ARM 新浪补缺 %s 行", ret['filled'])
+                        except Exception as _se:
+                            logger.debug("[mcl-quote] ARM 补缺异常: %s", _se)
+                        finally:
+                            self._arm_sync_inflight = False
+                    threading.Thread(target=_bg_sync_mcl, daemon=True, name="mcl-arm-sync").start()
             except Exception as e:
                 logger.debug("[mcl-quote] ARM 补缺异常: %s", e)
             # [2026-12-06 降噪] 未连按退避间隔、连上转 2s 巡检；Event.wait 可被 stop 立即唤醒。
@@ -503,16 +513,18 @@ class MCLQuoteService:
             if not contract:
                 return
             self._no_market.pop(contract, None)  # 有正价 tick ⇒ 盘口恢复，撤无盘口标记
-            d = self._levels.setdefault(contract, {"last": 0.0, "bid": 0.0, "ask": 0.0, "ts": 0.0})
+            d = self._levels.setdefault(contract, {"last": 0.0, "bid": 0.0, "ask": 0.0, "ts": 0.0, "last_ts": 0.0})
+            now_ts = time.time()
             if field == 1:
                 d["bid"] = price
             elif field == 2:
                 d["ask"] = price
             elif field == 4:
                 d["last"] = price
+                d["last_ts"] = now_ts
             else:
                 return
-            d["ts"] = time.time()
+            d["ts"] = now_ts
             # [2026-12-25] 分钟桶（分钟入库）：分钟切换时旧桶封口，由 _guard 落库
             mk = datetime.now().strftime("%Y-%m-%d %H:%M")
             b = self._min_bucket.get(contract)
@@ -553,7 +565,8 @@ class MCLQuoteService:
         with self._lock:
             if contract in self._subs:
                 return True
-            rid = REQ_BASE + len(self._subs)
+            self._next_req_id = getattr(self, "_next_req_id", REQ_BASE) + 1
+            rid = self._next_req_id
             self._subs[contract] = rid
         try:
             c.reqMktData(rid, build_mcl_contract(contract), "", False, False, [])
@@ -597,11 +610,12 @@ class MCLQuoteService:
                     d = self._levels.get(contract)
                     mode = self._mode
                     nm = contract in self._no_market
-                    fresh = bool(d and d["last"] > 0 and (time.time() - d["ts"]) < FRESH_SEC)
+                    last_ts = d.get("last_ts", 0.0) if d else 0.0
+                    fresh = bool(d and d["last"] > 0 and last_ts > 0 and (time.time() - last_ts) < FRESH_SEC)
                 if fresh and mode in (None, 1):
                     with self._lock:
                         return (d["last"], d["bid"], d["ask"],
-                                datetime.fromtimestamp(d["ts"]).strftime("%Y-%m-%d %H:%M:%S"))
+                                datetime.fromtimestamp(d["last_ts"]).strftime("%Y-%m-%d %H:%M:%S"))
                 if mode not in (None, 1):
                     raise RuntimeError(f"IB 非实时模式 marketDataType={mode}（拒绝当实时价）")
                 # ② 休市/节假日：IB 已回 bid/ask=-1，等 LAST 无意义 → 快速退新浪
@@ -658,21 +672,25 @@ class MCLQuoteService:
         if not out["connected"]:
             out["reason"] = "IB 未连接（网关未开或 8000 未连 MCL）"
             return out
-        if contract and contract not in self._levels:
-            self._subscribe(contract)   # 订阅了等下一拍 tick
+        if contract:
+            with self._lock:
+                need_sub = contract not in self._levels
+            if need_sub:
+                self._subscribe(contract)   # 订阅了等下一拍 tick
         if not best or best[1]["last"] <= 0:
             out["reason"] = "尚无 MCL 实时价（未订阅或未收到 tick）"
             return out
         k, d = best
-        age = max(0.0, time.time() - d["ts"])
+        last_ts = d.get("last_ts") or d["ts"]
+        age = max(0.0, time.time() - last_ts)
         out.update(contract=k, last=d["last"], bid=d["bid"], ask=d["ask"],
-                   ts=datetime.fromtimestamp(d["ts"]).strftime("%Y-%m-%d %H:%M:%S"),
+                   ts=datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d %H:%M:%S"),
                    age_sec=round(age, 1))
         if age > FRESH_SEC:
             out["reason"] = f"报价过期 {out['age_sec']}s（> {int(FRESH_SEC)}s）"
             return out
-        if self._mode not in (None, 1):
-            out["reason"] = f"非实时模式 marketDataType={self._mode}"
+        if out["mode"] not in (None, 1):
+            out["reason"] = f"非实时模式 marketDataType={out['mode']}"
             return out
         out.update(ok=True, reason="")
         return out

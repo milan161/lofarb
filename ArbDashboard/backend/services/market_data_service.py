@@ -892,7 +892,7 @@ class MarketDataService:
                                 'symbol': symbol,
                                 'price': last if last > 0 else bid,
                                 'bid': bid,
-                                'ask': ask if ask > 0 else bid,
+                                'ask': ask,
                                 'bid_size': bid_size,
                                 'ask_size': ask_size,
                                 'source': '富途'
@@ -984,7 +984,7 @@ class MarketDataService:
                 'symbol': symbol,
                 'price': last if last > 0 else bid,
                 'bid': bid,
-                'ask': ask if ask > 0 else bid,
+                'ask': ask,
                 'bid_size': quote.get('bid_size', 0) or 0,
                 'ask_size': quote.get('ask_size', 0) or 0,
                 'amount': quote.get('bid_size', 0) or 0,

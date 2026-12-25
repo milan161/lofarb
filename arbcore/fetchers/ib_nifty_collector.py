@@ -539,15 +539,21 @@ def _guard_loop(stop_event: threading.Event) -> None:
             _flush_sealed(db)
         except Exception:
             pass
-        # 周期性推 ARM（分钟线链路：本机 → ARM，失败不影响本机）
+        # 周期性推 ARM（异步短线程单飞，避免 30s SSH 超时阻塞落库/重连）
         now = time.monotonic()
-        if now - _NIFTY_STATE.get("last_push_ts", 0.0) >= ARM_PUSH_INTERVAL_SEC:
+        if (now - _NIFTY_STATE.get("last_push_ts", 0.0) >= ARM_PUSH_INTERVAL_SEC
+                and not _NIFTY_STATE.get("arm_push_inflight")):
             _NIFTY_STATE["last_push_ts"] = now
-            try:
-                push_nifty_quotes_to_arm(db)
-            except Exception as e:
-                if silent_failures:
-                    silent_failures.note('arbcore.fetchers.ib_nifty_collector.push', e)
+            _NIFTY_STATE["arm_push_inflight"] = True
+            def _bg_push_nifty(_db=db):
+                try:
+                    push_nifty_quotes_to_arm(_db)
+                except Exception as _pe:
+                    if silent_failures:
+                        silent_failures.note('arbcore.fetchers.ib_nifty_collector.push', _pe)
+                finally:
+                    _NIFTY_STATE["arm_push_inflight"] = False
+            threading.Thread(target=_bg_push_nifty, daemon=True, name="nifty-arm-push").start()
         stop_event.wait(GUARD_TICK_SEC)
     # 退出：封口桶尽力落库 + 断开（registry 兜底）
     try:
@@ -575,18 +581,23 @@ def start_nifty_collector(db_path: str | None = None) -> bool:
             return True
         _NIFTY_STATE["db_path"] = db_path or resolve_db(db_path)
         _STOP_EVENT = threading.Event()
-        threading.Thread(target=_guard_loop, args=(_STOP_EVENT,),
-                         daemon=True, name="nifty-ib-collector").start()
+        _th = threading.Thread(target=_guard_loop, args=(_STOP_EVENT,),
+                               daemon=True, name="nifty-ib-collector")
+        _NIFTY_STATE["daemon_thread"] = _th
+        _th.start()
         _DAEMON_STARTED = True
     return True
 
 
-def stop_nifty_collector() -> None:
+def stop_nifty_collector(timeout: float = 3.0) -> None:
     global _DAEMON_STARTED
     if _STOP_EVENT is not None:
         _STOP_EVENT.set()
     with _DAEMON_LOCK:
+        _th = _NIFTY_STATE.get("daemon_thread")
         _DAEMON_STARTED = False
+    if _th is not None and _th.is_alive() and _th is not threading.current_thread():
+        _th.join(timeout=timeout)
 
 
 def collect_once(db: str | None = None, wait_sec: float = 5.0,

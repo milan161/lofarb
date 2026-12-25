@@ -278,20 +278,24 @@ async def get_market():
 
 @router.get("/api/market/global-overview")
 async def get_global_overview():
+    import asyncio
     import requests as _requests
     now = time.time()
     if _GLOBAL_OVERVIEW_CACHE["data"] and now - _GLOBAL_OVERVIEW_CACHE["ts"] < 60:
         return {"status": "ok", "data": _GLOBAL_OVERVIEW_CACHE["data"]}
     symbols = ",".join(s for _, _, s in _GLOBAL_OVERVIEW_SYMBOLS)
-    try:
+    def _fetch():
         resp = _requests.get(
             f"http://hq.sinajs.cn/list={symbols}",
             headers={"Referer": "https://finance.sina.com.cn/"},
-            timeout=8, verify=False, proxies={"http": None, "https": None},
+            timeout=8, proxies={"http": None, "https": None},
         )
         resp.encoding = "gbk"
+        return resp.text
+    try:
+        text = await asyncio.to_thread(_fetch)
         raw: dict = {}
-        for line in resp.text.strip().split("\n"):
+        for line in text.strip().split("\n"):
             if "=" not in line or '"' not in line:
                 continue
             # [AI-2026-10-06 修] 行形如 var hq_str_hf_GC="..."；按"_"切[-1]只会得到"GC"，

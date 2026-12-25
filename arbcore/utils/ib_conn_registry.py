@@ -47,19 +47,33 @@ def unregister(client) -> None:
         _clients[:] = [(n, c) for n, c in _clients if c is not client]
 
 
-def disconnect_all(reason: str = "exit") -> int:
-    """断开所有已登记连接。返回成功断开条数。幂等、可重入。"""
-    with _lock:
-        items = list(_clients)
-        _clients.clear()
+def disconnect_all(reason: str = "exit", in_signal: bool = False) -> int:
+    """断开所有已登记连接。返回成功断开条数。幂等、可重入。
+
+    in_signal=True 时使用非阻塞 try-lock 并跳过 logging（防 SIGINT/SIGTERM 信号上下文死锁）。
+    """
+    if in_signal:
+        if not _lock.acquire(blocking=False):
+            return 0
+        try:
+            items = list(_clients)
+            _clients.clear()
+        finally:
+            _lock.release()
+    else:
+        with _lock:
+            items = list(_clients)
+            _clients.clear()
     n = 0
     for name, c in items:
         try:
             c.disconnect()
             n += 1
-            logger.info("[ib-registry] 已断开 %s（%s）", name, reason)
+            if not in_signal:
+                logger.info("[ib-registry] 已断开 %s（%s）", name, reason)
         except Exception as e:
-            logger.debug("[ib-registry] 断开 %s 异常（忽略）: %s", name, e)
+            if not in_signal:
+                logger.debug("[ib-registry] 断开 %s 异常（忽略）: %s", name, e)
     return n
 
 
@@ -88,7 +102,7 @@ def install_exit_handlers() -> None:
             continue
 
         def _handler(signum, frame, _orig=orig, _label=label):
-            disconnect_all(_label)
+            disconnect_all(_label, in_signal=True)
             if callable(_orig):
                 _orig(signum, frame)
             elif _orig == signal.SIG_DFL:

@@ -181,7 +181,7 @@ def kill_port_owner(port: int, logger: logging.Logger = None) -> None:
     try:
         output = subprocess.check_output(
             f"netstat -ano | findstr LISTENING | findstr :{port}", shell=True
-        ).decode("utf-8")
+        ).decode("utf-8", errors="replace")
         for line in output.strip().split("\n"):
             if not line:
                 continue
@@ -220,7 +220,7 @@ def is_script_running(script_name: str, logger: logging.Logger = None) -> bool:
                 timeout=5,
             )
         else:
-            output = subprocess.check_output(["ps", "axo", "command"], text=True, timeout=5)
+            output = subprocess.check_output(["ps", "axo", "command"], text=True, errors="replace", timeout=5)
         current_pid = str(os.getpid())
         for line in output.splitlines():
             if script_name in line and current_pid not in line:

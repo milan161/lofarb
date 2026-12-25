@@ -252,6 +252,10 @@ class IBReader(EWrapper, EClient):
         self._dead_resub_count = {}         # sym -> 连续重订次数(收到首 tick 清零)
         self._last_dead_alarm = 0.0         # Gateway 僵死告警限频时间戳
         self._last_apachmds_disconnect = 0.0  # [AI-2026-09-15] 2105 农场断开时间戳，供自愈判断
+        self._conn_lock = threading.RLock()     # 串行化 connect/disconnect/reconnect，防并发 Error 326
+        self._order_id_lock = threading.Lock()  # 保护 next_order_id 取号+发单+自增（与期货下单共用）
+        self._need_reconnect = False            # EReader 回调只置位，由看门狗/轮询线程执行重连
+        self._need_disconnect = False           # EReader 回调只置位，不在回调线程内直接 sleep/disconnect
         self.connection_ready_fallback = 30  # [AI-2026-08-06] 连上 Gateway 后最多 30s 兜底置 connection_ready；[AI-2026-08-19] 回退：当日误把门禁改严(只认usfarm+180s硬超时)致行情"启动不来/很久才来"，恢复 30s 宽松兜底(东哥"先启IB立刻程序秒到"实测可行)
 
         # [AI-2026-08-04] 注册协议层容错钩子（进程内只注册一次）
@@ -406,57 +410,67 @@ class IBReader(EWrapper, EClient):
         if self.disabled:
             logger.debug("[IB] 已禁用，跳过连接")
             return False
-        target_port = self.target_ports[self.current_port_index]
-        print(f"[IBReader] 尝试连接 IB Gateway/TWS (端口: {target_port}, ClientId: {self.client_id})...")
-        self.next_order_id = None  # [AI-2026-07-02] 每次新连接重置订单ID
-        try:
-            self.connect("127.0.0.1", target_port, clientId=self.client_id)
-            api_thread = threading.Thread(target=self.run, daemon=True)
-            api_thread.start()
-            time.sleep(2)
-            if self.isConnected():
-                self.connected = True
-                self.retry_delay = 1.0
-                self.connection_ready = False   # [AI-2026-08-06] 重置，等 2104/2106 或保护超时
-                self.connect_time = time.time()
-                print(f"[IBReader] [OK] 连接成功 (端口: {target_port})")
-                return True
-            else:
-                print(f"[IBReader] [ERROR] 连接失败 (端口: {target_port})")
+        with self._conn_lock:
+            target_port = self.target_ports[self.current_port_index]
+            print(f"[IBReader] 尝试连接 IB Gateway/TWS (端口: {target_port}, ClientId: {self.client_id})...")
+            self.next_order_id = None  # [AI-2026-07-02] 每次新连接重置订单ID
+            try:
+                self.connect("127.0.0.1", target_port, clientId=self.client_id)
+                api_thread = threading.Thread(target=self.run, daemon=True)
+                api_thread.start()
+                time.sleep(2)
+                if self.isConnected():
+                    self.connected = True
+                    self._need_reconnect = False
+                    self._need_disconnect = False
+                    self.retry_delay = 1.0
+                    self.connection_ready = False   # [AI-2026-08-06] 重置，等 2104/2106 或保护超时
+                    self.connect_time = time.time()
+                    try:
+                        from arbcore.utils.ib_conn_registry import register as _ib_reg
+                        _ib_reg(self, "ib_reader")
+                    except Exception:
+                        pass
+                    print(f"[IBReader] [OK] 连接成功 (端口: {target_port})")
+                    return True
+                else:
+                    print(f"[IBReader] [ERROR] 连接失败 (端口: {target_port})")
+                    self.disconnect()
+                    self.connected = False
+                    self.current_port_index = (self.current_port_index + 1) % len(self.target_ports)
+                    return False
+            except Exception as e:
+                print(f"[IBReader] [ERROR] 连接异常 (端口: {target_port}): {e}")
                 self.disconnect()
                 self.connected = False
                 self.current_port_index = (self.current_port_index + 1) % len(self.target_ports)
                 return False
-        except Exception as e:
-            print(f"[IBReader] [ERROR] 连接异常 (端口: {target_port}): {e}")
-            self.disconnect()
-            self.connected = False
-            self.current_port_index = (self.current_port_index + 1) % len(self.target_ports)
-            return False
 
     def disconnect_from_ib(self):
         # [AI-2026-08-05] 修复僵尸socket：无条件调用 disconnect()，不再依赖 isConnected() 判断。
         # isConnected()可能返回False但TCP socket仍alive（EReader线程崩溃后的僵尸状态），
         # 此时不断开旧socket则reconnect()时IB Gateway因重复ClientId拒绝新连接(Error 326)，
         # 导致3次重连全部失败。ibapi disconnect()内部检查socket非None才关闭，安全调用。
-        try:
-            self.disconnect()
-            self.connected = False
-            self.prices = {}  # [AI-2026-07-15] 断连时清除缓存价格，避免前端误判为 Ready
-            self.last_update_time = None
-            time.sleep(1)  # 给 TCP FIN 包传播到 TWS/Gateway 的时间，防止进程立即退出导致连接残留
-            logger.info("[IB] 已断开与 Gateway 的连接")
-        except Exception as e:
-            logger.warning(f"[IB] 断开连接异常(自愈不影响重连): {e}")
-        finally:
-            # [AI-2026-08-03] 断连清空心跳时间戳，重连后看门狗从零计时，避免误判"已连接无数据"
-            self.last_tick_time = {}
-            # [AI-2026-08-04] 断连清空订阅池(mkt/symbol req_ids)，放 finally 确保 self.disconnect() 抛异常(EReader崩溃后常见)时也清空，
-            # 任何重连路径(含 excepthook 自愈)都会重新 reqMktData，避免旧 ReqId 残留导致重连后不重新订阅、收不到 tick。
-            self.mkt_req_ids.clear()
-            self.symbol_req_ids.clear()
-            self.connection_ready = False   # [AI-2026-08-06] 断连后需重新等行情农场就绪
-            self.subscribe_time.clear()
+        with self._conn_lock:
+            try:
+                self.disconnect()
+                self.connected = False
+                self.prices = {}  # [AI-2026-07-15] 断连时清除缓存价格，避免前端误判为 Ready
+                self.last_update_time = None
+                time.sleep(1)  # 给 TCP FIN 包传播到 TWS/Gateway 的时间，防止进程立即退出导致连接残留
+                logger.info("[IB] 已断开与 Gateway 的连接")
+            except Exception as e:
+                logger.warning(f"[IB] 断开连接异常(自愈不影响重连): {e}")
+            finally:
+                # [AI-2026-08-03] 断连清空心跳时间戳，重连后看门狗从零计时，避免误判"已连接无数据"
+                self.last_tick_time = {}
+                # [AI-2026-08-04] 断连清空订阅池(mkt/symbol req_ids)，放 finally 确保 self.disconnect() 抛异常(EReader崩溃后常见)时也清空，
+                # 任何重连路径(含 excepthook 自愈)都会重新 reqMktData，避免旧 ReqId 残留导致重连后不重新订阅、收不到 tick。
+                self.mkt_req_ids.clear()
+                self.symbol_req_ids.clear()
+                self.connection_ready = False   # [AI-2026-08-06] 断连后需重新等行情农场就绪
+                self.subscribe_time.clear()
+                self._dead_resub_count.clear()
 
     def fetch_prev_closes_once(self):
         """如果昨收数据为空，则尝试获取一次。"""
@@ -592,9 +606,22 @@ class IBReader(EWrapper, EClient):
                 # 订阅时间 fallback（last_tick_time 为空时 min() 会崩溃）。
                 if self.connected and self.isConnected() and self.is_a_share_session():
                     now_ts = time.time()
-                    # 优先用 last_tick_time 中最晚更新的时间判陈旧
+                    # 先处理 EReader 回调线程异步投递的断连/重连请求
+                    if getattr(self, '_need_disconnect', False):
+                        self._need_disconnect = False
+                        self.disconnect_from_ib()
+                        continue
+                    if getattr(self, '_need_reconnect', False):
+                        self._need_reconnect = False
+                        try:
+                            ok, msg = self.reconnect()
+                            logger.info(f"[IB] 异步自愈重连结果: ok={ok} {msg}")
+                        except Exception as e:
+                            logger.warning(f"[IB] 异步自愈重连异常: {e}")
+                        continue
+                    # 仅当「整条连接」全部标的都无 tick 才判陈旧（用 max，不用 min，防冷门标的误清全池）
                     if self.last_tick_time:
-                        oldest_tick = min(self.last_tick_time.values())
+                        oldest_tick = max(self.last_tick_time.values())
                     elif self.subscribe_time:
                         # fallback：last_tick_time 为空（零 tick），用最早订阅时间
                         oldest_tick = min(self.subscribe_time.values())
@@ -886,16 +913,9 @@ class IBReader(EWrapper, EClient):
                 elapsed = now_ts - self._last_apachmds_disconnect
                 if elapsed > 180 and now_ts - self._last_forced_reconnect > self.stale_reconnect_cooldown:
                     self._last_forced_reconnect = now_ts
+                    self._need_reconnect = True  # 不在 EReader 回调线程内直接 reconnect，交给看门狗线程执行
                     logger.warning(
-                        f"[IB] 农场断连 2105 持续 {int(elapsed)}s，触发 reconnect() 自愈")
-                    try:
-                        ok, msg = self.reconnect()
-                        if ok:
-                            logger.info(f"[IB] 农场断连自愈重连成功: {msg}")
-                        else:
-                            logger.warning(f"[IB] 农场断连自愈重连失败: {msg}")
-                    except Exception as e:
-                        logger.warning(f"[IB] 农场断连自愈重连异常: {e}")
+                        f"[IB] 农场断连 2105 持续 {int(elapsed)}s，已标记异步 reconnect() 自愈")
                 else:
                     logger.warning(f"[IB] IB数据农场连接断开 (代码 {errorCode}): {errorString} "
                                    f"(已 {int(elapsed)}s，{180 - int(elapsed)}s 后触发自愈)")
@@ -929,10 +949,11 @@ class IBReader(EWrapper, EClient):
             self.req_events[reqId].set()
 
         # 只有真·断连才重连：504=Not connected(请求发到死socket)、1100=与TWS连接丢失
+        # 不在 EReader 回调线程内直接 sleep/disconnect，只置标志交由看门狗/轮询线程清理重连
         if errorCode in [504, 1100]:
-            logger.warning(f"[IB] 检测到连接中断(代码 {errorCode})，触发自愈重连")
+            logger.warning(f"[IB] 检测到连接中断(代码 {errorCode})，已标记异步断开并自愈重连")
             self.connected = False
-            self.disconnect_from_ib()
+            self._need_disconnect = True
             self.mkt_req_ids.clear()
             self.symbol_req_ids.clear()
 
@@ -1116,10 +1137,11 @@ class IBReader(EWrapper, EClient):
         order.eTradeOnly = False
         order.firmQuoteOnly = False
         
-        order_id = self.next_order_id
-        self.placeOrder(order_id, contract, order)
-        self.placed_order_ids.add(order_id)
-        self.next_order_id += 1 # 内部自增以便连续下单
+        with self._order_id_lock:
+            order_id = self.next_order_id
+            self.placeOrder(order_id, contract, order)
+            self.placed_order_ids.add(order_id)
+            self.next_order_id += 1 # 内部自增以便连续下单
         
         return True, f"指令已发送: {action} {quantity}股 {symbol} @ {price} (路由: {contract.exchange})", order_id
 
