@@ -84,6 +84,7 @@ REALTIME_ROOTS = {"MCL"}
 
 # [2026-12-25] 分钟入库（mcl_quotes）+ 跨进程快照
 SOURCE = "ib_live_rt1"
+SINA_SOURCE = "sina_hf_CL"   # ARM 新浪补缺源（IB 优先，新浪只填空）
 _OWNER_DB_ENV = "ARB_MASTER_DB"
 
 
@@ -102,8 +103,14 @@ def _is_trader_process() -> bool:
 
 
 def write_mcl_minute_row(db: str, contract: str, minute_key: str,
-                         last: float, bid: float, ask: float) -> int:
-    """分钟行入库（INSERT OR IGNORE，quote_ts_bj=分钟末 :00）。last 可为 0（盘口只有 bid/ask）。"""
+                         last: float, bid: float, ask: float,
+                         source: str = SOURCE, delayed: int = 0,
+                         prefer: bool = False) -> int:
+    """分钟行入库。quote_ts_bj=分钟末 :00。last 可为 0（盘口只有 bid/ask）。
+
+    🔴 双源优先级（东哥 12-25）：本机 IB（prefer=True → INSERT OR REPLACE）覆盖新浪补缺行；
+    ARM 新浪（prefer=False → INSERT OR IGNORE）只填本地空缺分钟，绝不覆盖 IB 行。
+    """
     if not ((last and last > 0) or (bid and bid > 0) or (ask and ask > 0)):
         return 0
     ts_bj = f"{minute_key}:00"
@@ -116,17 +123,76 @@ def write_mcl_minute_row(db: str, contract: str, minute_key: str,
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcl_quote_ts "
             "ON mcl_quotes(contract, quote_ts_bj)")
+        verb = "INSERT OR REPLACE" if prefer else "INSERT OR IGNORE"
         cur = conn.execute(
-            "INSERT OR IGNORE INTO mcl_quotes "
+            f"{verb} INTO mcl_quotes "
             "(contract, quote_ts_bj, last, bid, ask, source, delayed, fetched_at) "
             "VALUES (?,?,?,?,?,?,?,?)",
             (contract, ts_bj,
              last if (last and last > 0) else None,
              bid if (bid and bid > 0) else None,
              ask if (ask and ask > 0) else None,
-             SOURCE, 0, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+             source, delayed, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
         conn.commit()
         return cur.rowcount
+    finally:
+        conn.close()
+
+
+def sync_mcl_quotes_from_arm(db: str, date: str | None = None) -> dict:
+    """[2026-12-25 东哥定] ARM 新浪 MCL 分钟 → 本机补缺（只填空，绝不覆盖 IB 行）。
+
+    场景：本机 9:30 未开机，ARM 用新浪采到 9:30–10:00 的 mcl_quotes；
+    10:00 本机 IB 起来后先补这段缺口，此后整点用 IB 分钟（prefer=True 覆盖新浪）。
+    失败只返回 dict，不抛错（fail-closed：宁缺毋假）。
+    """
+    import base64
+    import json
+    import subprocess
+    date = date or datetime.now().strftime('%Y-%m-%d')
+    remote = f"""import sqlite3, json, base64
+c = sqlite3.connect('/home/ubuntu/arbtest/database/arb_master.db')
+rows = c.execute(\"SELECT contract, quote_ts_bj, last, bid, ask, source, delayed, fetched_at \"
+                 \"FROM mcl_quotes WHERE quote_ts_bj>=? ORDER BY quote_ts_bj\", ({date!r},)).fetchall()
+print(base64.b64encode(json.dumps([list(r) for r in rows]).encode()).decode())
+"""
+    try:
+        r = subprocess.run(
+            ['ssh', '-o', 'ConnectTimeout=15', '-o', 'BatchMode=yes', 'arm', 'python3 -'],
+            input=remote.encode('utf-8'), capture_output=True, timeout=30)
+        if r.returncode != 0:
+            return {"status": "error", "message": (r.stderr or r.stdout or b'').decode('utf-8', 'ignore')[:200]}
+        out = (r.stdout or b'').decode('utf-8', 'ignore').strip().splitlines()
+        if not out:
+            return {"status": "ok", "filled": 0}
+        rows = json.loads(base64.b64decode(out[-1]).decode('utf-8'))
+    except Exception as e:
+        return {"status": "error", "message": str(e)[:200]}
+    if not rows:
+        return {"status": "ok", "filled": 0}
+    conn = sqlite3.connect(db, timeout=5)
+    filled = 0
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS mcl_quotes ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, contract TEXT, quote_ts_bj TEXT, "
+            "last REAL, bid REAL, ask REAL, source TEXT, delayed INTEGER, fetched_at TEXT)")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcl_quote_ts "
+            "ON mcl_quotes(contract, quote_ts_bj)")
+        for r in rows:
+            # 只填空：同 (contract, quote_ts_bj) 已存在（含 IB 行）→ 跳过
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO mcl_quotes "
+                "(contract, quote_ts_bj, last, bid, ask, source, delayed, fetched_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (r[0], r[1], r[2], r[3], r[4], r[5] or SINA_SOURCE, r[6] if r[6] is not None else 1,
+                 r[7] or datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            filled += cur.rowcount
+        conn.commit()
+        return {"status": "ok", "filled": filled, "fetched": len(rows)}
+    except Exception as e:
+        return {"status": "error", "message": str(e)[:200]}
     finally:
         conn.close()
 
@@ -272,6 +338,7 @@ class MCLQuoteService:
         self._daemon = None
         self._min_bucket = {}   # contract -> [min_key, last, bid, ask]（分钟桶，12-25 分钟入库）
         self._sealed = []       # 待落库封口桶 [(contract, min_key, last, bid, ask), ...]
+        self._last_arm_sync = 0.0   # [2026-12-25] ARM 新浪补缺同步节流（5 分钟）
         # [2026-12-06 降噪] 断线重连指数退避：2s→4→8→16→30s 上限。
         #   IB Gateway 未开时原实现每 2s 连一次、每 8s 刷一条"握手超时"warning，
         #   前端 20s 轮询 × 3 合约又各等 3s → 日志刷屏且取价慢。改退避后静默。
@@ -326,6 +393,18 @@ class MCLQuoteService:
                 self._flush_minutes()   # [2026-12-25] 分钟行落库（mcl_quotes）
             except Exception as e:
                 logger.debug("[mcl-quote] 分钟行落库异常: %s", e)
+            # [2026-12-25 东哥定] ARM 新浪补缺：本机未开机时段 ARM 采的分钟同步回来，
+            #   只填空不覆盖 IB 行；ARM 云机（ARB_DASHBOARD_MODE=1）跳过（源就在本机）。
+            try:
+                _now = time.monotonic()
+                if (_now - self._last_arm_sync > 300.0
+                        and os.environ.get('ARB_DASHBOARD_MODE') != '1'):
+                    self._last_arm_sync = _now
+                    ret = sync_mcl_quotes_from_arm(_resolve_db())
+                    if ret.get('filled'):
+                        logger.info("[mcl-quote] ARM 新浪补缺 %s 行", ret['filled'])
+            except Exception as e:
+                logger.debug("[mcl-quote] ARM 补缺异常: %s", e)
             # [2026-12-06 降噪] 未连按退避间隔、连上转 2s 巡检；Event.wait 可被 stop 立即唤醒。
             delay = self._reconnect_interval if not self._connected() else 2.0
             self._stop.wait(delay)
@@ -461,7 +540,8 @@ class MCLQuoteService:
         db = _resolve_db()
         for contract, mk, last, bid, ask in sealed:
             try:
-                write_mcl_minute_row(db, contract, mk, last, bid, ask)
+                # prefer=True：IB 分钟覆盖同分钟新浪补缺行（IB 优先）
+                write_mcl_minute_row(db, contract, mk, last, bid, ask, prefer=True)
             except Exception as e:
                 if silent_failures:
                     silent_failures.note('services.ib_mcl_quote._flush_minutes', e)

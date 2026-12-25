@@ -778,6 +778,31 @@ class DashboardAggregatorMixin:
                             _gift_prices.append(float(_gr[1]))
                 except Exception as _ge:
                     silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.gift', _ge)
+            # [2026-12-25 东哥定] 三原油期货线优先本地 mcl_quotes（IB 分钟，买过的行情不能浪费）：
+            #   同分钟 IB 行（source=ib_live_rt1，REPLACE 已覆盖新浪补缺）> etf_ask1（ARM 新浪）。
+            #   取当日行数最多的合约（与 sampler selected 近月一致），ask 优先、缺则 last，前向匹配。
+            _mcl_minutes, _mcl_prices = [], []
+            if fund_code in self._CURVE_OIL:
+                try:
+                    _mrows = conn.execute(
+                        "SELECT contract, quote_ts_bj, last, ask, source FROM mcl_quotes "
+                        "WHERE substr(quote_ts_bj,1,10)=? AND (ask>0 OR last>0) "
+                        "ORDER BY quote_ts_bj ASC", (_d,)).fetchall()
+                    if _mrows:
+                        from collections import Counter
+                        _dom = Counter(r[0] for r in _mrows).most_common(1)[0][0]
+                        for _mr in _mrows:
+                            if _mr[0] != _dom:
+                                continue
+                            _hm = str(_mr[1])[11:16]
+                            if len(_hm) == 5 and _hm[2] == ':':
+                                _px = float(_mr[3]) if _mr[3] and float(_mr[3]) > 0 else (
+                                    float(_mr[2]) if _mr[2] and float(_mr[2]) > 0 else None)
+                                if _px and _px > 0:
+                                    _mcl_minutes.append(int(_hm[:2]) * 60 + int(_hm[3:5]))
+                                    _mcl_prices.append(_px)
+                except Exception as _me:
+                    silent_failures.note('services.fund.dashboard_aggregator.get_minute_curve.mcl', _me)
             # [2026-12-18 东哥定] Nifty 50 现货指数（Yahoo ^NSEI，ARM 采集后同步）：与 GIFT 期货同轴对照。
             #   期货≠指数（基差/时段/延迟），画同一条右轴看形态即可；表未建/无当日数据 → 留空不造假。
             _nifty_minutes, _nifty_prices = [], []
@@ -842,11 +867,19 @@ class DashboardAggregatorMixin:
                     for _k, _i in (('rt_val', 2), ('lof_bid1', 7), ('lof_ask1', 8), ('open_premium', 4), ('close_premium', 5)):
                         _pt[_k] = round(float(r[_i]), 4) if r[_i] is not None else None
                     # [2026-12-10 东哥定] 期货走势线（第三轴紫线，与 164824 GIFT 同款展示）：
-                    #   三原油 etf_ask1=CL 近月卖一(新浪 hf_CL)、日本4只 etf_ask1=NK 卖一(新浪 hf_NK)，
-                    #   卖一价与 sampler 估值用价 f[3] 同源。整数价位(CL 81.76/NK 59630)保留2位即可。
-                    #   164824 走 gift_price（上方），不占 futures_price，避免两线重复。
+                    #   三原油优先 mcl_quotes（IB 分钟，前向匹配），无则 etf_ask1=CL 卖一(新浪/IB)；
+                    #   日本4只 etf_ask1=NK 卖一(新浪 hf_NK)。164824 走 gift_price，不占 futures_price。
                     if fund_code in self._CURVE_OIL or _is_jp:
-                        _fp = r[13]  # etf_ask1
+                        _fp = r[13]  # etf_ask1 兜底
+                        if fund_code in self._CURVE_OIL and _mcl_minutes:
+                            try:
+                                import bisect as _bisect_m
+                                _tmin_m = int(str(_t)[:2]) * 60 + int(str(_t)[3:5])
+                                _idx_m = _bisect_m.bisect_right(_mcl_minutes, _tmin_m) - 1
+                                if _idx_m >= 0 and _mcl_prices[_idx_m] > 0:
+                                    _fp = _mcl_prices[_idx_m]
+                            except (ValueError, IndexError):
+                                pass
                         _pt['futures_price'] = round(float(_fp), 2) if _fp is not None and float(_fp) > 0 else None
                     # GIFT 绝对价（前向匹配最近的 5 分钟快照）：只对 164824 有值，前端第三轴画
                     if _gift_minutes:

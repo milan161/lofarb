@@ -213,6 +213,16 @@ class IntradaySamplerService:
                 val = (last, bid, ask, quote_time)
                 with _OIL_CL_CACHE_LOCK:
                     _OIL_CL_CACHE[contract] = (_time.monotonic(), val)
+                # [2026-12-25 东哥定] ARM 新浪 MCL 分钟入库（source=sina_hf_CL，只填空不覆盖 IB）：
+                #   本机 IB 未开机时 ARM 采的这段分钟，供本机开机后 sync_mcl_quotes_from_arm 补缺。
+                #   分钟键用行情时间（HH:MM），休市价不更新 → 同分钟 INSERT OR IGNORE 不新增。
+                try:
+                    from services.ib_mcl_quote import write_mcl_minute_row, SINA_SOURCE, _resolve_db
+                    _mk = (quote_time or _time.strftime('%H:%M'))[:5]
+                    write_mcl_minute_row(_resolve_db(), contract, _mk, last, bid, ask,
+                                         source=SINA_SOURCE, delayed=1, prefer=False)
+                except Exception as _we:
+                    logger.debug(f"[MCL分钟] 新浪落库跳过({contract}): {_we}")
                 return val
             except Exception as e:
                 last_err = e
