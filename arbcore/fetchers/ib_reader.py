@@ -1393,7 +1393,7 @@ class IBReader(EWrapper, EClient):
                 'remaining': remaining, 'avgFillPrice': avgFillPrice
             }
             logger.info(f"[IBReader] orderStatus: orderId={orderId} status={status} filled={filled} remaining={remaining}")
-            if status in ('Submitted', 'PreSubmitted', 'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'):
+            if status in ('Submitted', 'PreSubmitted', 'Filled', 'Cancelled', 'ApiCancelled', 'Inactive', 'Rejected'):
                 _ack_ev = getattr(self, '_order_ack_events', {}).get(int(orderId))
                 if _ack_ev is not None:
                     _ack_ev.set()
