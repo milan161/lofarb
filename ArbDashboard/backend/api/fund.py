@@ -19,6 +19,8 @@ from services.runtime_helpers import (
     holding_kind_of_fund as _holding_kind_of_fund,
 )
 from core.arm_proxy import arm_api_via_ssh as _arm_api_via_ssh, is_arm as _is_arm
+from services.fund.http_clients import holiday_closed_exchanges
+from services.fund.yaml_registry import _trade_etf_of
 # 涉密：原油 HRV 估值封装在 holding_valuation/（.gitignore 忽略，不进开源仓）
 from holding_valuation.hedge_rt_val import calc_hedge_rt_val
 
@@ -363,6 +365,18 @@ def get_fund_holding_realtime(code: str):
         #   india → GIFT Nifty 快照；japan → 底层日本ETF单腿折算（12-13）；
         #   其余（oil/未标注）→ 原新浪 CL 期货口径，行为不变。
         _kind = _holding_kind_of_fund(code)
+        # [2026-12-25 东哥拍板] 交易所假日门禁前置：境外法定假日（如圣诞 NYSE 休市）时
+        #   不抓 CL/Brent（IB 白等 + 新浪昨收价 → 单次 45s、8001 30s 转发超时 502），
+        #   直接返回 target_closed，让 8001 雷达-原油与 8000 主看板统一显示「休」。
+        if _kind in ("oil", "", None):
+            _holiday = holiday_closed_exchanges([_trade_etf_of(code) or code])
+            if _holiday:
+                _txt = '/'.join(_holiday) + '休市'
+                return {
+                    "status": "target_closed", "message": _txt,
+                    "data": {"fund_code": code, "status": "target_closed",
+                             "rt_status": "target_closed", "rt_status_text": _txt},
+                }
         if _kind == "india":
             data = get_container().holding_service.get_realtime_valuation_india(code)
         elif _kind == "japan":

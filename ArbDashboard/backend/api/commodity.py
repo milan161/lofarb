@@ -15,6 +15,8 @@ from core.container import get_container
 from core.arm_proxy import arm_api_via_ssh as _arm_api_via_ssh, is_arm as _is_arm
 from services.fund_service import _get_ag0_future_quote, _get_m0_future_quote
 from services.runtime_helpers import OIL_RT_FUNDS, _OIL_RT_LAST_GOOD, _OIL_RT_MAX_JUMP
+from services.fund.http_clients import holiday_closed_exchanges
+from services.fund.yaml_registry import _trade_etf_of
 # 涉密：原油 HRV 估值封装在 holding_valuation/（.gitignore 忽略，不进开源仓）
 from holding_valuation.hedge_rt_val import calc_hedge_rt_val
 
@@ -416,6 +418,13 @@ def calc_oil_rt_val(
         return JSONResponse(status_code=422, content={
             "status": "error", "message": "仅原油三只基金走纯单月 CL 实盘对冲口径"})
     try:
+        # [2026-12-25 东哥拍板] 与 holding-realtime / 主看板同一道交易所假日门禁：
+        #   美股休市时直接拒绝，不抓 CL/Brent，也不让前端沿用昨收折溢价。
+        _holiday = holiday_closed_exchanges([_trade_etf_of(code) or code])
+        if _holiday:
+            return JSONResponse(status_code=422, content={
+                "status": "target_closed", "code": code,
+                "message": '/'.join(_holiday) + '休市'})
         r = calc_hedge_rt_val(get_container().holding_service, code, contract=contract)
         if r.get("status") != "ok":
             return JSONResponse(status_code=422, content={
