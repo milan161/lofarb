@@ -38,6 +38,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import logging
 import threading
 import time
@@ -64,7 +65,8 @@ CLIENT_ID = base_client_id("ARB_IB_MCL_CLIENT_ID", 96)  # 默认 96（错开 87/
 REQ_BASE = 96000
 CONNECT_WAIT_SEC = 3.0
 FRESH_SEC = 30.0            # tick 超过 30s 未更新视为陈旧 → 回退新浪，防用旧价画假盘口
-DEFAULT_WAIT_SEC = 3.0      # 首次取价最多等 3s 拿 tick
+DEFAULT_WAIT_SEC = 1.5      # 首次取价最多等 1.5s 拿 tick（[2026-12-25] 原 3s：IB 不可用/休市
+                            #  白等太久；L1 首 tick 通常 <1s，慢了宁可退新浪延时价）
 
 # 本轮只接 MCL（NYMEX 实时；CL 同有权限但本轮未接白名单，仍走新浪；MGC/GC COMEX 无权限）
 # 要加 CL 属改交易参数，须东哥授权。
@@ -143,9 +145,12 @@ class _QuoteClient(EWrapper, EClient):
         self.svc._set_mode(marketDataType)
 
     def tickPrice(self, reqId, tickType, price, attrib):
-        if price is None or price <= 0:
-            return
         if tickType not in (1, 2, 4):   # 1=BID 2=ASK 4=LAST；延迟字段 66/67/68 故意不认
+            return
+        if price is None or price <= 0:
+            # [2026-12-25 圣诞探针实测] 休市时 IB 回 bid=-1/ask=-1（+tickType9 CLOSE），
+            # 永远没有 LAST ⇒ 标记"无盘口"，get_levels 快速退新浪，不再白等 wait_sec。
+            self.svc._on_no_market(reqId)
             return
         self.svc._on_tick(reqId, tickType, float(price))
 
@@ -200,6 +205,8 @@ class MCLQuoteService:
         self._client_id = CLIENT_ID   # [2026-12-16] 当前生效号，326 占用时改为高段随机号
         self._subs = {}       # contract(4位) -> reqId
         self._levels = {}     # contract(4位) -> dict(last,bid,ask,ts)
+        self._no_market = {}  # contract(4位) -> wall ts：IB 明说无盘口（bid/ask=-1，休市信号）
+        self._nm_bail_until = {}  # contract(4位) -> monotonic：无盘口快速退避截止（期内秒退新浪）
         self._mode = None
         self._errors = []
         self._started = False
@@ -217,9 +224,25 @@ class MCLQuoteService:
             if self._started:
                 return
             self._started = True
+        atexit.register(self.stop)   # [2026-12-25] 进程退出优雅断开，防僵尸连接占 clientId(326 根因)
         self._daemon = threading.Thread(
             target=self._guard, daemon=True, name="ib-mcl-quote-guard")
         self._daemon.start()
+
+    def stop(self):
+        """[2026-12-25] 优雅断开并释放 clientId。只由 atexit 触发；不启停任何服务。
+
+        背景（东哥 12-25 追问 Error 326）：进程被杀/重启时旧连接不释放，IB 侧成
+        僵尸连接继续占用 clientId=96，新进程再用 96 就报 326。正常退出走本方法
+        disconnect() 即时释放；被 taskkill /F 硬杀时仍有残余，由 _connect 换号兜底。
+        """
+        self._stop.set()
+        c = self._client
+        if c is not None:
+            try:
+                c.disconnect()
+            except Exception:
+                pass
 
     def _guard(self):
         while not self._stop.is_set():
@@ -244,50 +267,65 @@ class MCLQuoteService:
     def _connect(self):
         if not IBAPI_OK:
             return
-        with self._lock:
-            cid = self._client_id
-        c = _QuoteClient(self)
-        try:
-            c.connect(HOST, PORT, clientId=cid)
-        except Exception as e:
-            self._reconnect_interval = min(self._reconnect_interval * 2, self._MAX_RECONNECT)
-            logger.debug("[mcl-quote] 连接 4001 失败: %s", e)  # 降噪：改为 debug，退避拉长即可
-            return
-        threading.Thread(target=c.run, daemon=True, name="ib-mcl-quote-client").start()
-        # [2026-12-16] 326(被占用)与 nextValidId 竞速：326 先到 ⇒ 立刻换高段号重试，
-        #   不退避（这是"号被占"不是"网关没开"，退避只会拖慢恢复）。
-        deadline = time.monotonic() + CONNECT_WAIT_SEC
-        while not c.ready.is_set() and time.monotonic() < deadline:
-            if c.id_in_use.is_set():
+        # [2026-12-25] 326(号被占)改为**原地立即换号重试**（最多 3 号），不再回守护睡 2s：
+        #   旧流程 326 后 return → _guard 等 2s 才用新号连，期间 get_levels 白等 3s 超时
+        #   （东哥报"错误码=[326,326]，等待 3.0s"即此窗口）。326 是"号被占"不是"网关没开"，
+        #   没理由退避。换号后连上即用，日志口径保持"自动换号 → N 并立即重连"。
+        tried = set()
+        for _attempt in range(3):
+            with self._lock:
+                cid = self._client_id
+            tried.add(cid)
+            c = _QuoteClient(self)
+            try:
+                c.connect(HOST, PORT, clientId=cid)
+            except Exception as e:
+                self._reconnect_interval = min(self._reconnect_interval * 2, self._MAX_RECONNECT)
+                logger.debug("[mcl-quote] 连接 4001 失败: %s", e)  # 降噪：改为 debug，退避拉长即可
+                return
+            threading.Thread(target=c.run, daemon=True, name="ib-mcl-quote-client").start()
+            # [2026-12-16] 326(被占用)与 nextValidId 竞速：326 先到 ⇒ 立刻换高段号重试，
+            #   不退避（这是"号被占"不是"网关没开"，退避只会拖慢恢复）。
+            deadline = time.monotonic() + CONNECT_WAIT_SEC
+            hit_326 = False
+            while not c.ready.is_set() and time.monotonic() < deadline:
+                if c.id_in_use.is_set():
+                    hit_326 = True
+                    break
+                time.sleep(0.02)
+            if hit_326:
                 try:
                     c.disconnect()
                 except Exception as e:
                     silent_failures.note('services.ib_mcl_quote._connect.326', e)
                 with self._lock:
-                    self._client_id = alt_client_id({cid})
+                    self._client_id = alt_client_id(tried)
                     self._errors.append((CLIENT_ID_IN_USE, f"clientId={cid} 被占用，已换号 {self._client_id}"))
                 logger.warning("[mcl-quote] clientId=%d 被占用(326)，自动换号 → %d 并立即重连", cid, self._client_id)
-                self._reconnect_interval = 2.0   # 复位退避，下一轮 _guard 立刻用新号连
+                self._reconnect_interval = 2.0   # 立即用新号进下一轮 for，不回守护退避
+                continue
+            if not c.ready.is_set():
+                try:
+                    c.disconnect()
+                except Exception as e:
+                    silent_failures.note('services.ib_mcl_quote._connect', e)
+                self._reconnect_interval = min(self._reconnect_interval * 2, self._MAX_RECONNECT)
+                logger.debug("[mcl-quote] 连接握手超时")  # 降噪：IB 没开是常态，不再每次刷 warning
                 return
-            time.sleep(0.02)
-        if not c.ready.is_set():
-            try:
-                c.disconnect()
-            except Exception as e:
-                silent_failures.note('services.ib_mcl_quote._connect', e)
-            self._reconnect_interval = min(self._reconnect_interval * 2, self._MAX_RECONNECT)
-            logger.debug("[mcl-quote] 连接握手超时")  # 降噪：IB 没开是常态，不再每次刷 warning
+            with self._lock:
+                self._client = c
+                self._mode = None
+                subs = list(self._subs.keys())
+                self._subs.clear()      # 重连后 reqId 需重新发，先清
+            self._reconnect_interval = 2.0  # 连上立即复位退避，网络恢复后秒级重连
+            c.reqMarketDataType(1)      # LIVE（只认实时，回落 type3 会被拒）
+            for contract in subs:
+                self._subscribe(contract)
+            logger.info("[mcl-quote] ✅ 已连接 IB 4001 clientId=%d，恢复订阅 %s", cid, subs)
             return
-        with self._lock:
-            self._client = c
-            self._mode = None
-            subs = list(self._subs.keys())
-            self._subs.clear()      # 重连后 reqId 需重新发，先清
-        self._reconnect_interval = 2.0  # 连上立即复位退避，网络恢复后秒级重连
-        c.reqMarketDataType(1)      # LIVE（只认实时，回落 type3 会被拒）
-        for contract in subs:
-            self._subscribe(contract)
-        logger.info("[mcl-quote] ✅ 已连接 IB 4001 clientId=%d，恢复订阅 %s", cid, subs)
+        # 连续 3 个号都被占（理论极不可能）：交回守护退避，下一轮再试
+        self._reconnect_interval = min(self._reconnect_interval * 2, self._MAX_RECONNECT)
+        logger.warning("[mcl-quote] 连续 %d 个 clientId 均被占用(326)，交回守护退避重试", len(tried))
 
     def _on_disconnected(self):
         with self._lock:
@@ -308,6 +346,7 @@ class MCLQuoteService:
             contract = next((k for k, v in self._subs.items() if v == req_id), None)
             if not contract:
                 return
+            self._no_market.pop(contract, None)  # 有正价 tick ⇒ 盘口恢复，撤无盘口标记
             d = self._levels.setdefault(contract, {"last": 0.0, "bid": 0.0, "ask": 0.0, "ts": 0.0})
             if field == 1:
                 d["bid"] = price
@@ -318,6 +357,13 @@ class MCLQuoteService:
             else:
                 return
             d["ts"] = time.time()
+
+    def _on_no_market(self, req_id):
+        """[2026-12-25] IB 用 -1 明说"无盘口"（休市/节假日）：记标记供 get_levels 快速退新浪。"""
+        with self._lock:
+            contract = next((k for k, v in self._subs.items() if v == req_id), None)
+            if contract:
+                self._no_market[contract] = time.time()
 
     def _subscribe(self, contract: str):
         c = self._client
@@ -339,7 +385,15 @@ class MCLQuoteService:
 
     # ── 对外取价 ─────────────────────────────────────────────
     def get_levels(self, contract: str, wait_sec: float = DEFAULT_WAIT_SEC):
-        """返回 MCL 实时三档 (last, bid, ask, quote_time_str)。失败抛异常让调用方回退新浪。"""
+        """返回 MCL 实时三档 (last, bid, ask, quote_time_str)。失败抛异常让调用方回退新浪。
+
+        [2026-12-25 东哥质疑"查不到为何白等 3s"后改] 三种"注定拿不到"的场景快速失败，
+        不再烧满 wait_sec（圣诞探针实测：休市订阅后 IB 回 bid/ask=-1，永远无 LAST）：
+          ① 无盘口冷却期（60s）内 → 0s 秒退；
+          ② IB 已明说无盘口（bid/ask=-1）→ 最多等 0.6s（容一拍正价 tick）即退；
+          ③ 连不上（326 换号中 / 网关没开）→ 最多等 1.0s（冷启动握手≈0.5s）即退。
+        只有"已连接在等首 tick"才用满 wait_sec。
+        """
         contract = str(contract or "").strip()
         if not contract:
             raise ValueError("合约月为空")
@@ -347,14 +401,21 @@ class MCLQuoteService:
         #   周末不开盘无实时价可言，IB 开没开都不该等——这是刷屏+慢取价的总根源。
         if not _mcl_market_open():
             raise RuntimeError("IB MCL 休市（周末/维护窗），走新浪回退")
+        with self._lock:
+            if time.monotonic() < self._nm_bail_until.get(contract, 0.0):
+                raise RuntimeError("IB MCL 无盘口（休市冷却中），走新浪回退")
         self.start()
-        deadline = time.monotonic() + wait_sec
+        t0 = time.monotonic()
+        deadline = t0 + wait_sec
+        connect_grace = min(1.0, wait_sec)   # 未连接时最多等这么久
         while True:
+            now = time.monotonic()
             if self._connected():
                 self._subscribe(contract)
                 with self._lock:
                     d = self._levels.get(contract)
                     mode = self._mode
+                    nm = contract in self._no_market
                     fresh = bool(d and d["last"] > 0 and (time.time() - d["ts"]) < FRESH_SEC)
                 if fresh and mode in (None, 1):
                     with self._lock:
@@ -362,7 +423,19 @@ class MCLQuoteService:
                                 datetime.fromtimestamp(d["ts"]).strftime("%Y-%m-%d %H:%M:%S"))
                 if mode not in (None, 1):
                     raise RuntimeError(f"IB 非实时模式 marketDataType={mode}（拒绝当实时价）")
-            if time.monotonic() >= deadline:
+                # ② 休市/节假日：IB 已回 bid/ask=-1，等 LAST 无意义 → 快速退新浪
+                if nm and not fresh and (now - t0) >= 0.6:
+                    with self._lock:
+                        self._nm_bail_until[contract] = time.monotonic() + 60.0
+                    raise RuntimeError(f"IB MCL {contract} 无盘口（休市/节假日信号），快速回退新浪")
+            else:
+                # ③ 连接都建立不了（326 换号中 / 网关没开）：别烧完 wait_sec
+                if (now - t0) >= connect_grace:
+                    with self._lock:
+                        codes = [e[0] for e in self._errors[-5:]]
+                    raise RuntimeError(
+                        f"IB MCL 未连接（错误码={codes or '无'}，等待 {now - t0:.1f}s），回退新浪")
+            if now >= deadline:
                 with self._lock:
                     codes = [e[0] for e in self._errors[-5:]]
                 raise RuntimeError(f"IB MCL 实时价未就绪（错误码={codes or '无'}，等待 {wait_sec}s）")
@@ -383,6 +456,7 @@ class MCLQuoteService:
                 "client_id_default": CLIENT_ID,
                 "subs": dict(self._subs),
                 "levels": {k: dict(v) for k, v in self._levels.items()},
+                "no_market": dict(self._no_market),  # [2026-12-25] 休市/无盘口信号标记
                 "errors": list(self._errors[-10:]),
             }
 
